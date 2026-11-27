@@ -22,6 +22,7 @@ jobs:
     env:
       # The DuckDB tests fail instead of skipping: the extensions are installed in the step below.
       RESINK_CATALOG_REQUIRE_DUCKDB_EXTENSIONS: "1"
+      RESINK_CATALOG_REQUIRE_WHEEL_TEST: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -45,9 +46,9 @@ jobs:
         run: sh scripts/build_ui.sh
       - name: Python tests (offline; DuckDB tests may not skip)
         run: uv run pytest -ra
-      - name: Wheel contains the web UI and the agent kit
+      - name: sdist and wheel contain the web UI and the agent kit
         if: runner.os != 'Windows'
-        run: sh scripts/check_wheel.sh
+        run: sh scripts/check_dist.sh
       - name: End-to-end browser test
         if: runner.os == 'Linux' && matrix.python == '3.12'
         working-directory: web

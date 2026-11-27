@@ -19,6 +19,7 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     env:
       RESINK_CATALOG_REQUIRE_DUCKDB_EXTENSIONS: "1"  # a skipped DuckDB test would let a release through unchecked
+      RESINK_CATALOG_REQUIRE_WHEEL_TEST: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -53,7 +54,7 @@ jobs:
         with:
           node-version: 22
       - run: sh scripts/build_ui.sh
-      - run: sh scripts/check_wheel.sh && uv build  # check_wheel starts from a clean dist/; the second build adds the sdist
+      - run: sh scripts/check_dist.sh  # a clean dist/ with the sdist and the wheel, both checked for the UI
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist
