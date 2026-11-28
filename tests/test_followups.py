@@ -168,3 +168,25 @@ def test_folders_with_files_in_several_namespaces_use_the_usual_rule(tmp_path, c
     (root / "c.csv").write_text("x\n1\n")
     catalog.add_folder(root)
     assert {s["path"].rsplit("/", 1)[1]: s["target_table"] for s in catalog.sources()}["c.csv"] == "db.c"
+
+
+# ---- "" in a CSV
+
+
+def test_empty_quoted_cells_in_a_file_with_no_other_quotes_are_null(tmp_path, catalog):
+    p = tmp_path / "w.csv"
+    p.write_text(
+        "words\n"
+        + "\n".join([f"w{i}" for i in range(50000)] + ['""'] + [f"x{i}" for i in range(50000)] + ['""'])
+        + "\n"
+    )
+    r = catalog.import_file(p)
+    t = catalog.read_table(catalog.sources()[0]["target_table"])
+    assert t["words"].isna().sum() == 2 and '""' not in set(t["words"].dropna())
+    assert any('exactly ""' in n and "read as null" in n for n in r.notes)
+    # real quoted values are not touched
+    q = tmp_path / "q.csv"
+    q.write_text('id,s\n1,"a, b"\n2,""\n3,"say ""hi"""\n')
+    from resink_catalog.readers import read_csv
+
+    assert read_csv(q).column("s").to_pylist() == ["a, b", None, 'say "hi"']

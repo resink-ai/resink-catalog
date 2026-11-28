@@ -10,6 +10,7 @@ from pathlib import Path
 
 import duckdb
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 CSV_SUFFIXES = {".csv", ".tsv", ".txt"}
@@ -188,8 +189,26 @@ def read_csv_notes(path: Path, _raw: bytes | None = None) -> tuple[pa.Table, lis
         raise ReadError("could not detect the delimiter; check that every row has the same number of fields")
     table = _drop_empty_generated_columns(table)
     table = _fix_thousands(table)
+    table = _empty_quoted_cells(table, notes)
     names = _clean_names(table.schema.names)
     return table.rename_columns(names), notes
+
+
+def _empty_quoted_cells(table: pa.Table, notes: list[str]) -> pa.Table:
+    """A cell that is exactly `""` is an empty quoted value, which standard CSV reads as no value. DuckDB's sniffer
+    finds no quote character in a file where only a few cells are quoted (a one-column file whose nulls were
+    written as `""`), and then keeps the two quote characters as text. Those cells become null, and it is noted."""
+    for i, field in enumerate(table.schema):
+        if not pa.types.is_string(field.type):
+            continue
+        col = table.column(i)
+        hits = pc.sum(pc.equal(col, '""').fill_null(False)).as_py() or 0
+        if hits:
+            table = table.set_column(i, field.name, pc.if_else(pc.equal(col, '""'), pa.scalar(None, pa.string()), col))
+            notes.append(
+                f'column {field.name}: {hits} cells were exactly "" (an empty quoted value) and were read as null'
+            )
+    return table
 
 
 def _keep_offsets(table: pa.Table, utf8: Path, notes: list[str]) -> pa.Table:
