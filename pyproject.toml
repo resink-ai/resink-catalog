@@ -55,6 +55,10 @@ dev = [
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+# a wheel or an sdist always carries the built web UI: hatch_build.py builds it when it is missing
+[tool.hatch.build.hooks.custom]
+path = "hatch_build.py"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/resink_catalog"]
 # the web UI build is git-ignored but must ship in the wheel
@@ -62,6 +66,8 @@ artifacts = ["src/resink_catalog/static/**"]
 
 [tool.hatch.build.targets.sdist]
 exclude = ["web/node_modules", "web/test-results"]
+# git-ignored, but a wheel built from the sdist (what `uv build` does) needs it
+artifacts = ["src/resink_catalog/static/**"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

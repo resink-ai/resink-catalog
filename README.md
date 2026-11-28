@@ -6,10 +6,19 @@ Local Catalog: turns data files on your computer (CSV, Parquet, SQLite databases
 
 ## Install
 
+There is no package on PyPI yet, so `uv tool install resink-catalog` does not work today. What works:
+
 ```bash
-uv tool install resink-catalog        # or: pipx install resink-catalog, pip install resink-catalog
+# a release wheel (it contains the web UI; no Node needed): download resink_catalog-<version>-py3-none-any.whl from a GitHub release, then
+uv tool install ./resink_catalog-<version>-py3-none-any.whl      # or: pipx install ./resink_catalog-....whl
+
+# or straight from the repository (builds the web UI while installing, so it needs Node.js 20+ and npm)
+uv tool install git+https://github.com/resink-ai/resink-catalog  # or: pipx install git+https://github.com/resink-ai/resink-catalog
+
 resink-catalog serve                  # http://127.0.0.1:8765, opens the browser
 ```
+
+Without Node the git install stops with a message saying so, instead of installing a catalog with no UI. Set `RESINK_CATALOG_NO_UI=1` to install without the UI on purpose (the API, CLI and MCP still work). Once a release is published, `uv tool install resink-catalog` will do.
 
 Python 3.10 or newer; macOS, Windows and Linux. With Docker, publish the port on your own machine only and mount your data:
 
@@ -45,7 +54,7 @@ Security model:
 
 Column types can also be set from the command line: `resink-catalog preview sales.csv` shows what was inferred, and `resink-catalog import sales.csv --type id=string --type day=date` overrides it (types: string, long, double, boolean, date, timestamp). The choice is remembered for later imports of that file. A type cannot change on a table that already exists.
 
-From a source checkout the UI has to be built once (Node 20+): `scripts/build_ui.sh`. Released wheels already contain it.
+From a source checkout the UI has to be built once (Node 20+): `scripts/build_ui.sh`. Release wheels and sdists already contain it, and building from a tree without it (the git install, `uv build`) builds it first.
 
 ## Renaming and dropping tables
 
@@ -159,7 +168,7 @@ uv run pytest -s tests/test_sample_set.py  # prints the import success rate on t
 uv run python tests/samples.py /tmp/sample # writes the 50 sample files, to try add-folder by hand
 scripts/build_ui.sh                        # web: npm ci, Vitest (18 tests), production build into the package
 (cd web && npx playwright test)            # end-to-end smoke test against `serve`, drives the installed Chrome
-scripts/check_wheel.sh                     # builds the wheel and checks that it contains the UI and the agent kit
+scripts/check_dist.sh                     # builds the sdist and wheel, checks both contain the UI and the agent kit, and serves from an installed wheel
 RESINK_CATALOG_REAL_DATA=/path/to/sqlite-files uv run pytest -s tests/test_real_data.py   # opt-in, real data
 ```
 
