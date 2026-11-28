@@ -26,7 +26,8 @@ export function FoldersView({ go }: { go: (to: string) => void }) {
 
   const summarize = (results: ImportResult[]) => {
     const failed = results.filter((r) => r.outcome === "error");
-    setNotice(`${results.length - failed.length} imported, ${failed.length} failed.`);
+    const changed = results.flatMap((r) => (r.notes ?? []).map((n) => `${r.table}: ${n}`));
+    setNotice(`${results.length - failed.length} imported, ${failed.length} failed.` + (changed.length ? `\n${changed.join("\n")}` : ""));
     setError(failed.length ? failed.map((f) => `${f.path.split("/").pop()}: ${f.error}`).join("\n") : null);
   };
 
@@ -60,7 +61,7 @@ export function FoldersView({ go }: { go: (to: string) => void }) {
           Propose
         </button>
       </form>
-      {notice && <p role="status" className="notice">{notice}</p>}
+      {notice && <p role="status" className="notice" style={{ whiteSpace: "pre-line" }}>{notice}</p>}
       <ErrorNote error={error} />
       {roots.length === 0 && <p className="muted">No folders added yet.</p>}
       {roots.map((root) => {
@@ -194,6 +195,9 @@ export function SourceReview({ source, onDone }: { source: Source; onDone: (r: I
       <h3>Column types</h3>
       <p className="muted">{preview.total_rows ?? "?"} rows. The importer guessed these types; change any that are wrong.</p>
       <ErrorNote error={preview.error} />
+      {(preview.notes ?? []).map((n) => (
+        <p key={n} role="note" className="muted small">{n}</p>
+      ))}
       <div className="types">
         {columns.map((c) => (
           <label key={c.name}>

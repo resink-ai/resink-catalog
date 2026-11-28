@@ -10,6 +10,7 @@ import warnings
 from collections import defaultdict
 from contextlib import closing
 from dataclasses import asdict, dataclass
+from dataclasses import field as dc_field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -21,7 +22,7 @@ from pyiceberg.expressions import EqualTo
 from .home import default_home, ensure_home, init_db
 from .lock import CatalogLock
 from .query import query_arrow, run_query
-from .readers import ReadError, apply_types, detect_format, file_hash, read_file, type_name
+from .readers import ReadError, apply_types, detect_format, file_hash, read_file_notes, type_name
 from .restore_journal import recover as recover_interrupted_restore
 from .store import DEFAULT_NAMESPACE, open_iceberg, slug, split_name
 
@@ -57,6 +58,7 @@ class ImportResult:
     outcome: str  # created | updated | unchanged | error
     rows: int | None = None
     error: str | None = None
+    notes: list[str] = dc_field(default_factory=list)  # what was changed to make the file importable
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -423,9 +425,9 @@ class Catalog:
     def preview(self, source_id: int, limit: int = 20) -> dict:
         """What importing this source would produce: inferred types, the user's overrides and sample rows."""
         src = self.source(source_id)
-        out: dict[str, Any] = {"source": src, "columns": [], "rows": [], "error": None}
+        out: dict[str, Any] = {"source": src, "columns": [], "rows": [], "error": None, "notes": []}
         try:
-            inferred = read_file(Path(src["path"]), src["format"])
+            inferred, out["notes"] = read_file_notes(Path(src["path"]), src["format"])
         except (ReadError, OSError) as e:
             out["error"] = str(e)
             return out
@@ -562,7 +564,8 @@ class Catalog:
         if src["status"] == "imported" and src["content_hash"] == digest and self._exists(target):
             return ImportResult(source_id, src["path"], target, "unchanged", src["rows"])
         try:
-            data = apply_types(read_file(path, src["format"]), json.loads(src["column_types"] or "{}"))
+            read, notes = read_file_notes(path, src["format"])
+            data = apply_types(read, json.loads(src["column_types"] or "{}"))
             source_file = None
             if src["mode"] == "append":
                 data = data.append_column(SOURCE_COLUMN, pa.array([path.name] * data.num_rows, pa.string()))
@@ -575,7 +578,7 @@ class Catalog:
             if "type" in str(e).lower() and self._exists(target):
                 hint = " (a column type cannot change on a table that already exists: drop the table and import again)"
             return self._finish(src, "error", error=f"{type(e).__name__}: {e}{hint}")
-        return self._finish(src, "created" if created else "updated", rows=rows, digest=digest)
+        return self._finish(src, "created" if created else "updated", rows=rows, digest=digest, notes=notes)
 
     def _exists(self, name: str) -> bool:
         try:
@@ -584,7 +587,7 @@ class Catalog:
         except NoSuchTableError:
             return False
 
-    def _finish(self, src, outcome, rows=None, error=None, digest=None, status=None) -> ImportResult:
+    def _finish(self, src, outcome, rows=None, error=None, digest=None, status=None, notes=None) -> ImportResult:
         ok = outcome in ("created", "updated")
         with closing(self._conn()) as conn, conn:
             conn.execute(
@@ -599,7 +602,7 @@ class Catalog:
                     src["id"],
                 ),
             )
-        return ImportResult(src["id"], src["path"], src["target_table"], outcome, rows, error)
+        return ImportResult(src["id"], src["path"], src["target_table"], outcome, rows, error, notes or [])
 
     def scan(self, apply: bool = False) -> dict:
         """Re-check every source and every added folder. Marks changed and missing files, and proposes new ones.
