@@ -53,7 +53,13 @@ def _table_response(table, extra: dict | None = None) -> dict:
     return body | (extra or {})
 
 
-def build_router(get_catalog: Callable[[], IcebergCatalog]) -> APIRouter:
+def build_router(
+    get_catalog: Callable[[], IcebergCatalog],
+    on_rename: Callable[[str, str], None] | None = None,
+    on_drop: Callable[[str], None] | None = None,
+) -> APIRouter:
+    """`on_rename(old, new)` and `on_drop(name)` (dotted names) tell the local catalog's own state, the sources that
+    import into a table, what a REST client did to it."""
     r = APIRouter(prefix="/iceberg/v1")
 
     def guard(fn):
@@ -195,6 +201,8 @@ def build_router(get_catalog: Callable[[], IcebergCatalog]) -> APIRouter:
     @guard
     async def drop_table(namespace: str, table: str) -> Response:
         get_catalog().drop_table((*_ns(namespace), table))
+        if on_drop:
+            on_drop(".".join((*_ns(namespace), table)))
         return Response(status_code=204)
 
     @r.post("/tables/rename")
@@ -202,7 +210,10 @@ def build_router(get_catalog: Callable[[], IcebergCatalog]) -> APIRouter:
     async def rename_table(request: Request) -> Response:
         body = await request.json()
         src, dst = body["source"], body["destination"]
-        get_catalog().rename_table((*src["namespace"], src["name"]), (*dst["namespace"], dst["name"]))
+        old, new = (*src["namespace"], src["name"]), (*dst["namespace"], dst["name"])
+        get_catalog().rename_table(old, new)
+        if on_rename:
+            on_rename(".".join(old), ".".join(new))
         return Response(status_code=204)
 
     return r

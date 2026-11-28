@@ -19,6 +19,7 @@ from .catalog import Catalog, ImportErrorForUser
 from .home import default_home, ensure_home, init_db, load_or_create_token
 from .lock import CatalogInUse, CatalogLock
 from .readers import detect_format
+from .store import split_name
 
 DEFAULT_PORT = 8765
 HOST = "127.0.0.1"  # the address in every link; the catalog listens only here...
@@ -154,6 +155,23 @@ def build_parser() -> argparse.ArgumentParser:
             q.add_argument("path", type=Path)
         else:
             q.add_argument("--apply", action="store_true", help="re-import the sources that changed")
+            q.add_argument(
+                "--reimport-dropped", action="store_true", help="import again the files whose table was dropped"
+            )
+            q.add_argument(
+                "--forget-dropped", action="store_true", help="stop tracking the files whose table was dropped"
+            )
+    rn = sub.add_parser("rename", help="rename a table; the files it came from follow it")
+    rn.add_argument("table", help="'name' or 'namespace.name'")
+    rn.add_argument("to", help="the new name, 'namespace.name'")
+    dr = sub.add_parser("drop", help="drop a table and delete its data; its files stay as sources, marked dropped")
+    dr.add_argument("table", help="'name' or 'namespace.name'")
+    dr.add_argument("--yes", action="store_true", help="do not ask first")
+    fg = sub.add_parser("forget", help="stop tracking a file (or the files of a table); no table is touched")
+    fg.add_argument("what", help="a table 'namespace.name', or the path of a file")
+    for q in (rn, dr, fg):
+        q.add_argument("--home", type=Path, default=None, help="data directory")
+        q.add_argument("--json", action="store_true", help="print machine-readable output")
     return parser
 
 
@@ -272,8 +290,51 @@ def run_command(args) -> int:
             _print(args, view, _preview_lines(view))
             return 1 if view["error"] else 0
         elif args.command == "scan":
-            report = cat.scan(apply=args.apply)
-            _print(args, report, [f"{k}: {len(v)}" for k, v in report.items()])
+            if args.reimport_dropped and args.forget_dropped:
+                raise ImportErrorForUser("choose --reimport-dropped or --forget-dropped, not both")
+            report = cat.scan(
+                apply=args.apply,
+                dropped="reimport" if args.reimport_dropped else "forget" if args.forget_dropped else None,
+            )
+            lines = [f"{k}: {len(v)}" for k, v in report.items()]
+            if report["dropped"] and not (args.reimport_dropped or args.forget_dropped):
+                lines += [f"  dropped: {d}" for d in report["dropped"]]
+                lines.append(
+                    "the tables above were dropped: run `resink-catalog scan --reimport-dropped` to import their "
+                    "files again, or `--forget-dropped` to stop tracking them"
+                )
+            _print(args, report, lines)
+        elif args.command == "rename":
+            done = cat.rename_table(args.table, args.to)
+            _print(args, done, [f"renamed {done['renamed']} to {done['to']} ({done['sources']} source files follow)"])
+        elif args.command == "drop":
+            full = ".".join(split_name(args.table))
+            if not args.yes:
+                if not sys.stdin.isatty():
+                    raise ImportErrorForUser(f"dropping {full} deletes its data: run again with --yes")
+                if input(f"Drop {full} and delete its data? [y/N] ").strip().lower() not in ("y", "yes"):
+                    print("not dropped")
+                    return 1
+            done = cat.drop_table(args.table)
+            _print(
+                args,
+                done,
+                [
+                    f"dropped {done['dropped']}"
+                    + (
+                        f"; {done['sources']} source files stay, marked dropped (scan offers to import or forget them)"
+                        if done["sources"]
+                        else ""
+                    )
+                ],
+            )
+        elif args.command == "forget":
+            done = cat.forget(args.what)
+            _print(
+                args,
+                done,
+                [f"forgot {len(done['forgotten'])} source files" + "".join(f"\n  {x}" for x in done["forgotten"])],
+            )
     except ImportErrorForUser as e:
         print(f"error: {e}", file=sys.stderr)
         return 2

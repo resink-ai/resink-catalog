@@ -344,3 +344,90 @@ test("a SQLite table shows its database and table, and a skipped file shows why 
   expect(screen.getAllByRole("button", { name: "Review" })).toHaveLength(1); // only the table can be reviewed
   expect(screen.getByRole("button", { name: /Import 1 pending/ })).toBeInTheDocument(); // skipped files are not pending
 });
+
+// ---------- rename, drop, and files whose table was dropped ----------
+
+const detailRoutes = (extra: Record<string, unknown> = {}) =>
+  routes({
+    "GET /api/v1/tables/shop.orders": info,
+    "GET /api/v1/tables/shop.orders/sample": { columns: ["id"], rows: [[1]] },
+    ...extra,
+  });
+
+test("renaming a table asks for the new name and goes to the table under it", async () => {
+  const go = vi.fn();
+  const f = detailRoutes({ "POST /api/v1/tables/shop.orders/rename": { renamed: "shop.orders", to: "crm.sales", sources: 1 } });
+  render(<TableDetail name="shop.orders" go={go} />);
+  await userEvent.click(await screen.findByRole("button", { name: "Rename" }));
+  const box = screen.getByLabelText("New name");
+  await userEvent.clear(box);
+  await userEvent.type(box, "crm.sales");
+  await userEvent.click(screen.getByRole("button", { name: "Rename" }));
+  await waitFor(() => expect(go).toHaveBeenCalledWith("/tables/crm.sales"));
+  const call = f.mock.calls.find((c) => String(c[0]).endsWith("/rename"))!;
+  expect(JSON.parse(String(call[1]?.body))).toEqual({ to: "crm.sales" });
+});
+
+test("a refused rename shows the reason and stays", async () => {
+  const go = vi.fn();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) =>
+      init?.method === "POST"
+        ? { ok: false, status: 400, statusText: "bad", json: async () => ({ detail: "a table named shop.x exists already" }) }
+        : { ok: true, status: 200, statusText: "OK", json: async () => (String(url).includes("/sample") ? { columns: [], rows: [] } : info) },
+    ),
+  );
+  render(<TableDetail name="shop.orders" go={go} />);
+  await userEvent.click(await screen.findByRole("button", { name: "Rename" }));
+  await userEvent.type(screen.getByLabelText("New name"), "x");
+  await userEvent.click(screen.getByRole("button", { name: "Rename" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("exists already");
+  expect(go).not.toHaveBeenCalled();
+});
+
+test("dropping a table asks first, says what stays, and only then deletes", async () => {
+  const go = vi.fn();
+  const f = detailRoutes({ "DELETE /api/v1/tables/shop.orders": { dropped: "shop.orders", sources: 1 } });
+  render(<TableDetail name="shop.orders" go={go} />);
+  await userEvent.click(await screen.findByRole("button", { name: "Drop table" }));
+  const dialog = screen.getByRole("alertdialog", { name: "Drop shop.orders" });
+  expect(dialog).toHaveTextContent("delete its data");
+  expect(dialog).toHaveTextContent("marked dropped");
+  expect(f.mock.calls.some((c) => c[1]?.method === "DELETE")).toBe(false); // nothing happened yet
+  await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Drop table" }));
+  await userEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Drop table" }));
+  await waitFor(() => expect(go).toHaveBeenCalledWith("/tables"));
+  expect(f.mock.calls.filter((c) => c[1]?.method === "DELETE")).toHaveLength(1);
+});
+
+test("a file whose table was dropped offers re-import and forget", async () => {
+  const dropped = { id: 4, root_id: 1, path: "/d/orders.csv", member: "", format: "csv", target_table: "shop.orders", mode: "overwrite", status: "dropped", error: "the table was dropped; import this file again, or forget it", rows: null, column_types: {} };
+  let sources: unknown[] = [dropped];
+  const f = routes({
+    "GET /api/v1/roots": [{ id: 1, path: "/d", name: "d", last_scan: null, counts: { dropped: 1 } }],
+    "GET /api/v1/sources": () => sources,
+    "POST /api/v1/sources/import": () => {
+      sources = [{ ...dropped, status: "imported", error: null }];
+      return [{ source_id: 4, path: dropped.path, table: "shop.orders", outcome: "created", rows: 1, error: null }];
+    },
+    "DELETE /api/v1/sources/4": () => {
+      sources = [{ ...dropped, status: "forgotten", error: null }];
+      return sources[0];
+    },
+  });
+  const first = render(<FoldersView go={() => {}} />);
+  expect(await screen.findByText(/the table was dropped/)).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Review" })).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Re-import shop.orders" }));
+  await waitFor(() => expect(f.mock.calls.some((c) => String(c[0]).endsWith("/sources/import"))).toBe(true));
+  expect(JSON.parse(String(f.mock.calls.find((c) => String(c[0]).endsWith("/sources/import"))![1]?.body))).toEqual({ source_id: 4 });
+  first.unmount();
+  sources = [dropped];
+  render(<FoldersView go={() => {}} />);
+  await userEvent.click(await screen.findByRole("button", { name: "Forget orders.csv" }));
+  await waitFor(() => expect(f.mock.calls.some((c) => c[1]?.method === "DELETE")).toBe(true));
+  expect(await screen.findByText("forgotten")).toBeInTheDocument();
+});

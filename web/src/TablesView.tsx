@@ -10,7 +10,7 @@ export function TablesView({ selected, go }: { selected: string | null; go: (to:
 
   useEffect(() => {
     api.tables().then(setTables).catch((e) => setError(e.message));
-  }, []);
+  }, [selected]); // a rename or a drop changes the list
 
   if (error) return <ErrorNote error={error} />;
   if (!tables) return <p className="muted">Loading…</p>;
@@ -45,13 +45,71 @@ export function TablesView({ selected, go }: { selected: string | null; go: (to:
         </ul>
       </section>
       <section aria-label="Table detail" className="detail">
-        {selected ? <TableDetail key={selected} name={selected} /> : <p className="muted">Select a table.</p>}
+        {selected ? <TableDetail key={selected} name={selected} go={go} /> : <p className="muted">Select a table.</p>}
       </section>
     </div>
   );
 }
 
-export function TableDetail({ name }: { name: string }) {
+/** Rename and drop. A drop deletes the table's data, so it asks first and says what stays. */
+function TableActions({ name, go }: { name: string; go?: (to: string) => void }) {
+  const [mode, setMode] = useState<"rename" | "drop" | null>(null);
+  const [to, setTo] = useState(name);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const run = async (fn: () => Promise<string>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      go?.(await fn());
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="row" aria-label="Table actions">
+      {mode === null && (
+        <>
+          <button onClick={() => { setMode("rename"); setTo(name); }}>Rename</button>
+          <button onClick={() => setMode("drop")}>Drop table</button>
+        </>
+      )}
+      {mode === "rename" && (
+        <form
+          className="row"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void run(async () => `/tables/${(await api.renameTable(name, to.trim())).to}`);
+          }}
+        >
+          <label htmlFor="new-name">New name</label>
+          <input id="new-name" value={to} onChange={(e) => setTo(e.target.value)} />
+          <button type="submit" className="primary" disabled={busy || !to.trim() || to.trim() === name}>
+            Rename
+          </button>
+          <button type="button" onClick={() => setMode(null)}>Cancel</button>
+        </form>
+      )}
+      {mode === "drop" && (
+        <div role="alertdialog" aria-label={`Drop ${name}`} className="row">
+          <span>
+            Drop <code>{name}</code> and delete its data? The files it came from stay and are marked dropped; scan offers to import
+            them again or to forget them.
+          </span>
+          <button className="danger" disabled={busy} onClick={() => void run(async () => { await api.dropTable(name); return "/tables"; })}>
+            Drop table
+          </button>
+          <button onClick={() => setMode(null)}>Cancel</button>
+        </div>
+      )}
+      <ErrorNote error={error} />
+    </div>
+  );
+}
+
+export function TableDetail({ name, go }: { name: string; go?: (to: string) => void }) {
   const [tab, setTab] = useState<Tab>("schema");
   const [info, setInfo] = useState<TableInfo | null>(null);
   const [sample, setSample] = useState<Sample | null>(null);
@@ -73,6 +131,7 @@ export function TableDetail({ name }: { name: string }) {
         {info.name}{" "}
         {info.push_ready ? <Badge tone="ok">ready to push</Badge> : <Badge tone="warn">not pushable: {info.push_blockers.join(", ")}</Badge>}
       </h2>
+      <TableActions name={info.name} go={go} />
       {info.tags.length > 0 && <TagList tags={info.tags} />}
       <div role="tablist" aria-label="Table views" className="tabs">
         {(["schema", "sample", "snapshots", "notes"] as Tab[]).map((t) => (

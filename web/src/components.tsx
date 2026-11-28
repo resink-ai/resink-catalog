@@ -46,4 +46,4 @@ export function Badge({ tone, children }: { tone: "ok" | "warn" | "bad" | "info"
 }
 
 export const statusTone = (s: string): "ok" | "warn" | "bad" | "info" =>
-  s === "imported" ? "ok" : s === "error" || s === "missing" ? "bad" : s === "changed" || s === "clash" || s === "skipped" ? "warn" : "info";
+  s === "imported" ? "ok" : s === "error" || s === "missing" ? "bad" : s === "changed" || s === "clash" || s === "skipped" || s === "dropped" ? "warn" : "info";

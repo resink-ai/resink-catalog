@@ -80,6 +80,11 @@ class TableBody(BaseModel):
 
 class ScanBody(BaseModel):
     apply: bool = False
+    dropped: str | None = None  # 'reimport' or 'forget': what to do with sources whose table was dropped
+
+
+class RenameBody(BaseModel):
+    to: str  # 'namespace.table'
 
 
 def create_app(token: str, home: Path | str | None = None) -> FastAPI:
@@ -131,7 +136,13 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
     def info() -> dict:
         return {"name": "resink-catalog", "version": __version__}
 
-    app.include_router(build_router(lambda: catalog().iceberg))
+    app.include_router(
+        build_router(
+            lambda: catalog().iceberg,
+            on_rename=lambda old, new: catalog()._table_renamed(old, new),
+            on_drop=lambda name: catalog()._table_dropped(name),
+        )
+    )
     app.mount("/mcp", mcp_app)  # MCP over HTTP, behind the same token as every other route
 
     @app.exception_handler(ImportErrorForUser)
@@ -196,6 +207,20 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
     def source_preview(source_id: int, limit: int = 20) -> dict:
         return catalog().preview(source_id, max(1, min(limit, 200)))
 
+    @app.post("/api/v1/tables/{name}/rename")
+    def rename_table(name: str, body: RenameBody) -> dict:
+        return catalog().rename_table(name, body.to)
+
+    @app.delete("/api/v1/tables/{name}")
+    def drop_table(name: str) -> dict:
+        """Drops the table and deletes its data; the files it came from stay as sources marked `dropped`."""
+        return catalog().drop_table(name)
+
+    @app.delete("/api/v1/sources/{source_id}")
+    def forget_source(source_id: int) -> dict:
+        """Stop tracking a file. A table imported from it is not touched."""
+        return catalog().forget_source(source_id)
+
     @app.post("/api/v1/sources/{source_id}/types")
     def source_types(source_id: int, body: TypesBody) -> dict:
         return catalog().set_types(source_id, body.column_types)
@@ -232,7 +257,7 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
 
     @app.post("/api/v1/sources/scan")
     def scan(body: ScanBody | None = None) -> dict:
-        return catalog().scan(apply=bool(body and body.apply))
+        return catalog().scan(apply=bool(body and body.apply), dropped=body.dropped if body else None)
 
     index = STATIC_DIR / "index.html"
     if (STATIC_DIR / "assets").is_dir():

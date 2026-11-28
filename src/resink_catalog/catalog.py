@@ -542,6 +542,9 @@ class Catalog:
                 source_id = row["id"]
                 if table and table != row["target_table"]:
                     conn.execute("UPDATE data_sources SET target_table = ? WHERE id = ?", (table, source_id))
+                conn.execute(
+                    "UPDATE data_sources SET status = 'proposed' WHERE id = ? AND status = 'forgotten'", (source_id,)
+                )
         return source_id
 
     def import_file(
@@ -604,6 +607,9 @@ class Catalog:
                     sid = cur.lastrowid
                 else:
                     sid = row["id"]
+                    conn.execute(
+                        "UPDATE data_sources SET status = 'proposed' WHERE id = ? AND status = 'forgotten'", (sid,)
+                    )
                     current = self.source(sid)
                     if current["target_table"] != target:
                         if current["status"] == "imported":
@@ -710,15 +716,20 @@ class Catalog:
             )
         return ImportResult(src["id"], src["path"], src["target_table"], outcome, rows, error, notes or [])
 
-    def scan(self, apply: bool = False) -> dict:
+    def scan(self, apply: bool = False, dropped: str | None = None) -> dict:
         """Re-check every source and every added folder. Marks changed and missing files, and proposes new ones.
-        With apply=True the changed sources are re-imported."""
+        With apply=True the changed sources are re-imported. A source whose table was dropped is listed under
+        `dropped`; `dropped="reimport"` imports it again, `dropped="forget"` stops tracking it."""
+        if dropped not in (None, "reimport", "forget"):
+            raise ImportErrorForUser("dropped must be 'reimport' or 'forget'")
         report: dict[str, list] = {
             "changed": [],
             "missing": [],
             "unchanged": [],
             "new": [],
+            "dropped": [],
             "imported": [],
+            "forgotten": [],
         }
         with closing(self._conn()) as conn:
             roots = [r["path"] for r in conn.execute("SELECT path FROM data_roots")]
@@ -729,6 +740,18 @@ class Catalog:
                     report["new"].append(_label(s))
         inside: dict[str, set[str] | None] = {}  # the tables each database file holds now
         for s in self.sources():
+            if s["status"] == "imported" and not self._exists(s["target_table"]):
+                # dropped behind our back (the Python API, or a client of the Iceberg REST catalog that did not tell us)
+                self._table_dropped(s["target_table"])
+                s["status"] = "dropped"
+            if s["status"] == "dropped":
+                report["dropped"].append(_label(s) + f" -> {s['target_table']}")
+                if dropped == "reimport":
+                    report["imported"].append(self.import_source(s["id"]).as_dict())
+                elif dropped == "forget":
+                    self.forget_source(s["id"])
+                    report["forgotten"].append(_label(s))
+                continue
             if s["status"] not in ("imported", "changed"):
                 continue
             path = Path(s["path"])
@@ -792,6 +815,104 @@ class Catalog:
                 "(SELECT COUNT(*) FROM data_sources o WHERE o.target_table = data_sources.target_table) = 1"
             )
         return self.source(source_id)
+
+    # ------------------------------------------------------------ rename, drop and forget
+
+    def _valid_name(self, table: str) -> tuple[str, str]:
+        try:
+            ns, name = split_name(table.strip())
+        except ValueError as e:
+            raise ImportErrorForUser(str(e)) from None
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ns) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            raise ImportErrorForUser(
+                f"{table!r} is not a table name: use letters, digits and underscores, as namespace.table"
+            )
+        return ns, name
+
+    def rename_table(self, old: str, new: str) -> dict:
+        """Rename a table. The files it was imported from follow: importing them again updates the renamed table,
+        and tags, notes and push state stay with it."""
+        o, n = split_name(old), self._valid_name(new)
+        if not self._exists(".".join(o)):
+            raise ImportErrorForUser(f"no such table: {'.'.join(o)}")
+        if o == n:
+            raise ImportErrorForUser(f"{'.'.join(o)} already has that name")
+        if self._exists(".".join(n)):
+            raise ImportErrorForUser(f"a table named {'.'.join(n)} exists already")
+        with closing(self._conn()) as conn:
+            other = conn.execute(
+                "SELECT path, member FROM data_sources WHERE target_table = ? AND status != 'skipped'", (".".join(n),)
+            ).fetchone()
+        if other:
+            raise ImportErrorForUser(
+                f"{'.'.join(n)} is the table a file would be imported into ({other['path']}): "
+                "forget that file or choose another name"
+            )
+        self._ensure_namespace(n[0])
+        self.iceberg.rename_table(o, n)
+        followed = self._table_renamed(".".join(o), ".".join(n))
+        return {"renamed": ".".join(o), "to": ".".join(n), "sources": followed}
+
+    def _table_renamed(self, old: str, new: str) -> int:
+        """The state that points at a table follows it to its new name. Returns how many sources followed."""
+        with closing(self._conn()) as conn, conn:
+            moved = conn.execute("UPDATE data_sources SET target_table = ? WHERE target_table = ?", (new, old)).rowcount
+            conn.execute("UPDATE tags SET table_name = ? WHERE table_name = ?", (new, old))
+            for row in conn.execute(
+                "SELECT id, target FROM notes WHERE target = ? OR target LIKE ?", (old, old + ".%")
+            ).fetchall():
+                if row["target"] == old or row["target"].startswith(old + "."):
+                    conn.execute(
+                        "UPDATE notes SET target = ? WHERE id = ?", (new + row["target"][len(old) :], row["id"])
+                    )
+            conn.execute("UPDATE push_state SET table_name = ? WHERE table_name = ?", (new, old))
+            conn.execute("UPDATE push_chain SET table_name = ? WHERE table_name = ?", (new, old))
+        return moved
+
+    def drop_table(self, name: str) -> dict:
+        """Drop a table and delete its data. The sources it was imported from stay, marked `dropped`: scan offers to
+        import them again or to forget them. Tags and notes are kept for when the table comes back."""
+        ident = split_name(name)
+        full = ".".join(ident)
+        try:
+            self.iceberg.load_table(ident)
+        except NoSuchTableError:
+            raise ImportErrorForUser(f"no such table: {full}") from None
+        self.iceberg.purge_table(ident)
+        return {"dropped": full, "sources": self._table_dropped(full)}
+
+    def _table_dropped(self, name: str) -> int:
+        """Sources of a dropped table show it as dropped. Returns how many."""
+        with closing(self._conn()) as conn, conn:
+            return conn.execute(
+                "UPDATE data_sources SET status = 'dropped', table_digest = NULL, rows = NULL, "
+                "error = 'the table was dropped; import this file again, or forget it' "
+                "WHERE target_table = ? AND status NOT IN ('skipped', 'forgotten')",
+                (name,),
+            ).rowcount
+
+    def forget(self, what: str) -> dict:
+        """`forget_source` for the sources whose table is `what` ('namespace.table') or whose file is `what`."""
+        path = str(Path(what).expanduser().resolve())
+        with closing(self._conn()) as conn:
+            rows = conn.execute(
+                "SELECT id, path, member FROM data_sources WHERE (target_table = ? OR path = ?) "
+                "AND status NOT IN ('skipped', 'forgotten') ORDER BY path, member",
+                (what if "." in what else ".".join(split_name(what)), path),
+            ).fetchall()
+        if not rows:
+            raise ImportErrorForUser(f"no tracked file is imported into, or is named, {what}")
+        for r in rows:
+            self.forget_source(r["id"])
+        return {"forgotten": [_label(dict(r)) for r in rows]}
+
+    def forget_source(self, source_id: int) -> dict:
+        """Stop tracking a file. The row stays, as `forgotten`, so adding the folder again does not propose it again;
+        importing the file by name brings it back. A table already imported from it is not touched."""
+        src = self.source(source_id)
+        with closing(self._conn()) as conn, conn:
+            conn.execute("UPDATE data_sources SET status = 'forgotten', error = NULL WHERE id = ?", (source_id,))
+        return self.source(source_id) | {"was": src["status"]}
 
     def _set_status(self, source_id: int, status: str, error: str | None = None) -> None:
         with closing(self._conn()) as conn, conn:

@@ -117,7 +117,25 @@ export function FoldersView({ go }: { go: (to: string) => void }) {
                         {s.error && <div className="muted small">{s.error}</div>}
                       </td>
                       <td>
-                        {s.status !== "skipped" && (
+                        {s.status === "dropped" && (
+                          <>
+                            <button
+                              disabled={busy}
+                              onClick={() => void guard(async () => summarize(await api.importSource(s.id)))}
+                              aria-label={`Re-import ${s.target_table}`}
+                            >
+                              Re-import
+                            </button>{" "}
+                            <button
+                              disabled={busy}
+                              onClick={() => void guard(async () => { await api.forgetSource(s.id); setNotice(`Stopped tracking ${s.path.split("/").pop()}.`); })}
+                              aria-label={`Forget ${s.path.split("/").pop()}`}
+                            >
+                              Forget
+                            </button>
+                          </>
+                        )}
+                        {s.status !== "skipped" && s.status !== "dropped" && s.status !== "forgotten" && (
                           <button onClick={() => setOpen(open === s.id ? null : s.id)} aria-expanded={open === s.id}>
                             {open === s.id ? "Close" : "Review"}
                           </button>

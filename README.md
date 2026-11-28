@@ -47,6 +47,22 @@ Column types can also be set from the command line: `resink-catalog preview sale
 
 From a source checkout the UI has to be built once (Node 20+): `scripts/build_ui.sh`. Released wheels already contain it.
 
+## Renaming and dropping tables
+
+```bash
+resink-catalog rename shop.customers crm.clients      # the files it came from follow the new name
+resink-catalog drop shop.orders --yes                 # deletes the table's data
+resink-catalog scan                                   # lists files whose table was dropped
+resink-catalog scan --reimport-dropped                # ... imports them again
+resink-catalog scan --forget-dropped                  # ... or stops tracking them
+resink-catalog forget shop.orders                     # stop tracking one table's files (or a file's path)
+```
+
+The web UI has *Rename* and *Drop table* on a table's page, and *Re-import* and *Forget* on a file whose table was dropped (Folders). A rename or drop made through the Iceberg REST catalog (DuckDB, PyIceberg) updates the same state.
+
+- **Rename:** the source files, tags, notes and push state of the table follow it, so importing a changed file updates the renamed table instead of creating the old name again.
+- **Drop:** the table and its data are deleted. Its source files stay as sources with the status `dropped` (also when the table was dropped behind the catalog's back: scan finds that). Tags and notes are kept for when the table comes back. A forgotten file is not proposed again by `add-folder` or `scan`; importing it by name brings it back.
+
 ## SQLite databases
 
 A `.sqlite`, `.sqlite3`, `.db` or `.db3` file is one database: `resink-catalog import shop.sqlite` (or add its folder) makes one namespace, named after the file, with one table per table. The file is only read.
