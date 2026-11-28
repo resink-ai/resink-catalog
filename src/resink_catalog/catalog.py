@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import logging
 import re
@@ -22,15 +24,16 @@ from pyiceberg.expressions import EqualTo
 from .home import default_home, ensure_home, init_db
 from .lock import CatalogLock
 from .query import query_arrow, run_query
-from .readers import ReadError, apply_types, detect_format, file_hash, read_file_notes, type_name
+from .readers import ReadError, apply_types, detect_format, file_hash, read_file_notes, skip_reason, type_name
 from .restore_journal import recover as recover_interrupted_restore
+from .sqlite_reader import list_objects, read_table
 from .store import DEFAULT_NAMESPACE, open_iceberg, slug, split_name
 
 log = logging.getLogger(__name__)
 
 SOURCE_COLUMN = "_source_file"  # present in tables built from several export files of one source
 SOURCE_FIELDS = (
-    "id root_id path format content_hash target_table mode last_import status error rows column_types".split()
+    "id root_id path member format content_hash target_table mode last_import status error rows column_types".split()
 )
 DATE_PARTS = re.compile(r"(\d{4}[-_]?\d{2}[-_]?\d{2}|\d{8}|\d{4}[-_]\d{2}|\d+)")
 
@@ -427,7 +430,7 @@ class Catalog:
         src = self.source(source_id)
         out: dict[str, Any] = {"source": src, "columns": [], "rows": [], "error": None, "notes": []}
         try:
-            inferred, out["notes"] = read_file_notes(Path(src["path"]), src["format"])
+            inferred, out["notes"] = self._read_source(src)
         except (ReadError, OSError) as e:
             out["error"] = str(e)
             return out
@@ -470,18 +473,23 @@ class Catalog:
 
     def add_folder(self, folder: Path | str) -> list[dict]:
         """Propose: find data files, group exports of the same source, choose target tables. Imports nothing."""
+        return self.add_folder_report(folder)["sources"]
+
+    def add_folder_report(self, folder: Path | str) -> dict:
+        """`add_folder`, plus the files that are not data files at all (a README, an image), counted by extension.
+        Every other file that is not imported is a source with the status `skipped` and the reason in `error`."""
         root = Path(folder).expanduser().resolve()
         if not root.is_dir():
             raise ImportErrorForUser(f"not a folder: {root}")
-        files = sorted(p for p in root.rglob("*") if p.is_file() and detect_format(p) and not p.name.startswith("."))
-        mine = {str(f) for f in files}
+        units, ignored = _discover(root, self.home.resolve())
+        mine = {(str(u.path), u.member) for u in units}
         with closing(self._conn()) as conn:  # tables other files already import into: a new file may not take them
             taken = {
                 r["target_table"]: r["path"]
-                for r in conn.execute("SELECT path, target_table FROM data_sources")
-                if r["path"] not in mine
+                for r in conn.execute("SELECT path, member, target_table FROM data_sources WHERE status != 'skipped'")
+                if (r["path"], r["member"]) not in mine
             }
-        plans = _plan(files, root, taken)
+        plans = _plan(units, root, taken)
         with closing(self._conn()) as conn, conn:
             conn.execute(
                 "INSERT INTO data_roots (path, name, last_scan) VALUES (?, ?, ?) "
@@ -489,14 +497,17 @@ class Catalog:
                 (str(root), root.name, _now()),
             )
             root_id = conn.execute("SELECT id FROM data_roots WHERE path = ?", (str(root),)).fetchone()[0]
-            for path, plan in plans.items():
+            for (path, member), plan in plans.items():
                 conn.execute(
-                    "INSERT INTO data_sources (root_id, path, format, target_table, mode, status, error) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?) "
-                    "ON CONFLICT(path) DO NOTHING",
+                    "INSERT INTO data_sources (root_id, path, member, format, target_table, mode, status, error) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(path, member) DO UPDATE SET format = excluded.format, "
+                    "target_table = excluded.target_table, status = excluded.status, error = excluded.error "
+                    "WHERE data_sources.status = 'skipped'",  # a file that was skipped may be readable now
                     (
                         root_id,
                         str(path),
+                        member,
                         plan["format"],
                         plan["table"],
                         plan["mode"],
@@ -504,14 +515,19 @@ class Catalog:
                         plan["error"],
                     ),
                 )
-        return [s for s in self.sources() if s["root_id"] == root_id]
+        return {"sources": [s for s in self.sources() if s["root_id"] == root_id], "ignored": ignored}
 
     def register_file(self, path: Path | str, table: str | None = None) -> int:
         """Make a single file a source (status `proposed`) without importing it. Returns the source id."""
         p = Path(path).expanduser().resolve()
         fmt = detect_format(p)
+        if fmt == "sqlite":
+            raise ImportErrorForUser(
+                f"{p.name} is a SQLite database: it has one table per table, so import it as a whole "
+                "(resink-catalog import FILE)"
+            )
         if not p.is_file() or fmt is None:
-            raise ImportErrorForUser(f"not a CSV or Parquet file: {p}")
+            raise ImportErrorForUser(f"not a CSV, Parquet or SQLite file: {p}")
         with closing(self._conn()) as conn, conn:
             row = conn.execute("SELECT id, target_table FROM data_sources WHERE path = ?", (str(p),)).fetchone()
             if row is None:
@@ -538,6 +554,76 @@ class Catalog:
             self.set_types(source_id, column_types)
         return self.import_source(source_id)
 
+    def import_database(self, path: Path | str, namespace: str | None = None) -> list[ImportResult]:
+        """Import a SQLite database file: one namespace (named after the file, or `namespace`) and one table per
+        table. Views and virtual tables are not imported and are listed in the result as `skipped`, with the reason."""
+        p = Path(path).expanduser().resolve()
+        if detect_format(p) != "sqlite":
+            raise ImportErrorForUser(f"not a SQLite database: {p}")
+        try:
+            objects = list_objects(p)
+        except ReadError as e:
+            raise ImportErrorForUser(str(e)) from None
+        ns = slug(namespace, "imported") if namespace else slug(p.stem, "imported")
+        results: list[ImportResult] = []
+        for o in objects:
+            target = f"{ns}.{slug(o.name)}"
+            if o.kind != "table":
+                results.append(ImportResult(0, str(p), target, "skipped", None, _view_reason(o), []))
+                continue
+            with closing(self._conn()) as conn, conn:
+                row = conn.execute(
+                    "SELECT id FROM data_sources WHERE path = ? AND member = ?", (str(p), o.name)
+                ).fetchone()
+                other = conn.execute(
+                    "SELECT path, member FROM data_sources WHERE target_table = ? AND NOT (path = ? AND member = ?) "
+                    "AND status != 'skipped'",
+                    (target, str(p), o.name),
+                ).fetchone()
+                if row is None and other is not None:
+                    results.append(
+                        ImportResult(
+                            0,
+                            str(p),
+                            target,
+                            "error",
+                            None,
+                            f"the table name {target} is already the table of {other['path']}"
+                            + (f" ({other['member']})" if other["member"] else "")
+                            + ": import the database into another namespace",
+                            [],
+                        )
+                    )
+                    continue
+                if row is None:
+                    cur = conn.execute(
+                        "INSERT INTO data_sources (path, member, format, target_table, mode, status) "
+                        "VALUES (?, ?, 'sqlite', ?, 'overwrite', 'proposed')",
+                        (str(p), o.name, target),
+                    )
+                    sid = cur.lastrowid
+                else:
+                    sid = row["id"]
+                    current = self.source(sid)
+                    if current["target_table"] != target:
+                        if current["status"] == "imported":
+                            results.append(
+                                ImportResult(
+                                    sid,
+                                    str(p),
+                                    target,
+                                    "error",
+                                    None,
+                                    f"already imported as {current['target_table']}: a table cannot move to "
+                                    f"another namespace here",
+                                    [],
+                                )
+                            )
+                            continue
+                        conn.execute("UPDATE data_sources SET target_table = ? WHERE id = ?", (target, sid))
+            results.append(self.import_source(sid))
+        return results
+
     def import_folder(self, folder: Path | str) -> list[ImportResult]:
         """Apply the proposal for a folder: import every source of the root that is proposed or changed."""
         root = Path(folder).expanduser().resolve()
@@ -550,11 +636,18 @@ class Catalog:
         ]
         return [self.import_source(s["id"]) for s in todo]
 
+    def _read_source(self, src) -> tuple[pa.Table, list[str]]:
+        if src["format"] == "sqlite":
+            return read_table(Path(src["path"]), src["member"])
+        return read_file_notes(Path(src["path"]), src["format"])
+
     def import_source(self, source_id: int) -> ImportResult:
         with closing(self._conn()) as conn:
             src = conn.execute("SELECT * FROM data_sources WHERE id = ?", (source_id,)).fetchone()
         if src is None:
             raise ImportErrorForUser(f"unknown source {source_id}")
+        if src["status"] == "skipped":
+            return ImportResult(source_id, src["path"], src["target_table"], "skipped", None, src["error"], [])
         path = Path(src["path"])
         target = src["target_table"]
         try:
@@ -563,9 +656,15 @@ class Catalog:
             return self._finish(src, "error", error=f"cannot read file: {e}", status="missing")
         if src["status"] == "imported" and src["content_hash"] == digest and self._exists(target):
             return ImportResult(source_id, src["path"], target, "unchanged", src["rows"])
+        table_digest = None
         try:
-            read, notes = read_file_notes(path, src["format"])
+            read, notes = self._read_source(src)
             data = apply_types(read, json.loads(src["column_types"] or "{}"))
+            if src["format"] == "sqlite":
+                # the file changed, but perhaps not this table: then there is nothing new to write
+                table_digest = _table_digest(data)
+                if src["table_digest"] == table_digest and self._exists(target):
+                    return self._finish(src, "unchanged", rows=data.num_rows, digest=digest, status="imported")
             source_file = None
             if src["mode"] == "append":
                 data = data.append_column(SOURCE_COLUMN, pa.array([path.name] * data.num_rows, pa.string()))
@@ -578,7 +677,9 @@ class Catalog:
             if "type" in str(e).lower() and self._exists(target):
                 hint = " (a column type cannot change on a table that already exists: drop the table and import again)"
             return self._finish(src, "error", error=f"{type(e).__name__}: {e}{hint}")
-        return self._finish(src, "created" if created else "updated", rows=rows, digest=digest, notes=notes)
+        return self._finish(
+            src, "created" if created else "updated", rows=rows, digest=digest, notes=notes, table_digest=table_digest
+        )
 
     def _exists(self, name: str) -> bool:
         try:
@@ -587,18 +688,23 @@ class Catalog:
         except NoSuchTableError:
             return False
 
-    def _finish(self, src, outcome, rows=None, error=None, digest=None, status=None, notes=None) -> ImportResult:
-        ok = outcome in ("created", "updated")
+    def _finish(
+        self, src, outcome, rows=None, error=None, digest=None, status=None, notes=None, table_digest=None
+    ) -> ImportResult:
+        wrote = outcome in ("created", "updated")
+        ok = wrote or outcome == "unchanged"
         with closing(self._conn()) as conn, conn:
             conn.execute(
                 "UPDATE data_sources SET status = ?, error = ?, rows = COALESCE(?, rows), "
-                "content_hash = COALESCE(?, content_hash), last_import = COALESCE(?, last_import) WHERE id = ?",
+                "content_hash = COALESCE(?, content_hash), last_import = COALESCE(?, last_import), "
+                "table_digest = COALESCE(?, table_digest) WHERE id = ?",
                 (
                     status or ("imported" if ok else "error"),
                     error,
                     rows,
                     digest,
-                    _now() if ok else None,
+                    _now() if wrote else None,
+                    table_digest,
                     src["id"],
                 ),
             )
@@ -616,27 +722,39 @@ class Catalog:
         }
         with closing(self._conn()) as conn:
             roots = [r["path"] for r in conn.execute("SELECT path FROM data_roots")]
-        known = {s["path"] for s in self.sources()}
+        known = {(s["path"], s["member"]) for s in self.sources()}
         for root in roots:
             for s in self.add_folder(root):
-                if s["path"] not in known:
-                    report["new"].append(s["path"])
+                if (s["path"], s["member"]) not in known:
+                    report["new"].append(_label(s))
+        inside: dict[str, set[str] | None] = {}  # the tables each database file holds now
         for s in self.sources():
             if s["status"] not in ("imported", "changed"):
                 continue
             path = Path(s["path"])
             if not path.exists():
                 self._set_status(s["id"], "missing")
-                report["missing"].append(s["path"])
-            elif file_hash(path) != s["content_hash"]:
+                report["missing"].append(_label(s))
+                continue
+            if s["format"] == "sqlite":
+                if s["path"] not in inside:
+                    try:
+                        inside[s["path"]] = {o.name for o in list_objects(path) if o.kind == "table"}
+                    except ReadError:
+                        inside[s["path"]] = None  # unreadable now: the hash below says it changed
+                if inside[s["path"]] is not None and s["member"] not in inside[s["path"]]:
+                    self._set_status(s["id"], "missing", "the table is no longer in the database file")
+                    report["missing"].append(_label(s))
+                    continue
+            if file_hash(path) != s["content_hash"]:
                 self._set_status(s["id"], "changed")
-                report["changed"].append(s["path"])
+                report["changed"].append(_label(s))
+                report.setdefault("_ids", []).append(s["id"])
             else:
-                report["unchanged"].append(s["path"])
+                report["unchanged"].append(_label(s))
+        ids = report.pop("_ids", [])
         if apply:
-            for p in report["changed"]:
-                with closing(self._conn()) as conn:
-                    sid = conn.execute("SELECT id FROM data_sources WHERE path = ?", (p,)).fetchone()[0]
+            for sid in ids:
                 report["imported"].append(self.import_source(sid).as_dict())
         return report
 
@@ -675,9 +793,9 @@ class Catalog:
             )
         return self.source(source_id)
 
-    def _set_status(self, source_id: int, status: str) -> None:
+    def _set_status(self, source_id: int, status: str, error: str | None = None) -> None:
         with closing(self._conn()) as conn, conn:
-            conn.execute("UPDATE data_sources SET status = ? WHERE id = ?", (status, source_id))
+            conn.execute("UPDATE data_sources SET status = ?, error = ? WHERE id = ?", (status, error, source_id))
 
 
 def _counts(snapshot) -> dict:
@@ -709,18 +827,73 @@ def _align(data: pa.Table, table) -> pa.Table:
 
 def database_namespace(root: Path, file: Path) -> str:
     """One namespace per database: a file in a subfolder of the added folder belongs to the database named like that
-    subfolder, a file directly in the folder to the database named like the folder."""
+    subfolder, a file directly in the folder to the database named like the folder. A SQLite file is a database
+    itself, named after the file (`sqlite_namespace`)."""
     parts = file.relative_to(root).parts
     return slug(parts[0] if len(parts) > 1 else root.name, "imported")
 
 
-def _plan(files: list[Path], root: Path, taken: dict[str, str] | None = None) -> dict[Path, dict]:
-    """Choose target tables, in one namespace per database (`database_namespace`). Files whose names differ only by
-    digits or dates and whose columns match are exports of one source: they share one table and are appended one
-    file at a time. Two unrelated sources that want the same table name are never renamed behind the user's back: all
-    of them get the status `clash`, say who else wants the name, and wait for the user to choose a table name."""
+def sqlite_namespace(file: Path) -> str:
+    return slug(file.stem, "imported")
+
+
+@dataclass
+class _Unit:
+    """Something add-folder found: a CSV or Parquet file, one table of a SQLite file, or a file it skips."""
+
+    path: Path
+    member: str = ""
+    format: str = ""
+    skip: str | None = None  # why it is not imported
+
+
+def _view_reason(o) -> str:
+    what = "a virtual table" if o.kind == "virtual" else "a view"
+    sql = " ".join((o.sql or "").split())
+    return f"{what}: the catalog has tables, not views, so it is not imported" + (
+        f". Its definition: {sql[:300]}{'…' if len(sql) > 300 else ''}" if sql else ""
+    )
+
+
+def _discover(root: Path, home: Path | None = None) -> tuple[list[_Unit], dict[str, int]]:
+    """The units add-folder works on, and a count of the files that are not data files at all, by extension. The
+    catalog's own data directory (`home`) is never read as data: its files are the catalog."""
+    units: list[_Unit] = []
+    ignored: dict[str, int] = defaultdict(int)
+    for p in sorted(x for x in root.rglob("*") if x.is_file() and not x.name.startswith(".")):
+        if home is not None and home in p.parents:
+            ignored["(the catalog's own data)"] += 1
+            continue
+        fmt = detect_format(p)
+        if fmt in ("csv", "parquet"):
+            units.append(_Unit(p, "", fmt))
+        elif fmt == "sqlite":
+            try:
+                objects = list_objects(p)
+            except ReadError as e:
+                units.append(_Unit(p, "", "sqlite", f"{e}"))
+                continue
+            for o in objects:
+                units.append(_Unit(p, o.name, "sqlite", None if o.kind == "table" else _view_reason(o)))
+            if not objects:
+                units.append(_Unit(p, "", "sqlite", "the database has no tables"))
+        elif (reason := skip_reason(p)) is not None:
+            units.append(_Unit(p, "", p.suffix.lower().lstrip(".") or "file", reason))
+        else:
+            ignored[p.suffix.lower() or "(no extension)"] += 1
+    return units, dict(ignored)
+
+
+def _plan(units: list[_Unit], root: Path, taken: dict[str, str] | None = None) -> dict[tuple[Path, str], dict]:
+    """Choose target tables, in one namespace per database (`database_namespace`, `sqlite_namespace`). CSV or Parquet
+    files whose names differ only by digits or dates and whose columns match are exports of one source: they share
+    one table and are appended one file at a time. Two unrelated sources that want the same table name are never
+    renamed behind the user's back: all of them get the status `clash`, say who else wants the name, and wait for the
+    user to choose a table name. Skipped units keep their reason."""
     from .readers import csv_columns  # local import keeps `import resink_catalog` light
 
+    plans: dict[tuple[Path, str], dict] = {}
+    files = [u.path for u in units if u.format in ("csv", "parquet") and u.skip is None]
     heads: dict[Path, list[str] | None] = {}
     for f in files:
         try:
@@ -735,25 +908,38 @@ def _plan(files: list[Path], root: Path, taken: dict[str, str] | None = None) ->
     groups: dict[tuple, list[Path]] = defaultdict(list)
     for f in files:
         groups[(f.parent, _group_key(f), tuple(heads[f] or ()))].append(f)
-    wanted: list[tuple[list[Path], str, str, str, str | None]] = []  # members, table, mode, status, error
+    # members, table, mode, status, error, member name
+    wanted: list[tuple[list[tuple[Path, str]], str, str, str, str | None]] = []
     for (_, key, cols), members in groups.items():
         ns = database_namespace(root, members[0])
         if not cols:
             for f in members:
                 wanted.append(
-                    ([f], f"{ns}.{slug(f.stem)}", "overwrite", "error", "file could not be read; fix it and run scan")
+                    (
+                        [(f, "")],
+                        f"{ns}.{slug(f.stem)}",
+                        "overwrite",
+                        "error",
+                        "file could not be read; fix it and run scan",
+                    )
                 )
         elif len(members) > 1 and "#" in key:
-            wanted.append((members, f"{ns}.{slug(key.replace('#', ''))}", "append", "proposed", None))
+            wanted.append(
+                ([(m, "") for m in members], f"{ns}.{slug(key.replace('#', ''))}", "append", "proposed", None)
+            )
         else:
             for f in members:
-                wanted.append(([f], f"{ns}.{slug(f.stem)}", "overwrite", "proposed", None))
-    by_table: dict[str, list[list[Path]]] = defaultdict(list)
+                wanted.append(([(f, "")], f"{ns}.{slug(f.stem)}", "overwrite", "proposed", None))
+    for u in units:
+        if u.format == "sqlite" and u.skip is None:
+            wanted.append(
+                ([(u.path, u.member)], f"{sqlite_namespace(u.path)}.{slug(u.member)}", "overwrite", "proposed", None)
+            )
+    by_table: dict[str, list[list[tuple[Path, str]]]] = defaultdict(list)
     for members, table, *_ in wanted:
         by_table[table].append(members)
-    plans: dict[Path, dict] = {}
     for members, table, mode, status, error in wanted:
-        rivals = [m[0] for m in by_table[table] if m is not members]
+        rivals = [m[0][0] for m in by_table[table] if m is not members]
         owner = (taken or {}).get(table)
         if rivals or owner:
             others = [str(r) for r in rivals] + ([owner] if owner else [])
@@ -763,16 +949,42 @@ def _plan(files: list[Path], root: Path, taken: dict[str, str] | None = None) ->
                 f"Choose a table name for this file: resink-catalog import <file> --table {table}_<name>, "
                 "or set the table name in the Folders view"
             )
-        for f in members:
-            plans[f] = _entry(f, table, mode, status, error)
+        for path, member in members:
+            fmt = "sqlite" if member else detect_format(path)
+            plans[(path, member)] = {"format": fmt, "table": table, "mode": mode, "status": status, "error": error}
+    for u in units:
+        if u.skip is not None:
+            if u.format == "sqlite" and u.member:
+                table = f"{sqlite_namespace(u.path)}.{slug(u.member)}"
+            else:
+                table = ""
+            plans[(u.path, u.member)] = {
+                "format": u.format,
+                "table": table,
+                "mode": "overwrite",
+                "status": "skipped",
+                "error": u.skip,
+            }
     return plans
 
 
-def _entry(path: Path, table: str, mode: str, status: str = "proposed", error: str | None = None) -> dict:
-    return {
-        "format": detect_format(path),
-        "table": table,
-        "mode": mode,
-        "status": status,
-        "error": error,
-    }
+def _label(s: dict) -> str:
+    return s["path"] if not s.get("member") else f"{s['path']} ({s['member']})"
+
+
+def _table_digest(table: pa.Table) -> str:
+    """A digest of a table's data and schema, to tell whether a changed file changed this table."""
+    h = hashlib.sha256()
+
+    class Sink(io.RawIOBase):
+        def writable(self) -> bool:
+            return True
+
+        def write(self, b) -> int:
+            h.update(bytes(b))
+            return len(b)
+
+    sink = pa.PythonFile(Sink(), mode="w")
+    with pa.ipc.new_stream(sink, table.schema) as w:
+        w.write_table(table)
+    return h.hexdigest()

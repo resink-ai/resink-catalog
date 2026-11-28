@@ -98,7 +98,10 @@ export function FoldersView({ go }: { go: (to: string) => void }) {
                 <tbody>
                   {mine.map((s) => (
                     <tr key={s.id}>
-                      <td>{s.path.slice(root.path.length + 1)}</td>
+                      <td>
+                        {s.path.slice(root.path.length + 1)}
+                        {s.member && <span className="muted"> › {s.member}</span>}
+                      </td>
                       <td>
                         {s.status === "imported" ? (
                           <a href={`/tables/${s.target_table}`} onClick={(e) => { e.preventDefault(); go(`/tables/${s.target_table}`); }}>{s.target_table}</a>
@@ -108,15 +111,17 @@ export function FoldersView({ go }: { go: (to: string) => void }) {
                           s.target_table
                         )}
                       </td>
-                      <td>{s.mode === "append" ? "append (repeated export)" : "replace"}</td>
+                      <td>{s.status === "skipped" ? "" : s.mode === "append" ? "append (repeated export)" : "replace"}</td>
                       <td>
                         <Badge tone={statusTone(s.status)}>{s.status}</Badge>
                         {s.error && <div className="muted small">{s.error}</div>}
                       </td>
                       <td>
-                        <button onClick={() => setOpen(open === s.id ? null : s.id)} aria-expanded={open === s.id}>
-                          {open === s.id ? "Close" : "Review"}
-                        </button>
+                        {s.status !== "skipped" && (
+                          <button onClick={() => setOpen(open === s.id ? null : s.id)} aria-expanded={open === s.id}>
+                            {open === s.id ? "Close" : "Review"}
+                          </button>
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -145,7 +150,7 @@ export function ChooseName({ source, onDone }: { source: Source; onDone: () => v
         api.setTable(source.id, name.trim()).then(onDone, (err) => setError((err as Error).message));
       }}
     >
-      <label className="sr-only" htmlFor={`table-${source.id}`}>Table name for {source.path.split("/").pop()}</label>
+      <label className="sr-only" htmlFor={`table-${source.id}`}>Table name for {source.path.split("/").pop()}{source.member ? ` ${source.member}` : ""}</label>
       <input id={`table-${source.id}`} value={name} onChange={(e) => setName(e.target.value)} />
       <button type="submit" disabled={!name.trim() || name.trim() === source.target_table}>
         Use this name
@@ -191,7 +196,7 @@ export function SourceReview({ source, onDone }: { source: Source; onDone: (r: I
   };
 
   return (
-    <div className="review" role="region" aria-label={`Review ${source.path.split("/").pop()}`}>
+    <div className="review" role="region" aria-label={`Review ${source.path.split("/").pop()}${source.member ? ` ${source.member}` : ""}`}>
       <h3>Column types</h3>
       <p className="muted">{preview.total_rows ?? "?"} rows. The importer guessed these types; change any that are wrong.</p>
       <ErrorNote error={preview.error} />

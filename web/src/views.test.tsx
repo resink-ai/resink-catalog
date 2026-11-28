@@ -321,3 +321,26 @@ test("the folders view lists the notes of an import under the count", async () =
   expect(status).toHaveTextContent("1 imported, 0 failed.");
   expect(status).toHaveTextContent("d.film: column x: the file gives it no type");
 });
+
+test("a SQLite table shows its database and table, and a skipped file shows why and has nothing to review", async () => {
+  const base = { root_id: 1, mode: "overwrite", rows: null, column_types: {}, content_hash: null };
+  const sources = [
+    { ...base, id: 1, path: "/d/shop.sqlite", member: "orders", format: "sqlite", target_table: "shop.orders", status: "proposed", error: null },
+    {
+      ...base, id: 2, path: "/d/shop.sqlite", member: "big_orders", format: "sqlite", target_table: "shop.big_orders", status: "skipped",
+      error: "a view: the catalog has tables, not views, so it is not imported. Its definition: CREATE VIEW big_orders AS select 1",
+    },
+    { ...base, id: 3, path: "/d/sheet.xlsx", member: "", format: "xlsx", target_table: "", status: "skipped", error: "spreadsheet: export it as CSV" },
+  ];
+  routes({
+    "GET /api/v1/roots": [{ id: 1, path: "/d", name: "d", last_scan: null, counts: { proposed: 1, skipped: 2 } }],
+    "GET /api/v1/sources": sources,
+  });
+  render(<FoldersView go={() => {}} />);
+  expect((await screen.findAllByText("shop.sqlite")).length).toBe(2); // the table and the view of that database
+  expect(screen.getByText("› orders")).toBeInTheDocument();
+  expect(screen.getByText(/a view: the catalog has tables, not views/)).toBeInTheDocument();
+  expect(screen.getByText("spreadsheet: export it as CSV")).toBeInTheDocument();
+  expect(screen.getAllByRole("button", { name: "Review" })).toHaveLength(1); // only the table can be reviewed
+  expect(screen.getByRole("button", { name: /Import 1 pending/ })).toBeInTheDocument(); // skipped files are not pending
+});

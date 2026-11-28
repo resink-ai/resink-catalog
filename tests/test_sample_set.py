@@ -4,6 +4,7 @@ Prints the import success rate. The set is synthetic (see samples.py), so the ra
 """
 
 import json
+from pathlib import Path
 
 import pytest
 from samples import generate
@@ -55,7 +56,11 @@ def _check(cat: Catalog, folder, plan):
 
 def test_add_folder_proposes_without_importing(folder, catalog):
     out, plan = folder
-    proposed = catalog.add_folder(out)
+    found = catalog.add_folder(out)
+    skipped = [s for s in found if s["status"] == "skipped"]
+    assert [Path(s["path"]).name for s in skipped] == ["_expected.json"]  # not a data file the catalog reads: reported
+    assert "JSON is not supported" in skipped[0]["error"]
+    proposed = [s for s in found if s["status"] != "skipped"]
     assert len(proposed) == 50
     assert {s["status"] for s in proposed} == {"proposed"}
     assert catalog.list_tables() == []  # nothing imported yet

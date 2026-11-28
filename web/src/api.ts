@@ -40,6 +40,7 @@ export type Root = { id: number; path: string; name: string; last_scan: string |
 export type Source = {
   id: number;
   path: string;
+  member?: string; // the table of a SQLite database file; empty for a CSV or Parquet file
   format: string;
   target_table: string;
   mode: string;
