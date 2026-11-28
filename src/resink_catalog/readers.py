@@ -68,9 +68,29 @@ def _clean_names(names: list[str]) -> list[str]:
     return out
 
 
-def read_csv(path: Path) -> pa.Table:
+HEAD_BYTES = 256 * 1024  # what add-folder reads of a CSV to learn its columns
+
+
+def csv_columns(path: Path) -> list[str]:
+    """The column names of a CSV, from its first lines only (add-folder and scan must not read every file in full).
+    A file whose first lines cannot tell is read in full."""
     try:
-        text = _decode(path.read_bytes())
+        with path.open("rb") as f:
+            raw = f.read(HEAD_BYTES + 1)
+    except OSError as e:
+        raise ReadError(f"cannot read file: {e}") from e
+    if len(raw) > HEAD_BYTES:  # cut at the last whole line (a decoding error in the cut part is ignored)
+        raw = raw[: raw.rfind(b"\n") + 1] or raw[:HEAD_BYTES]
+        try:
+            return read_csv(path, _raw=raw).schema.names
+        except ReadError:
+            pass
+    return read_csv(path).schema.names
+
+
+def read_csv(path: Path, _raw: bytes | None = None) -> pa.Table:
+    try:
+        text = _decode(path.read_bytes() if _raw is None else _raw)
     except OSError as e:
         raise ReadError(f"cannot read file: {e}") from e
     if not text.strip():

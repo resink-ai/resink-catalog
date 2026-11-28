@@ -716,13 +716,13 @@ def _plan(files: list[Path], root: Path, taken: dict[str, str] | None = None) ->
     digits or dates and whose columns match are exports of one source: they share one table and are appended one
     file at a time. Two unrelated sources that want the same table name are never renamed behind the user's back: all
     of them get the status `clash`, say who else wants the name, and wait for the user to choose a table name."""
-    from .readers import read_csv  # local import keeps `import resink_catalog` light
+    from .readers import csv_columns  # local import keeps `import resink_catalog` light
 
     heads: dict[Path, list[str] | None] = {}
     for f in files:
         try:
             if detect_format(f) == "csv":
-                heads[f] = read_csv(f).schema.names
+                heads[f] = csv_columns(f)
             else:
                 import pyarrow.parquet as pq
 

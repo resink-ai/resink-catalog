@@ -142,3 +142,35 @@ def test_the_cli_lists_clashes_and_fails_the_folder_import(tmp_path, capsys):
     assert "clash" in out and "choose a table name" in out
     assert main(["import", str(root), "--home", home]) == 1
     assert "not imported (name clash)" in capsys.readouterr().err
+
+
+def test_add_folder_reads_only_the_start_of_a_large_csv(tmp_path, catalog, monkeypatch):
+    from resink_catalog import readers
+
+    big = tmp_path / "exports" / "db" / "big.csv"
+    big.parent.mkdir(parents=True)
+    big.write_text("id,name\n" + "\n".join(f"{i},name number {i}" for i in range(120_000)) + "\n")
+    assert big.stat().st_size > 2 * readers.HEAD_BYTES
+    sizes = []
+    real = readers.duckdb.read_csv
+
+    def spy(path, *a, **k):
+        sizes.append(__import__("os").path.getsize(path))
+        return real(path, *a, **k)
+
+    monkeypatch.setattr(readers.duckdb, "read_csv", spy)
+    (s,) = catalog.add_folder(tmp_path / "exports")
+    assert s["status"] == "proposed" and s["target_table"] == "db.big"
+    assert sizes and max(sizes) <= readers.HEAD_BYTES  # a piece of the file, never all of it
+    sizes.clear()
+    catalog.import_folder(tmp_path / "exports")
+    assert max(sizes) > readers.HEAD_BYTES  # the import does read it all
+    assert catalog.query("select count(*) as n from big", namespace="db")["n"].tolist() == [120_000]
+
+
+def test_columns_are_found_when_the_first_lines_cannot_tell(tmp_path):
+    from resink_catalog.readers import HEAD_BYTES, csv_columns
+
+    f = tmp_path / "q.csv"  # one quoted value spanning past the first part of the file
+    f.write_text('id,note\n1,"' + "x" * (HEAD_BYTES * 2) + '"\n2,b\n')
+    assert csv_columns(f) == ["id", "note"]
