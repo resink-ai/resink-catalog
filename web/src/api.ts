@@ -115,6 +115,10 @@ export const api = {
     call<ImportResult[]>("POST", "/api/v1/sources/import", { source_id: id, column_types }),
   importFolder: (root: string) => call<ImportResult[]>("POST", "/api/v1/sources/import", { root }),
   scan: () => call("POST", "/api/v1/sources/scan"),
+  renameTable: (name: string, to: string) =>
+    call<{ renamed: string; to: string; sources: number }>("POST", `/api/v1/tables/${enc(name)}/rename`, { to }),
+  dropTable: (name: string) => call<{ dropped: string; sources: number }>("DELETE", `/api/v1/tables/${enc(name)}`),
+  forgetSource: (id: number) => call<Source>("DELETE", `/api/v1/sources/${id}`),
   setTable: (id: number, table: string) => call<Source>("POST", `/api/v1/sources/${id}/table`, { table }),
   /** `namespace` is the default for table names written without one. */
   query: (sql: string, namespace?: string) =>
