@@ -44,6 +44,7 @@ def _bearer(request: Request) -> str | None:
 class QueryBody(BaseModel):
     sql: str
     limit: int = 1000
+    namespace: str | None = None  # default namespace for table names written without one
 
 
 class RootBody(BaseModel):
@@ -69,6 +70,10 @@ class NoteBody(BaseModel):
 
 class TypesBody(BaseModel):
     column_types: dict[str, str]
+
+
+class TableBody(BaseModel):
+    table: str  # 'namespace.table'
 
 
 class ScanBody(BaseModel):
@@ -155,7 +160,7 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
 
     @app.post("/api/v1/query")
     def query(body: QueryBody) -> dict:
-        return catalog().query_json(body.sql, body.limit)
+        return catalog().query_json(body.sql, body.limit, body.namespace)
 
     @app.get("/api/v1/sources")
     def sources(status: str | None = None) -> list[dict]:
@@ -192,6 +197,11 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
     @app.post("/api/v1/sources/{source_id}/types")
     def source_types(source_id: int, body: TypesBody) -> dict:
         return catalog().set_types(source_id, body.column_types)
+
+    @app.post("/api/v1/sources/{source_id}/table")
+    def source_table(source_id: int, body: TableBody) -> dict:
+        """Choose the table a proposed file imports into (the way out of a `clash`)."""
+        return catalog().set_table(source_id, body.table)
 
     @app.post("/api/v1/roots")
     def add_root(body: RootBody) -> list[dict]:

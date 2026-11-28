@@ -7,6 +7,7 @@ from SQL is switched off, so a query can only see catalog tables.
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
@@ -14,6 +15,8 @@ import duckdb
 import pyarrow as pa
 from fastapi.encoders import jsonable_encoder
 from pyiceberg.catalog import Catalog as IcebergCatalog
+
+from .store import DEFAULT_NAMESPACE
 
 DEFAULT_LIMIT = 1000
 
@@ -33,18 +36,127 @@ def check_read_only(con: duckdb.DuckDBPyConnection, sql: str) -> None:
         raise QueryError("only read-only SELECT statements are allowed")
 
 
-def _mentioned(catalog: IcebergCatalog, sql: str) -> list[tuple[str, str]]:
-    lowered = sql.lower()
-    out = []
-    for ns in catalog.list_namespaces():
-        for ident in catalog.list_tables(ns):
-            if re.search(rf"\b{re.escape(ident[-1].lower())}\b", lowered):
-                out.append(ident)
-    return out
+USE_STATEMENT = re.compile(r'^\s*use\s+("(?:[^"]|"")+"|[A-Za-z_][\w$]*)\s*;', re.IGNORECASE)
+RESOLVED_SCHEMA = "_resolved"  # unqualified names that were resolved to a table; the query's search path
 
 
-def query_arrow(catalog: IcebergCatalog, sql: str, limit: int | None = None) -> pa.Table:
-    """Run a read-only query; `limit` (if given) is pushed into the SQL."""
+def _split_use(sql: str, namespace: str | None) -> tuple[str, str | None]:
+    """`USE ns; SELECT ...` chooses the default namespace for this query, like the `namespace` argument."""
+    m = USE_STATEMENT.match(sql)
+    if not m:
+        return sql, namespace
+    name = m.group(1)
+    if name.startswith('"'):
+        name = name[1:-1].replace('""', '"')
+    return sql[m.end() :], name
+
+
+def _table_refs(con: duckdb.DuckDBPyConnection, sql: str) -> tuple[list[tuple[str, str]], set[str]]:
+    """The tables the SELECT names as (schema, name), schema empty when unqualified, and the names of its CTEs."""
+    try:
+        ast = json.loads(con.execute("SELECT json_serialize_sql(?)", [sql.strip().rstrip(";")]).fetchall()[0][0])
+    except duckdb.Error as e:
+        raise QueryError(f"cannot parse SQL: {str(e).splitlines()[0]}") from e
+    if ast.get("error"):
+        raise QueryError(f"cannot parse SQL: {ast.get('error_message', 'syntax error')}")
+    refs: list[tuple[str, str]] = []
+    ctes: set[str] = set()
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            if node.get("type") == "BASE_TABLE":
+                refs.append((node.get("schema_name") or "", node["table_name"]))
+            if isinstance(node.get("cte_map"), dict):
+                ctes.update(str(e["key"]).lower() for e in node["cte_map"].get("map", []))
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(ast)
+    return refs, ctes
+
+
+def _catalog_tables(catalog: IcebergCatalog) -> list[tuple[str, str]]:
+    return [tuple(ident) for ns in catalog.list_namespaces() for ident in catalog.list_tables(ns)]
+
+
+def _resolve(
+    catalog: IcebergCatalog, refs: list[tuple[str, str]], ctes: set[str], namespace: str | None
+) -> tuple[list[tuple[str, str]], dict[str, tuple[str, str]]]:
+    """Which catalog tables a query needs, and which table each unqualified name means.
+
+    An unqualified name is looked up in the default namespace when one is given. Without one it means the table of
+    that name in `main` (where single imported files go) or, failing that, the only table of that name in the
+    catalog; several tables of that name are ambiguous and the query is refused with the choices listed."""
+    tables = _catalog_tables(catalog)
+    known = {(ns.lower(), name.lower()): (ns, name) for ns, name in tables}
+    spaces = {ns.lower(): ns for ns, _ in tables} | {ns[0].lower(): ns[0] for ns in catalog.list_namespaces()}
+    default = None
+    if namespace:
+        default = spaces.get(namespace.lower())
+        if default is None:
+            raise QueryError(
+                f"unknown namespace {namespace!r}; the namespaces are: {', '.join(sorted(spaces.values()))}"
+            )
+    needed: dict[tuple[str, str], None] = {}
+    unqualified: dict[str, tuple[str, str]] = {}
+    for schema, name in refs:
+        if schema:
+            hit = known.get((schema.lower(), name.lower()))
+            if hit:
+                needed[hit] = None
+            continue
+        if name.lower() in ctes or name.lower() in unqualified:
+            continue
+        if default is not None:
+            hit = known.get((default.lower(), name.lower()))
+        else:
+            hit = known.get((DEFAULT_NAMESPACE, name.lower()))
+            if hit is None:
+                same = [t for t in tables if t[1].lower() == name.lower()]
+                if len(same) > 1:
+                    options = ", ".join(f"{ns}.{n}" for ns, n in sorted(same))
+                    raise QueryError(
+                        f"the table name {name!r} is ambiguous: it exists in {options}. "
+                        "Write namespace.table, or choose a default namespace (the namespace argument, or `USE ns;`)"
+                    )
+                hit = same[0] if same else None
+        if hit:
+            unqualified[name.lower()] = hit
+            needed[hit] = None
+    return list(needed), unqualified
+
+
+def _explain(catalog: IcebergCatalog, error: str, namespace: str | None) -> str:
+    """The first line of a DuckDB catalog error, with what a user needs to fix a name."""
+    m = re.search(r'Table with name "?([^"\s]+)"? does not exist', error)
+    if m:
+        name = m.group(1)
+        tables = _catalog_tables(catalog)
+        prefix, dot, bare = name.rpartition(".")
+        spaces = sorted({ns for ns, _ in tables})
+        if dot and prefix.lower() not in {x.lower() for x in spaces}:
+            return f"namespace {prefix!r} not found; the namespaces with tables are: {', '.join(spaces) or '(none)'}"
+        name = bare or name
+        elsewhere = sorted(f"{ns}.{n}" for ns, n in tables if n.lower() == name.lower())
+        where = f" in the namespace {namespace!r}" if namespace else ""
+        hint = f" It exists as {', '.join(elsewhere)}: write it with its namespace." if elsewhere else ""
+        return (
+            f"table {name!r} not found{where}.{hint} Tables are written namespace.table, or choose a default namespace."
+        )
+    m = re.search(r'Schema with name "?([^"\s]+)"? does not exist', error)
+    if m:
+        spaces = sorted({ns for ns, _ in _catalog_tables(catalog)})
+        return f"namespace {m.group(1)!r} not found; the namespaces with tables are: {', '.join(spaces) or '(none)'}"
+    return error
+
+
+def query_arrow(catalog: IcebergCatalog, sql: str, limit: int | None = None, namespace: str | None = None) -> pa.Table:
+    """Run a read-only query; `limit` (if given) is pushed into the SQL. `namespace` is the default namespace for
+    names written without one (a leading `USE ns;` does the same)."""
+    sql, namespace = _split_use(sql, namespace)
     # No file, network or extension access, whatever the SQL says: external access off, extensions neither
     # auto-installed nor auto-loaded, and the settings locked so a statement cannot switch them back on.
     con = duckdb.connect(
@@ -54,28 +166,36 @@ def query_arrow(catalog: IcebergCatalog, sql: str, limit: int | None = None) -> 
             "autoload_known_extensions": False,
         }
     )
+    con.execute(f'CREATE SCHEMA "{RESOLVED_SCHEMA}"')
+    con.execute(f"SET search_path = '{RESOLVED_SCHEMA},main'")
     con.execute("SET lock_configuration = true")
     try:
         check_read_only(con, sql)
-        for i, ident in enumerate(_mentioned(catalog, sql)):
-            ns, name = ident[0], ident[-1]
+        refs, ctes = _table_refs(con, sql)
+        needed, unqualified = _resolve(catalog, refs, ctes, namespace)
+        for i, ident in enumerate(needed):  # only the tables the query names are read
+            ns, name = ident
             con.register(f"_src{i}", catalog.load_table(ident).scan().to_arrow())
             con.execute(f'CREATE SCHEMA IF NOT EXISTS "{ns}"')
             con.execute(f'CREATE VIEW "{ns}"."{name}" AS SELECT * FROM _src{i}')
+        for plain, ident in unqualified.items():
+            con.execute(f'CREATE VIEW "{RESOLVED_SCHEMA}"."{plain}" AS SELECT * FROM "{ident[0]}"."{ident[1]}"')
         text = sql.strip().rstrip(";")
         if limit is not None:
             text = f"SELECT * FROM ({text}) AS _q LIMIT {int(limit)}"
         try:
             return con.sql(text).to_arrow_table()
         except duckdb.Error as e:
-            raise QueryError(str(e).splitlines()[0]) from e
+            raise QueryError(_explain(catalog, str(e).splitlines()[0], namespace)) from e
     finally:
         con.close()
 
 
-def run_query(catalog: IcebergCatalog, sql: str, limit: int = DEFAULT_LIMIT) -> dict[str, Any]:
+def run_query(
+    catalog: IcebergCatalog, sql: str, limit: int = DEFAULT_LIMIT, namespace: str | None = None
+) -> dict[str, Any]:
     """JSON-friendly result for the HTTP API: at most `limit` rows, `truncated` says if there were more."""
-    table = query_arrow(catalog, sql, limit + 1)
+    table = query_arrow(catalog, sql, limit + 1, namespace)
     rows = table.to_pylist()
     return {
         "columns": table.column_names,

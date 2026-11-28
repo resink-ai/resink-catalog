@@ -99,10 +99,13 @@ def build_server(get_catalog: Callable[[], Catalog]) -> MCPServer:
     def query_sql(
         sql: Annotated[str, Field(description="one read-only SELECT; refer to tables as namespace.table")],
         limit: Annotated[int, Field(ge=1, le=MAX_QUERY_ROWS)] = 100,
+        namespace: Annotated[
+            str | None, Field(description="default namespace for table names written without one (like `USE ns;`)")
+        ] = None,
     ) -> dict:
         """Run read-only SQL over the tables. Anything that is not a single SELECT is refused (no inserts, updates,
         deletes, DDL, COPY, ATTACH or file access). Returns columns, rows and whether more rows existed."""
-        return _guard(lambda: get_catalog().query_json(sql, limit))
+        return _guard(lambda: get_catalog().query_json(sql, limit, namespace))
 
     @mcp.tool(annotations=READ_ONLY)
     def list_sources(

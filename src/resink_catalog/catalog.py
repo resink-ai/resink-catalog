@@ -374,13 +374,13 @@ class Catalog:
         """The current snapshot as a pandas DataFrame."""
         return self.iceberg.load_table(split_name(name)).scan().to_pandas()
 
-    def query(self, sql: str, limit: int | None = None):
+    def query(self, sql: str, limit: int | None = None, namespace: str | None = None):
         """Read-only SQL over all tables as a pandas DataFrame. Tables are 'namespace.table', or just 'table'
-        for the default namespace."""
-        return query_arrow(self.iceberg, sql, limit).to_pandas()
+        in `namespace` (without one: in `main`, or the only table of that name)."""
+        return query_arrow(self.iceberg, sql, limit, namespace).to_pandas()
 
-    def query_json(self, sql: str, limit: int = 1000) -> dict:
-        return run_query(self.iceberg, sql, limit=limit)
+    def query_json(self, sql: str, limit: int = 1000, namespace: str | None = None) -> dict:
+        return run_query(self.iceberg, sql, limit=limit, namespace=namespace)
 
     # ----------------------------------------------------------------- sources
 
@@ -472,8 +472,14 @@ class Catalog:
         if not root.is_dir():
             raise ImportErrorForUser(f"not a folder: {root}")
         files = sorted(p for p in root.rglob("*") if p.is_file() and detect_format(p) and not p.name.startswith("."))
-        ns = slug(root.name, "imported")
-        plans = _plan(files, ns)
+        mine = {str(f) for f in files}
+        with closing(self._conn()) as conn:  # tables other files already import into: a new file may not take them
+            taken = {
+                r["target_table"]: r["path"]
+                for r in conn.execute("SELECT path, target_table FROM data_sources")
+                if r["path"] not in mine
+            }
+        plans = _plan(files, root, taken)
         with closing(self._conn()) as conn, conn:
             conn.execute(
                 "INSERT INTO data_roots (path, name, last_scan) VALUES (?, ?, ?) "
@@ -631,6 +637,41 @@ class Catalog:
                 report["imported"].append(self.import_source(sid).as_dict())
         return report
 
+    def set_table(self, source_id: int, table: str) -> dict:
+        """Choose the table a source imports into (the way out of a name clash). Not for a source already imported:
+        its table is renamed instead."""
+        src = self.source(source_id)
+        if src["status"] == "imported":
+            raise ImportErrorForUser(f"{Path(src['path']).name} is already imported into {src['target_table']}")
+        try:
+            ns, name = split_name(table.strip())
+        except ValueError as e:
+            raise ImportErrorForUser(str(e)) from None
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ns) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            raise ImportErrorForUser(
+                f"{table!r} is not a table name: use letters, digits and underscores, as namespace.table"
+            )
+        target = f"{ns}.{name}"
+        with closing(self._conn()) as conn, conn:
+            other = conn.execute(
+                "SELECT path FROM data_sources WHERE target_table = ? AND id != ? AND mode != 'append'",
+                (target, source_id),
+            ).fetchone()
+            if other:
+                raise ImportErrorForUser(f"{target} is already the table of {other['path']}: choose another name")
+            conn.execute(
+                "UPDATE data_sources SET target_table = ?, mode = 'overwrite', "
+                "status = CASE WHEN status = 'clash' THEN 'proposed' ELSE status END, "
+                "error = CASE WHEN status = 'clash' THEN NULL ELSE error END WHERE id = ?",
+                (target, source_id),
+            )
+            # the others of the clash may have it to themselves now
+            conn.execute(
+                "UPDATE data_sources SET status = 'proposed', error = NULL WHERE status = 'clash' AND "
+                "(SELECT COUNT(*) FROM data_sources o WHERE o.target_table = data_sources.target_table) = 1"
+            )
+        return self.source(source_id)
+
     def _set_status(self, source_id: int, status: str) -> None:
         with closing(self._conn()) as conn, conn:
             conn.execute("UPDATE data_sources SET status = ? WHERE id = ?", (status, source_id))
@@ -663,16 +704,25 @@ def _align(data: pa.Table, table) -> pa.Table:
     return pa.table(columns, schema=target)
 
 
-def _plan(files: list[Path], namespace: str) -> dict[Path, dict]:
-    """Choose target tables. Files whose names differ only by digits or dates and whose columns match are exports
-    of one source: they share one table and are appended one file at a time."""
-    from .readers import read_csv  # local import keeps `import resink_catalog` light
+def database_namespace(root: Path, file: Path) -> str:
+    """One namespace per database: a file in a subfolder of the added folder belongs to the database named like that
+    subfolder, a file directly in the folder to the database named like the folder."""
+    parts = file.relative_to(root).parts
+    return slug(parts[0] if len(parts) > 1 else root.name, "imported")
+
+
+def _plan(files: list[Path], root: Path, taken: dict[str, str] | None = None) -> dict[Path, dict]:
+    """Choose target tables, in one namespace per database (`database_namespace`). Files whose names differ only by
+    digits or dates and whose columns match are exports of one source: they share one table and are appended one
+    file at a time. Two unrelated sources that want the same table name are never renamed behind the user's back: all
+    of them get the status `clash`, say who else wants the name, and wait for the user to choose a table name."""
+    from .readers import csv_columns  # local import keeps `import resink_catalog` light
 
     heads: dict[Path, list[str] | None] = {}
     for f in files:
         try:
             if detect_format(f) == "csv":
-                heads[f] = read_csv(f).schema.names
+                heads[f] = csv_columns(f)
             else:
                 import pyarrow.parquet as pq
 
@@ -682,30 +732,36 @@ def _plan(files: list[Path], namespace: str) -> dict[Path, dict]:
     groups: dict[tuple, list[Path]] = defaultdict(list)
     for f in files:
         groups[(f.parent, _group_key(f), tuple(heads[f] or ()))].append(f)
-    plans: dict[Path, dict] = {}
-    used: dict[str, int] = defaultdict(int)
-
-    def unique(name: str) -> str:  # unrelated sources never share a table name
-        used[name] += 1
-        return name if used[name] == 1 else f"{name}_{used[name]}"
-
+    wanted: list[tuple[list[Path], str, str, str, str | None]] = []  # members, table, mode, status, error
     for (_, key, cols), members in groups.items():
+        ns = database_namespace(root, members[0])
         if not cols:
             for f in members:
-                plans[f] = _entry(
-                    f,
-                    unique(f"{namespace}.{slug(f.stem)}"),
-                    "overwrite",
-                    "error",
-                    "file could not be read; fix it and run scan",
+                wanted.append(
+                    ([f], f"{ns}.{slug(f.stem)}", "overwrite", "error", "file could not be read; fix it and run scan")
                 )
         elif len(members) > 1 and "#" in key:
-            table = unique(f"{namespace}.{slug(key.replace('#', ''))}")
-            for f in members:
-                plans[f] = _entry(f, table, "append")
+            wanted.append((members, f"{ns}.{slug(key.replace('#', ''))}", "append", "proposed", None))
         else:
             for f in members:
-                plans[f] = _entry(f, unique(f"{namespace}.{slug(f.stem)}"), "overwrite")
+                wanted.append(([f], f"{ns}.{slug(f.stem)}", "overwrite", "proposed", None))
+    by_table: dict[str, list[list[Path]]] = defaultdict(list)
+    for members, table, *_ in wanted:
+        by_table[table].append(members)
+    plans: dict[Path, dict] = {}
+    for members, table, mode, status, error in wanted:
+        rivals = [m[0] for m in by_table[table] if m is not members]
+        owner = (taken or {}).get(table)
+        if rivals or owner:
+            others = [str(r) for r in rivals] + ([owner] if owner else [])
+            status = "clash"
+            error = (
+                f"the table name {table} is wanted by more than one file ({'; '.join(others)}). "
+                f"Choose a table name for this file: resink-catalog import <file> --table {table}_<name>, "
+                "or set the table name in the Folders view"
+            )
+        for f in members:
+            plans[f] = _entry(f, table, mode, status, error)
     return plans
 
 

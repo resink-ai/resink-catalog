@@ -105,7 +105,10 @@ export const api = {
     call<ImportResult[]>("POST", "/api/v1/sources/import", { source_id: id, column_types }),
   importFolder: (root: string) => call<ImportResult[]>("POST", "/api/v1/sources/import", { root }),
   scan: () => call("POST", "/api/v1/sources/scan"),
-  query: (sql: string) => call<QueryResult>("POST", "/api/v1/query", { sql }),
+  setTable: (id: number, table: string) => call<Source>("POST", `/api/v1/sources/${id}/table`, { table }),
+  /** `namespace` is the default for table names written without one. */
+  query: (sql: string, namespace?: string) =>
+    call<QueryResult>("POST", "/api/v1/query", { sql, ...(namespace ? { namespace } : {}) }),
 };
 
 /** Only the choices that differ from what was inferred need to be sent (and remembered). */
