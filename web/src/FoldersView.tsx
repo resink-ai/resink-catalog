@@ -72,6 +72,11 @@ export function FoldersView({ go }: { go: (to: string) => void }) {
               <div>
                 <strong>{root.name}</strong> <span className="muted">{root.path}</span>
                 <div className="muted">{Object.entries(root.counts).map(([k, v]) => `${v} ${k}`).join(" · ")}</div>
+                {mine.some((s) => s.status === "clash") && (
+                  <div role="note" className="warn-note">
+                    Some files want the same table name. They are not imported until you choose a name for each.
+                  </div>
+                )}
               </div>
               <button disabled={busy || pending === 0} onClick={() => void guard(async () => summarize(await api.importFolder(root.path)))}>
                 Import {pending} pending
@@ -96,6 +101,8 @@ export function FoldersView({ go }: { go: (to: string) => void }) {
                       <td>
                         {s.status === "imported" ? (
                           <a href={`/tables/${s.target_table}`} onClick={(e) => { e.preventDefault(); go(`/tables/${s.target_table}`); }}>{s.target_table}</a>
+                        ) : s.status === "clash" ? (
+                          <ChooseName source={s} onDone={() => void refresh()} />
                         ) : (
                           s.target_table
                         )}
@@ -122,6 +129,28 @@ export function FoldersView({ go }: { go: (to: string) => void }) {
         );
       })}
     </div>
+  );
+}
+
+/** A file whose table name another file wants too: the user chooses its name; nothing is renamed for them. */
+export function ChooseName({ source, onDone }: { source: Source; onDone: () => void }) {
+  const [name, setName] = useState(source.target_table);
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <form
+      className="row"
+      onSubmit={(e) => {
+        e.preventDefault();
+        api.setTable(source.id, name.trim()).then(onDone, (err) => setError((err as Error).message));
+      }}
+    >
+      <label className="sr-only" htmlFor={`table-${source.id}`}>Table name for {source.path.split("/").pop()}</label>
+      <input id={`table-${source.id}`} value={name} onChange={(e) => setName(e.target.value)} />
+      <button type="submit" disabled={!name.trim() || name.trim() === source.target_table}>
+        Use this name
+      </button>
+      <ErrorNote error={error} />
+    </form>
   );
 }
 

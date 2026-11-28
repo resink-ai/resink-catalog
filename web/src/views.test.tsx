@@ -1,7 +1,7 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { App } from "./App";
-import { SourceReview } from "./FoldersView";
+import { FoldersView, SourceReview } from "./FoldersView";
 import { SqlView } from "./SqlView";
 import { TableDetail } from "./TablesView";
 
@@ -222,4 +222,72 @@ test("long note lists come a page at a time, with a button for the next page", a
   expect(await screen.findByText("note 3")).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: /Show more notes/ })).toBeNull();
   expect(f).toBeDefined();
+});
+
+// ---------- default namespace and name clashes ----------
+
+test("SQL view: a default namespace is sent with the query and chips drop it for that namespace", async () => {
+  sessionStorage.clear();
+  const f = routes({
+    "GET /api/v1/tables": [
+      { name: "pagila.customer", columns: [], snapshots: 1, rows: 2, tags: [] },
+      { name: "chinook.customer", columns: [], snapshots: 1, rows: 1, tags: [] },
+    ],
+    "POST /api/v1/query": { columns: ["n"], rows: [[2]], truncated: false },
+  });
+  render(<SqlView />);
+  await userEvent.selectOptions(await screen.findByLabelText("Default namespace"), "pagila");
+  await userEvent.click(screen.getByRole("button", { name: "pagila.customer" }));
+  expect(screen.getByLabelText("SQL query")).toHaveValue('select * from "customer" limit 20'); // plain name
+  await userEvent.click(screen.getByRole("button", { name: "chinook.customer" }));
+  expect(screen.getByLabelText("SQL query")).toHaveValue('select * from "chinook"."customer" limit 20'); // other namespace
+  await userEvent.clear(screen.getByLabelText("SQL query"));
+  await userEvent.type(screen.getByLabelText("SQL query"), "select count(*) from customer");
+  await userEvent.click(screen.getByRole("button", { name: "Run" }));
+  await screen.findByRole("cell", { name: "2" });
+  const call = f.mock.calls.find((c) => String(c[0]).includes("/query"))!;
+  expect(JSON.parse(String(call[1]?.body))).toEqual({ sql: "select count(*) from customer", namespace: "pagila" });
+});
+
+test("SQL view: with no default namespace chosen, none is sent; the choice is remembered in this tab", async () => {
+  sessionStorage.clear();
+  const f = routes({
+    "GET /api/v1/tables": [{ name: "a.t", columns: [], snapshots: 1, rows: 1, tags: [] }],
+    "POST /api/v1/query": { columns: ["n"], rows: [[1]], truncated: false },
+  });
+  const first = render(<SqlView />);
+  await userEvent.type(await screen.findByLabelText("SQL query"), "select 1");
+  await userEvent.click(screen.getByRole("button", { name: "Run" }));
+  await screen.findByRole("cell", { name: "1" });
+  expect(JSON.parse(String(f.mock.calls.find((c) => String(c[0]).includes("/query"))![1]?.body))).toEqual({ sql: "select 1" });
+  await userEvent.selectOptions(screen.getByLabelText("Default namespace"), "a");
+  first.unmount();
+  render(<SqlView />);
+  expect(await screen.findByLabelText("Default namespace")).toHaveValue("a");
+});
+
+test("a file in a name clash asks for a table name and saves the one chosen", async () => {
+  const clash = (id: number, path: string): Record<string, unknown> => ({
+    id, root_id: 1, path, format: "csv", target_table: "db.orders", mode: "overwrite", status: "clash",
+    error: "the table name db.orders is wanted by more than one file", rows: null, column_types: {},
+  });
+  let sources = [clash(1, "/d/db/orders.csv"), clash(2, "/d/db/old/orders.csv")];
+  const f = routes({
+    "GET /api/v1/roots": [{ id: 1, path: "/d", name: "d", last_scan: null, counts: { clash: 2 } }],
+    "GET /api/v1/sources": () => sources,
+    "POST /api/v1/sources/2/table": (_u: string, init?: RequestInit) => {
+      sources = sources.map((s) => (s.id === 2 ? { ...s, status: "proposed", error: null, target_table: JSON.parse(String(init?.body)).table } : s));
+      return sources[1];
+    },
+  });
+  render(<FoldersView go={() => {}} />);
+  expect(await screen.findByRole("note")).toHaveTextContent(/want the same table name/);
+  const box = screen.getByLabelText("Table name for orders.csv", { selector: "#table-2" });
+  await userEvent.clear(box);
+  await userEvent.type(box, "db.orders_old");
+  await userEvent.click(within(box.closest("form")!).getByRole("button", { name: "Use this name" }));
+  await waitFor(() => expect(f.mock.calls.some((c) => String(c[0]).endsWith("/sources/2/table"))).toBe(true));
+  const call = f.mock.calls.find((c) => String(c[0]).endsWith("/sources/2/table"))!;
+  expect(JSON.parse(String(call[1]?.body))).toEqual({ table: "db.orders_old" });
+  expect(await screen.findByText("db.orders_old")).toBeInTheDocument();
 });

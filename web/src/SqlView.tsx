@@ -5,12 +5,36 @@ import { DataTable, ErrorNote } from "./components";
 /** Every part is quoted so unusual names still parse. */
 export const quoted = (name: string) => name.split(".").map((p) => `"${p.replace(/"/g, '""')}"`).join(".");
 
+const NS_KEY = "resink-catalog.sql-namespace";
+const remembered = () => {
+  try {
+    return sessionStorage.getItem(NS_KEY) ?? "";
+  } catch {
+    return "";
+  }
+};
+
 export function SqlView() {
   const [sql, setSql] = useState("");
   const [tables, setTables] = useState<string[]>([]);
+  const [namespace, setNamespace] = useState(remembered);
   useEffect(() => {
     api.tables().then((t) => setTables(t.map((x) => x.name))).catch(() => setTables([]));
   }, []);
+  const namespaces = [...new Set(tables.map((t) => t.split(".")[0]))].sort();
+  const choose = (ns: string) => {
+    setNamespace(ns);
+    try {
+      sessionStorage.setItem(NS_KEY, ns);
+    } catch {
+      /* a private window: the choice lasts until the page closes */
+    }
+  };
+  // a table of the default namespace can be written without it
+  const select = (t: string) => {
+    const [ns, ...rest] = t.split(".");
+    return namespace && ns === namespace ? `select * from ${quoted(rest.join("."))} limit 20` : `select * from ${quoted(t)} limit 20`;
+  };
   const [result, setResult] = useState<QueryResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
@@ -19,7 +43,7 @@ export function SqlView() {
     setRunning(true);
     setError(null);
     try {
-      setResult(await api.query(sql));
+      setResult(await api.query(sql, namespace || undefined));
     } catch (e) {
       setResult(null);
       setError((e as Error).message);
@@ -31,11 +55,27 @@ export function SqlView() {
   return (
     <div>
       <h2>SQL</h2>
-      <p className="muted">Read-only. Refer to tables as <code>namespace.table</code>. Press Ctrl+Enter to run.</p>
+      <p className="muted">
+        Read-only. Refer to tables as <code>namespace.table</code>, or by name alone in the default namespace. Press Ctrl+Enter to
+        run.
+      </p>
+      {namespaces.length > 0 && (
+        <div className="row">
+          <label htmlFor="default-namespace">Default namespace</label>
+          <select id="default-namespace" value={namespace} onChange={(e) => choose(e.target.value)}>
+            <option value="">none (main, or a name used only once)</option>
+            {namespaces.map((ns) => (
+              <option key={ns} value={ns}>
+                {ns}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
       {tables.length > 0 && (
         <div className="chips" aria-label="Tables">
           {tables.map((t) => (
-            <button key={t} className="chip" onClick={() => setSql(`select * from ${quoted(t)} limit 20`)}>
+            <button key={t} className="chip" onClick={() => setSql(select(t))}>
               {t}
             </button>
           ))}

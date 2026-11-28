@@ -189,11 +189,20 @@ def run_command(args) -> int:
     try:
         if args.command == "add-folder":
             found = cat.add_folder(args.path)
+            clashes = [s for s in found if s["status"] == "clash"]
             _print(
                 args,
                 found,
                 [f"{s['status']:9} {s['mode']:9} {s['target_table']:30} {s['path']}" for s in found]
-                + [f"{len(found)} files proposed. Nothing imported yet: run `resink-catalog import {args.path}`."],
+                + [f"{len(found)} files proposed. Nothing imported yet: run `resink-catalog import {args.path}`."]
+                + (
+                    [
+                        f"{len(clashes)} files want a table name that another file wants too; they are not imported "
+                        "until you choose a table name for each: resink-catalog import <file> --table <ns.table>"
+                    ]
+                    if clashes
+                    else []
+                ),
             )
         elif args.command == "import":
             types = _parse_types(args.type)
@@ -208,7 +217,18 @@ def run_command(args) -> int:
                 [r.as_dict() for r in results],
                 [f"{r.outcome:9} {r.table:30} {r.path}" + (f"  ({r.error})" if r.error else "") for r in results],
             )
-            return 1 if any(r.outcome == "error" for r in results) else 0
+            waiting = (
+                [
+                    x
+                    for x in cat.sources("clash")
+                    if args.path.is_dir() and x["path"].startswith(str(args.path.resolve()))
+                ]
+                if args.path.is_dir()
+                else []
+            )
+            for x in waiting:
+                print(f"not imported (name clash) {x['target_table']:30} {x['path']}", file=sys.stderr)
+            return 1 if waiting or any(r.outcome == "error" for r in results) else 0
         elif args.command == "preview":
             p = args.path.expanduser().resolve()
             view = cat.preview(cat.register_file(p))

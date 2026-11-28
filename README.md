@@ -39,8 +39,8 @@ Security model:
 `resink-catalog serve` prints a link and opens it. The link carries the access token in the URL *fragment* (`/#token=...`), which browsers never send to any server. The page keeps it in memory and in `sessionStorage` (this tab, this origin including the port), removes it from the address bar, and sends it as a Bearer header. There is no cookie: a cookie would go to every service on `127.0.0.1`, whatever its port. Browser requests with another `Origin` are refused.
 
 - **Tables:** list, schema, sample rows, snapshot history, and whether the table can be pushed to Resink cloud.
-- **Folders:** add a folder to get a proposal (nothing is imported), review a file, change inferred column types, import one file or all pending ones.
-- **SQL:** read-only queries with Ctrl+Enter; one `SELECT` only.
+- **Folders:** add a folder to get a proposal (nothing is imported), review a file, change inferred column types, import one file or all pending ones. A folder of databases (a subfolder per database) gets one namespace per subfolder, named after it; files directly in the folder go to the namespace named after the folder. If two files want the same table name in one namespace, both wait with the status `clash` and you choose a table name for each (here, or `resink-catalog import FILE --table ns.name`): nothing is renamed for you.
+- **SQL:** read-only queries with Ctrl+Enter; one `SELECT` only. Choose a *default namespace* to write plain table names (`select count(*) from customer`).
 - Light and dark themes follow the system, or can be forced with the button (remembered).
 
 Column types can also be set from the command line: `resink-catalog preview sales.csv` shows what was inferred, and `resink-catalog import sales.csv --type id=string --type day=date` overrides it (types: string, long, double, boolean, date, timestamp). The choice is remembered for later imports of that file. A type cannot change on a table that already exists.
@@ -54,7 +54,7 @@ claude mcp add resink-catalog -- resink-catalog mcp      # Claude Code; Codex: s
 resink-catalog agent-kit install --claude --codex        # skills: data-interview, table-tidy-up
 ```
 
-Seven tools: `list_tables`, `describe_table`, `sample_table`, `query_sql` (one read-only `SELECT`; everything else is refused), `list_sources`, `add_tags`, `write_note`. The AI cannot import, change or delete anything. Its tags and notes are stored with their author (`ai` or `user`), shown in the web UI under each table's *Notes and tags* tab marked `ai`, and you can delete any of them there. Transports: `resink-catalog mcp` on stdio, and `/mcp` on the local server behind the access token (`Authorization: Bearer <token>`). Tables are `namespace.table`; single-file imports go to the namespace `main`, so `main.t` or just `t`.
+Seven tools: `list_tables`, `describe_table`, `sample_table`, `query_sql` (one read-only `SELECT`; everything else is refused), `list_sources`, `add_tags`, `write_note`. The AI cannot import, change or delete anything. Its tags and notes are stored with their author (`ai` or `user`), shown in the web UI under each table's *Notes and tags* tab marked `ai`, and you can delete any of them there. Transports: `resink-catalog mcp` on stdio, and `/mcp` on the local server behind the access token (`Authorization: Bearer <token>`). Tables are `namespace.table`; single-file imports go to the namespace `main`, so `main.t` or just `t`. `query_sql` also takes a `namespace`, the default for table names written without one.
 
 `scripts/check_claude_code.sh` checks, by hand, that real Claude Code attaches (add `--ask` for a short real conversation). It is not part of the test run.
 
@@ -166,3 +166,11 @@ uv run ruff check . && uv run ruff format --check .
 ## License
 
 Apache-2.0, see `LICENSE`. Licences of everything we depend on: `THIRD_PARTY_LICENSES.md` (permissive only; a test keeps it current). Contributions: `CONTRIBUTING.md`.
+
+## Table names in SQL
+
+A table is `namespace.table`. A name written without a namespace is looked up like this:
+- With a **default namespace** (the `namespace` field of `POST /api/v1/query`, the `namespace` argument of the MCP tool `query_sql`, the selector in the web UI, or a leading `USE ns;` in the SQL), in that namespace only.
+- Without one: in `main` if it has the table, otherwise the one table of that name in the whole catalog. If several namespaces have it, the query is refused and the choices are listed.
+
+Only the tables a query names are read; a name inside a string, an alias or a CTE does not load anything.
