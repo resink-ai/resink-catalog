@@ -40,6 +40,7 @@ export type Root = { id: number; path: string; name: string; last_scan: string |
 export type Source = {
   id: number;
   path: string;
+  member?: string; // the table of a SQLite database file; empty for a CSV or Parquet file
   format: string;
   target_table: string;
   mode: string;
@@ -55,8 +56,17 @@ export type Preview = {
   rows: Record<string, unknown>[];
   total_rows?: number;
   error: string | null;
+  notes?: string[];
 };
-export type ImportResult = { source_id: number; path: string; table: string; outcome: string; rows: number | null; error: string | null };
+export type ImportResult = {
+  source_id: number;
+  path: string;
+  table: string;
+  outcome: string;
+  rows: number | null;
+  error: string | null;
+  notes?: string[]; // what was changed to make the file importable
+};
 export type QueryResult = { columns: string[]; rows: unknown[][]; truncated: boolean };
 
 export const TYPE_NAMES = ["string", "long", "double", "boolean", "date", "timestamp"] as const;

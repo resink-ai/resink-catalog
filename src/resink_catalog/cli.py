@@ -18,6 +18,7 @@ from .app import create_app
 from .catalog import Catalog, ImportErrorForUser
 from .home import default_home, ensure_home, init_db, load_or_create_token
 from .lock import CatalogInUse, CatalogLock
+from .readers import detect_format
 
 DEFAULT_PORT = 8765
 HOST = "127.0.0.1"  # the address in every link; the catalog listens only here...
@@ -139,8 +140,9 @@ def build_parser() -> argparse.ArgumentParser:
         q.add_argument("--home", type=Path, default=None, help="data directory")
         q.add_argument("--json", action="store_true", help="print machine-readable output")
         if name == "import":
-            q.add_argument("path", type=Path, help="a CSV or Parquet file, or a folder added with add-folder")
+            q.add_argument("path", type=Path, help="a CSV, Parquet or SQLite file, or a folder added with add-folder")
             q.add_argument("--table", help="target table, 'name' or 'namespace.name' (single file only)")
+            q.add_argument("--namespace", help="for a SQLite database: the namespace (default: named after the file)")
             q.add_argument(
                 "--type",
                 action="append",
@@ -153,6 +155,10 @@ def build_parser() -> argparse.ArgumentParser:
         else:
             q.add_argument("--apply", action="store_true", help="re-import the sources that changed")
     return parser
+
+
+def _where(s: dict) -> str:
+    return s["path"] if not s.get("member") else f"{s['path']} [{s['member']}]"
 
 
 def _print(args, payload, lines) -> None:
@@ -188,44 +194,75 @@ def run_command(args) -> int:
     cat = Catalog(args.home or default_home())
     try:
         if args.command == "add-folder":
-            found = cat.add_folder(args.path)
-            clashes = [s for s in found if s["status"] == "clash"]
-            _print(
-                args,
-                found,
-                [f"{s['status']:9} {s['mode']:9} {s['target_table']:30} {s['path']}" for s in found]
-                + [f"{len(found)} files proposed. Nothing imported yet: run `resink-catalog import {args.path}`."]
-                + (
-                    [
-                        f"{len(clashes)} files want a table name that another file wants too; they are not imported "
-                        "until you choose a table name for each: resink-catalog import <file> --table <ns.table>"
-                    ]
-                    if clashes
-                    else []
-                ),
-            )
+            report = cat.add_folder_report(args.path)
+            found, ignored = report["sources"], report["ignored"]
+            by = {k: [s for s in found if s["status"] == k] for k in {s["status"] for s in found}}
+            todo = [s for s in found if s["status"] in ("proposed", "changed", "error")]
+            lines = [
+                f"{s['status']:9} {s['mode']:9} {s['target_table']:30} {_where(s)}"
+                for s in found
+                if s["status"] != "skipped"
+            ]
+            lines += [
+                f"skipped   {'':9} {s['target_table']:30} {_where(s)}: {s['error']}" for s in by.get("skipped", [])
+            ]
+            if ignored:
+                lines.append(
+                    "not data files, ignored: " + ", ".join(f"{n} {ext}" for ext, n in sorted(ignored.items()))
+                )
+            if todo:
+                lines.append(f"{len(todo)} to import. Nothing imported yet: run `resink-catalog import {args.path}`.")
+            if by.get("clash"):
+                lines.append(
+                    f"{len(by['clash'])} files want a table name that another file wants too; they are not imported "
+                    "until you choose a table name for each: resink-catalog import <file> --table <ns.table>"
+                )
+            skipped = by.get("skipped", [])
+            nothing = not [s for s in found if s["status"] != "skipped"]
+            if nothing:
+                lines.append(
+                    f"nothing to import in {args.path}: "
+                    + (
+                        f"{len(skipped)} data files were skipped (see above)"
+                        if skipped
+                        else "no CSV, Parquet or SQLite files found"
+                    )
+                )
+            _print(args, found, lines)
+            if nothing:
+                return 1
         elif args.command == "import":
             types = _parse_types(args.type)
+            sqlite = args.path.is_file() and detect_format(args.path.expanduser().resolve()) == "sqlite"
             if args.path.is_dir():
                 if types:
                     raise ImportErrorForUser("--type applies to one file, not to a folder")
                 results = cat.import_folder(args.path)
+            elif sqlite:
+                if types or args.table:
+                    raise ImportErrorForUser(
+                        "--type and --table apply to one CSV or Parquet file; a SQLite database becomes one "
+                        "namespace (use --namespace) with one table per table"
+                    )
+                results = cat.import_database(args.path, args.namespace)
             else:
                 results = [cat.import_file(args.path, args.table, types or None)]
-            _print(
-                args,
-                [r.as_dict() for r in results],
-                [f"{r.outcome:9} {r.table:30} {r.path}" + (f"  ({r.error})" if r.error else "") for r in results],
-            )
-            waiting = (
-                [
-                    x
-                    for x in cat.sources("clash")
-                    if args.path.is_dir() and x["path"].startswith(str(args.path.resolve()))
-                ]
-                if args.path.is_dir()
-                else []
-            )
+            lines = [
+                line
+                for r in results
+                for line in [f"{r.outcome:9} {r.table:30} {r.path}" + (f"  ({r.error})" if r.error else "")]
+                + [f"          note: {n}" for n in r.notes]
+            ]
+            waiting = [
+                x for x in cat.sources("clash") if args.path.is_dir() and x["path"].startswith(str(args.path.resolve()))
+            ]
+            skipped = [
+                x
+                for x in cat.sources("skipped")
+                if args.path.is_dir() and x["path"].startswith(str(args.path.resolve()))
+            ]
+            lines += [f"skipped   {x['target_table']:30} {_where(x)}: {x['error']}" for x in skipped]
+            _print(args, [r.as_dict() for r in results], lines)
             for x in waiting:
                 print(f"not imported (name clash) {x['target_table']:30} {x['path']}", file=sys.stderr)
             return 1 if waiting or any(r.outcome == "error" for r in results) else 0

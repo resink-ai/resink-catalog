@@ -291,3 +291,56 @@ test("a file in a name clash asks for a table name and saves the one chosen", as
   expect(JSON.parse(String(call[1]?.body))).toEqual({ table: "db.orders_old" });
   expect(await screen.findByText("db.orders_old")).toBeInTheDocument();
 });
+
+test("what was changed to make a file importable is shown in the preview and after the import", async () => {
+  const source = { id: 3, path: "/d/film.parquet", format: "parquet", target_table: "d.film", mode: "overwrite", status: "proposed", error: null, rows: null, column_types: {} };
+  const note = "column x: the file gives it no type (every value is null); stored as a nullable string.";
+  routes({
+    "GET /api/v1/sources/3/preview": { source, columns: [{ name: "x", inferred: "string", type: "string" }], rows: [{ x: null }], total_rows: 1, error: null, notes: [note] },
+    "POST /api/v1/sources/import": [{ source_id: 3, path: "/d/film.parquet", table: "d.film", outcome: "created", rows: 1, error: null, notes: [note] }],
+  });
+  const done = vi.fn();
+  render(<SourceReview source={source} onDone={done} />);
+  expect(await screen.findByRole("note")).toHaveTextContent("stored as a nullable string");
+  await userEvent.click(screen.getByRole("button", { name: "Import this file" }));
+  await waitFor(() => expect(done).toHaveBeenCalled());
+  expect(done.mock.calls[0][0][0].notes).toEqual([note]);
+});
+
+test("the folders view lists the notes of an import under the count", async () => {
+  const note = "column x: the file gives it no type (every value is null); stored as a nullable string.";
+  const src = { id: 1, root_id: 1, path: "/d/film.parquet", format: "parquet", target_table: "d.film", mode: "overwrite", status: "proposed", error: null, rows: null, column_types: {} };
+  routes({
+    "GET /api/v1/roots": [{ id: 1, path: "/d", name: "d", last_scan: null, counts: { proposed: 1 } }],
+    "GET /api/v1/sources": [src],
+    "POST /api/v1/sources/import": [{ source_id: 1, path: src.path, table: "d.film", outcome: "created", rows: 1, error: null, notes: [note] }],
+  });
+  render(<FoldersView go={() => {}} />);
+  await userEvent.click(await screen.findByRole("button", { name: /Import 1 pending/ }));
+  const status = await screen.findByRole("status");
+  expect(status).toHaveTextContent("1 imported, 0 failed.");
+  expect(status).toHaveTextContent("d.film: column x: the file gives it no type");
+});
+
+test("a SQLite table shows its database and table, and a skipped file shows why and has nothing to review", async () => {
+  const base = { root_id: 1, mode: "overwrite", rows: null, column_types: {}, content_hash: null };
+  const sources = [
+    { ...base, id: 1, path: "/d/shop.sqlite", member: "orders", format: "sqlite", target_table: "shop.orders", status: "proposed", error: null },
+    {
+      ...base, id: 2, path: "/d/shop.sqlite", member: "big_orders", format: "sqlite", target_table: "shop.big_orders", status: "skipped",
+      error: "a view: the catalog has tables, not views, so it is not imported. Its definition: CREATE VIEW big_orders AS select 1",
+    },
+    { ...base, id: 3, path: "/d/sheet.xlsx", member: "", format: "xlsx", target_table: "", status: "skipped", error: "spreadsheet: export it as CSV" },
+  ];
+  routes({
+    "GET /api/v1/roots": [{ id: 1, path: "/d", name: "d", last_scan: null, counts: { proposed: 1, skipped: 2 } }],
+    "GET /api/v1/sources": sources,
+  });
+  render(<FoldersView go={() => {}} />);
+  expect((await screen.findAllByText("shop.sqlite")).length).toBe(2); // the table and the view of that database
+  expect(screen.getByText("› orders")).toBeInTheDocument();
+  expect(screen.getByText(/a view: the catalog has tables, not views/)).toBeInTheDocument();
+  expect(screen.getByText("spreadsheet: export it as CSV")).toBeInTheDocument();
+  expect(screen.getAllByRole("button", { name: "Review" })).toHaveLength(1); // only the table can be reviewed
+  expect(screen.getByRole("button", { name: /Import 1 pending/ })).toBeInTheDocument(); // skipped files are not pending
+});

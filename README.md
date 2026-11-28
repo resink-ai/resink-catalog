@@ -1,6 +1,6 @@
 # resink-catalog
 
-Local Catalog: turns data files on your computer (CSV, Parquet, exports) into queryable Iceberg tables, and can push them to Resink cloud. Free and open source (Apache-2.0).
+Local Catalog: turns data files on your computer (CSV, Parquet, SQLite databases, exports) into queryable Iceberg tables, and can push them to Resink cloud. Free and open source (Apache-2.0).
 
 **Status: L4 (release candidate).** CSV and Parquet files become Iceberg tables; the catalog speaks Iceberg REST; you can query it with read-only SQL, browse, review and import from a web UI, and let your own AI (Claude Code, Codex) look at it over MCP and write notes and tags back. No push yet.
 
@@ -46,6 +46,17 @@ Security model:
 Column types can also be set from the command line: `resink-catalog preview sales.csv` shows what was inferred, and `resink-catalog import sales.csv --type id=string --type day=date` overrides it (types: string, long, double, boolean, date, timestamp). The choice is remembered for later imports of that file. A type cannot change on a table that already exists.
 
 From a source checkout the UI has to be built once (Node 20+): `scripts/build_ui.sh`. Released wheels already contain it.
+
+## SQLite databases
+
+A `.sqlite`, `.sqlite3`, `.db` or `.db3` file is one database: `resink-catalog import shop.sqlite` (or add its folder) makes one namespace, named after the file, with one table per table. The file is only read.
+
+- **Types.** Each column keeps the type its declaration says when every value fits it: INTEGER and BOOLEAN become long (SQLite's BOOLEAN is 0 and 1), REAL double, NUMERIC and DECIMAL(p,s) decimal when the values fit exactly, TEXT string, BLOB binary. SQLite is loosely typed, so the stored values decide: an INTEGER column that holds `''` becomes a string, and the import result lists every such column with a value that shows why. **DATE, DATETIME, TIMESTAMP and TIME columns stay text**, as SQLite stores them: SQL written for them (`substr(d, 1, 4)`, `d LIKE '2020%'`) keeps working. Turn a column into a date with a column type override.
+- **Views** and virtual tables are not imported (the catalog has tables, not views). They are listed as `skipped` with the reason and the view's definition, in the import result and in the Folders view.
+- **Re-import.** When the file changes, `scan --apply` (or importing again) reads it again and writes a new snapshot for each table whose data changed; the other tables of the file get none. A table that is gone from the file is shown as `missing`.
+- **Several databases.** Each SQLite file in a folder is its own namespace. Two files with the same name give a name clash you choose a table name for.
+
+Any file add-folder does not import is listed with a reason (a spreadsheet, JSON, a compressed file, a `.db` that is not SQLite); files that are not data at all (a README, an image) are counted. A folder with nothing to import makes `add-folder` exit with an error.
 
 ## Let your AI look at your data (MCP)
 

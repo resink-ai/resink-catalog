@@ -20,6 +20,7 @@ from .catalog import Catalog, ImportErrorForUser
 from .iceberg_rest import build_router
 from .mcp_server import build_server
 from .query import QueryError
+from .readers import detect_format
 
 PUBLIC_PATHS = frozenset({"/healthz"})
 PROTECTED_PREFIXES = ("/api/", "/iceberg/", "/mcp")  # everything else is the page's own static files
@@ -56,6 +57,7 @@ class ImportBody(BaseModel):
     file: str | None = None  # or import one file
     source_id: int | None = None  # or import one source of a proposal
     table: str | None = None
+    namespace: str | None = None  # a SQLite database file: the namespace (default: named after the file)
     column_types: dict[str, str] | None = None  # override inferred types (file or source_id only)
 
 
@@ -220,6 +222,12 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
             if body.column_types is not None:
                 catalog().set_types(body.source_id, body.column_types)
             return [catalog().import_source(body.source_id).as_dict()]
+        if detect_format(Path(body.file).expanduser()) == "sqlite":
+            if body.table or body.column_types:
+                raise HTTPException(
+                    400, "`table` and `column_types` apply to one CSV or Parquet file, not to a database"
+                )
+            return [r.as_dict() for r in catalog().import_database(body.file, body.namespace)]
         return [catalog().import_file(body.file, body.table, body.column_types).as_dict()]
 
     @app.post("/api/v1/sources/scan")

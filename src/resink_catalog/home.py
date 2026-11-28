@@ -9,7 +9,7 @@ from contextlib import closing
 from pathlib import Path
 
 HOME_ENV = "RESINK_CATALOG_HOME"
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 # Our own tables (design section 5). Iceberg metadata lives in PyIceberg's SQL catalog tables in the same file.
@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS data_roots (
 CREATE TABLE IF NOT EXISTS data_sources (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     root_id INTEGER REFERENCES data_roots(id),
-    path TEXT NOT NULL UNIQUE,
+    path TEXT NOT NULL,
+    member TEXT NOT NULL DEFAULT '',  -- a table of a SQLite database file ('' for a CSV or Parquet file)
     format TEXT NOT NULL,
     content_hash TEXT,
     target_table TEXT NOT NULL,
@@ -32,7 +33,9 @@ CREATE TABLE IF NOT EXISTS data_sources (
     status TEXT NOT NULL,
     error TEXT,
     rows INTEGER,
-    column_types TEXT
+    column_types TEXT,
+    table_digest TEXT,  -- a SQLite table's data, to tell a changed file from a changed table
+    UNIQUE (path, member)
 );
 CREATE TABLE IF NOT EXISTS tags (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -69,6 +72,37 @@ CREATE TABLE IF NOT EXISTS push_chain (
     PRIMARY KEY (table_name, workspace_id, target)
 );
 """
+
+
+def _rebuild_data_sources(conn: sqlite3.Connection) -> None:
+    """Add `member` and `table_digest`, and make (path, member) the key instead of `path` alone. SQLite cannot drop
+    a UNIQUE constraint, so the table is rebuilt; every row and id is kept."""
+    conn.execute("ALTER TABLE data_sources RENAME TO data_sources_v5")
+    conn.execute(
+        """CREATE TABLE data_sources (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            root_id INTEGER REFERENCES data_roots(id),
+            path TEXT NOT NULL,
+            member TEXT NOT NULL DEFAULT '',
+            format TEXT NOT NULL,
+            content_hash TEXT,
+            target_table TEXT NOT NULL,
+            mode TEXT NOT NULL DEFAULT 'overwrite',
+            last_import TEXT,
+            status TEXT NOT NULL,
+            error TEXT,
+            rows INTEGER,
+            column_types TEXT,
+            table_digest TEXT,
+            UNIQUE (path, member)
+        )"""
+    )
+    conn.execute(
+        "INSERT INTO data_sources (id, root_id, path, format, content_hash, target_table, mode, last_import, status, "
+        "error, rows, column_types) SELECT id, root_id, path, format, content_hash, target_table, mode, last_import, "
+        "status, error, rows, column_types FROM data_sources_v5"
+    )
+    conn.execute("DROP TABLE data_sources_v5")
 
 
 def default_home() -> Path:
@@ -114,6 +148,9 @@ def init_db(home: Path) -> Path:
         columns = {r[1] for r in conn.execute("PRAGMA table_info(data_sources)")}
         if "column_types" not in columns:  # a catalog created by L1 (schema version 2)
             conn.execute("ALTER TABLE data_sources ADD COLUMN column_types TEXT")
+            columns.add("column_types")
+        if "member" not in columns:  # before SQLite databases: a source was a file, and `path` was unique by itself
+            _rebuild_data_sources(conn)
         conn.execute(
             "INSERT INTO meta (key, value) VALUES ('schema_version', ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
