@@ -130,6 +130,7 @@ class Plan:
     type: pa.DataType
     how: str  # long | double | string | text-of-any | date | timestamp | time | boolean | decimal | binary
     note: str | None = None
+    empty_null: bool = False  # the empty strings stored in a numeric column are read as null
 
 
 def _counts(con: sqlite3.Connection, table: str, cols: list[tuple[str, str]]) -> dict[str, dict[str, int]]:
@@ -181,6 +182,19 @@ def plan_column(con: sqlite3.Connection, table: str, name: str, declared: str, c
     kind = _kind(declared)
     shown = declared or "(none)"
     col = _q(name)
+    empties = 0
+    if texts and ints + reals and kind in ("integer", "real", "numeric", "decimal"):
+        empties = con.execute(
+            f"SELECT COUNT(*) FROM {_q(table)} WHERE typeof({col}) = 'text' AND {col} = ''"
+        ).fetchone()[0]
+    if empties and empties == texts:  # numbers and '' only: '' is "no value", read as null
+        base = plan_column(con, table, name, declared, {**c, "text": 0, "null": c.get("null", 0) + empties})
+        if base.how in ("long", "double", "decimal"):
+            note = (
+                f"column {name}: declared {shown}; {empties} empty-string values ('') were read as null, "
+                "so the numbers stay numbers"
+            )
+            return Plan(base.name, declared, base.type, base.how, note, empty_null=True)
 
     def as_text(why: str) -> Plan:
         return Plan(
@@ -272,6 +286,8 @@ def _type_text(t: pa.DataType) -> str:
 
 def _convert(plan: Plan, values: list):
     h = plan.how
+    if plan.empty_null:
+        values = [None if v == "" else v for v in values]
     if h == "double":
         return pa.array([None if v is None else float(v) for v in values], pa.float64())
     if h in ("long", "string", "binary"):

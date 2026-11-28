@@ -128,8 +128,8 @@ export function FoldersView({ go }: { go: (to: string) => void }) {
                             </button>{" "}
                             <button
                               disabled={busy}
-                              onClick={() => void guard(async () => { await api.forgetSource(s.id); setNotice(`Stopped tracking ${s.path.split("/").pop()}.`); })}
-                              aria-label={`Forget ${s.path.split("/").pop()}`}
+                              onClick={() => void guard(async () => { await api.forgetSource(s.id); setNotice(`Stopped tracking ${s.member ? s.member + " of " : ""}${s.path.split("/").pop()}.`); })}
+                              aria-label={`Forget ${s.member ? s.member + " of " : ""}${s.path.split("/").pop()}`}
                             >
                               Forget
                             </button>
