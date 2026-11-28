@@ -206,7 +206,12 @@ def run_command(args) -> int:
             _print(
                 args,
                 [r.as_dict() for r in results],
-                [f"{r.outcome:9} {r.table:30} {r.path}" + (f"  ({r.error})" if r.error else "") for r in results],
+                [
+                    line
+                    for r in results
+                    for line in [f"{r.outcome:9} {r.table:30} {r.path}" + (f"  ({r.error})" if r.error else "")]
+                    + [f"          note: {n}" for n in r.notes]
+                ],
             )
             return 1 if any(r.outcome == "error" for r in results) else 0
         elif args.command == "preview":

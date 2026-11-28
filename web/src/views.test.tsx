@@ -1,7 +1,7 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { App } from "./App";
-import { SourceReview } from "./FoldersView";
+import { FoldersView, SourceReview } from "./FoldersView";
 import { SqlView } from "./SqlView";
 import { TableDetail } from "./TablesView";
 
@@ -222,4 +222,34 @@ test("long note lists come a page at a time, with a button for the next page", a
   expect(await screen.findByText("note 3")).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: /Show more notes/ })).toBeNull();
   expect(f).toBeDefined();
+});
+
+test("what was changed to make a file importable is shown in the preview and after the import", async () => {
+  const source = { id: 3, path: "/d/film.parquet", format: "parquet", target_table: "d.film", mode: "overwrite", status: "proposed", error: null, rows: null, column_types: {} };
+  const note = "column x: the file gives it no type (every value is null); stored as a nullable string.";
+  routes({
+    "GET /api/v1/sources/3/preview": { source, columns: [{ name: "x", inferred: "string", type: "string" }], rows: [{ x: null }], total_rows: 1, error: null, notes: [note] },
+    "POST /api/v1/sources/import": [{ source_id: 3, path: "/d/film.parquet", table: "d.film", outcome: "created", rows: 1, error: null, notes: [note] }],
+  });
+  const done = vi.fn();
+  render(<SourceReview source={source} onDone={done} />);
+  expect(await screen.findByRole("note")).toHaveTextContent("stored as a nullable string");
+  await userEvent.click(screen.getByRole("button", { name: "Import this file" }));
+  await waitFor(() => expect(done).toHaveBeenCalled());
+  expect(done.mock.calls[0][0][0].notes).toEqual([note]);
+});
+
+test("the folders view lists the notes of an import under the count", async () => {
+  const note = "column x: the file gives it no type (every value is null); stored as a nullable string.";
+  const src = { id: 1, root_id: 1, path: "/d/film.parquet", format: "parquet", target_table: "d.film", mode: "overwrite", status: "proposed", error: null, rows: null, column_types: {} };
+  routes({
+    "GET /api/v1/roots": [{ id: 1, path: "/d", name: "d", last_scan: null, counts: { proposed: 1 } }],
+    "GET /api/v1/sources": [src],
+    "POST /api/v1/sources/import": [{ source_id: 1, path: src.path, table: "d.film", outcome: "created", rows: 1, error: null, notes: [note] }],
+  });
+  render(<FoldersView go={() => {}} />);
+  await userEvent.click(await screen.findByRole("button", { name: /Import 1 pending/ }));
+  const status = await screen.findByRole("status");
+  expect(status).toHaveTextContent("1 imported, 0 failed.");
+  expect(status).toHaveTextContent("d.film: column x: the file gives it no type");
 });

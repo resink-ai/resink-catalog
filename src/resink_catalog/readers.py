@@ -136,26 +136,58 @@ def _fix_thousands(table: pa.Table) -> pa.Table:
     return table
 
 
+def _without_null_type(t: pa.DataType) -> pa.DataType:
+    """Iceberg has no type for a column that holds nothing: pandas writes `null` for a column with no values at all
+    (and for every column of an empty table). It becomes a nullable string, the one type any later value fits."""
+    if pa.types.is_null(t):
+        return pa.string()
+    if pa.types.is_list(t) or pa.types.is_large_list(t):
+        return pa.list_(t.value_field.with_type(_without_null_type(t.value_type)))
+    if pa.types.is_struct(t):
+        return pa.struct([f.with_type(_without_null_type(f.type)) for f in t])
+    if pa.types.is_map(t):
+        return pa.map_(_without_null_type(t.key_type), _without_null_type(t.item_type))
+    return t
+
+
 def read_parquet(path: Path) -> pa.Table:
+    return read_parquet_notes(path)[0]
+
+
+def read_parquet_notes(path: Path) -> tuple[pa.Table, list[str]]:
+    """The Parquet file as an Arrow table, and what had to change to make it importable (shown to the user)."""
     try:
         table = pq.read_table(path)
     except Exception as e:  # pyarrow raises several types for corrupt files
         raise ReadError(f"not a readable Parquet file: {e}") from e
     fields = []
+    notes = []
     for f in table.schema:  # Iceberg v2 has microsecond timestamps at most
         if pa.types.is_timestamp(f.type) and f.type.unit == "ns":
             f = f.with_type(pa.timestamp("us", tz=f.type.tz))
         elif pa.types.is_unsigned_integer(f.type):
             f = f.with_type(pa.int64())
+        elif (fixed := _without_null_type(f.type)) != f.type:
+            why = "the file has no rows" if table.num_rows == 0 else "every value is null"
+            notes.append(
+                f"column {f.name}: the file gives it no type ({why}); stored as a nullable string. "
+                "Later data of another type needs --type or a new table"
+            )
+            f = f.with_type(fixed)
         fields.append(f)
-    return table.cast(pa.schema(fields))
+    return table.cast(pa.schema(fields)), notes
 
 
 def read_file(path: Path, fmt: str) -> pa.Table:
+    return read_file_notes(path, fmt)[0]
+
+
+def read_file_notes(path: Path, fmt: str) -> tuple[pa.Table, list[str]]:
+    """The file as an Arrow table, and notes on what was changed to make it importable."""
     if fmt == "csv":
-        return read_csv(path)
+        return read_csv(path), []
     if fmt == "parquet":
-        return read_parquet(path)
+        return read_parquet_notes(path)
     raise ReadError(f"unsupported format {fmt!r}")
 
 
