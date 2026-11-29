@@ -431,3 +431,15 @@ test("a file whose table was dropped offers re-import and forget", async () => {
   await waitFor(() => expect(f.mock.calls.some((c) => c[1]?.method === "DELETE")).toBe(true));
   expect(await screen.findByText("forgotten")).toBeInTheDocument();
 });
+
+test("forgetting one table of a database file names the table", async () => {
+  const t = { id: 9, root_id: 1, path: "/d/chinook.sqlite", member: "genres", format: "sqlite", target_table: "chinook.genres", mode: "overwrite", status: "dropped", error: "the table was dropped; import this file again, or forget it", rows: null, column_types: {} };
+  routes({
+    "GET /api/v1/roots": [{ id: 1, path: "/d", name: "d", last_scan: null, counts: { dropped: 1 } }],
+    "GET /api/v1/sources": [t],
+    "DELETE /api/v1/sources/9": { ...t, status: "forgotten" },
+  });
+  render(<FoldersView go={() => {}} />);
+  await userEvent.click(await screen.findByRole("button", { name: "Forget genres of chinook.sqlite" }));
+  expect(await screen.findByText("Stopped tracking genres of chinook.sqlite.")).toBeInTheDocument();
+});

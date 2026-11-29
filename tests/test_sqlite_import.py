@@ -112,7 +112,7 @@ def test_every_coercion_is_reported_with_a_value_that_shows_why(tmp_path, catalo
     types = {f.name: str(f.type) for f in read(catalog, "loose.t").schema}
     assert types == {
         "a": "int64",
-        "b": "string",
+        "b": "int64",  # an integer and '' : the '' is read as null
         "c": "string",
         "d": "string",
         "e": "string",
@@ -122,14 +122,14 @@ def test_every_coercion_is_reported_with_a_value_that_shows_why(tmp_path, catalo
         "i": "string",
     }
     notes = "\n".join(r.notes)
-    assert "column b: declared INTEGER" in notes and "mixed values" in notes and "(for example '')" in notes
+    assert "column b: declared INTEGER; 1 empty-string values ('') were read as null" in notes
     assert "column h: declared INTEGER, but 1 values are not whole numbers; stored as double" in notes
     assert "column i: declared date, 1 of 2 values are not text (for example 2020); stored as string" in notes
     assert "column e: declared REAL" in notes
     # dates and offsets are text in SQLite and stay exactly that: nothing to report, nothing converted
     assert not any(n.startswith(("column a", "column c", "column d", "column g")) for n in r.notes)
     rows = read(catalog, "loose.t").to_pylist()
-    assert rows[0]["d"] == "2017-09-10 09:50:00+03" and rows[1]["c"] == "31/8/20" and rows[1]["b"] == ""
+    assert rows[0]["d"] == "2017-09-10 09:50:00+03" and rows[1]["c"] == "31/8/20" and rows[1]["b"] is None
     assert rows[0]["e"] == "1.5" and rows[1]["f"] == "z" and rows[1]["i"] == "2020"
 
 
@@ -218,9 +218,9 @@ def test_reimport_writes_a_new_snapshot_only_for_the_table_that_changed(tmp_path
     con.commit()
     con.close()
     report = catalog.scan(apply=True)
-    assert len(report["changed"]) == 2  # the file changed, so both tables are looked at
-    outcomes = {r["table"]: r["outcome"] for r in report["imported"]}
-    assert outcomes == {"s.a": "updated", "s.b": "unchanged"}
+    # the file changed, both tables were looked at, but only the one that changed is counted as changed or imported
+    assert [c.endswith("(a)") for c in report["changed"]] == [True] and len(report["unchanged"]) == 1
+    assert {r["table"]: r["outcome"] for r in report["imported"]} == {"s.a": "updated"}
     assert len(snaps("s.a")) > len(before["s.a"]) and snaps("s.b") == before["s.b"]
     assert catalog.read_table("s.a")["x"].tolist() == [1, 2]
     assert {s["status"] for s in catalog.sources()} == {"imported"}

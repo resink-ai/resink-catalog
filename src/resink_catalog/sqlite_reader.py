@@ -34,6 +34,8 @@ import pyarrow as pa
 from .readers import ReadError
 
 CHUNK = 50_000
+SPECIAL_FLOATS = ("inf", "+inf", "-inf", "infinity", "+infinity", "-infinity", "nan", "+nan", "-nan")
+_SPECIAL_SQL = "(" + ", ".join(f"'{w}'" for w in SPECIAL_FLOATS) + ")"
 
 
 @dataclass
@@ -130,6 +132,7 @@ class Plan:
     type: pa.DataType
     how: str  # long | double | string | text-of-any | date | timestamp | time | boolean | decimal | binary
     note: str | None = None
+    empty_null: bool = False  # the empty strings stored in a numeric column are read as null
 
 
 def _counts(con: sqlite3.Connection, table: str, cols: list[tuple[str, str]]) -> dict[str, dict[str, int]]:
@@ -181,6 +184,36 @@ def plan_column(con: sqlite3.Connection, table: str, name: str, declared: str, c
     kind = _kind(declared)
     shown = declared or "(none)"
     col = _q(name)
+    empties = specials = 0
+    if texts and ints + reals and kind in ("integer", "real", "numeric", "decimal"):
+        empties = con.execute(
+            f"SELECT COUNT(*) FROM {_q(table)} WHERE typeof({col}) = 'text' AND {col} = ''"
+        ).fetchone()[0]
+        specials = con.execute(
+            f"SELECT COUNT(*) FROM {_q(table)} WHERE typeof({col}) = 'text' AND lower({col}) IN {_SPECIAL_SQL}"
+        ).fetchone()[0]
+    if (empties or specials) and empties + specials == texts:
+        # numbers, '' and the text SQLite keeps for infinity and not-a-number: '' is "no value" (null), and the
+        # special words are the floats they spell, so the column is numbers
+        base = plan_column(con, table, name, declared, {**c, "text": 0, "null": c.get("null", 0) + empties})
+        if base.how in ("long", "double", "decimal"):
+            notes = []
+            if empties:
+                notes.append(
+                    f"column {name}: declared {shown}; {empties} empty-string values ('') were read as null, "
+                    "so the numbers stay numbers"
+                )
+            if specials:
+                example = con.execute(
+                    f"SELECT {col} FROM {_q(table)} WHERE typeof({col}) = 'text' AND lower({col}) IN {_SPECIAL_SQL} "
+                    "LIMIT 1"
+                ).fetchone()[0]
+                notes.append(
+                    f"column {name}: declared {shown}; {specials} text values spell infinity or not-a-number "
+                    f"(for example {example!r}) and were read as those floats; stored as double"
+                )
+                return Plan(name, declared, pa.float64(), "double", "\n".join(notes), empty_null=True)
+            return Plan(base.name, declared, base.type, base.how, notes[0], empty_null=True)
 
     def as_text(why: str) -> Plan:
         return Plan(
@@ -272,6 +305,8 @@ def _type_text(t: pa.DataType) -> str:
 
 def _convert(plan: Plan, values: list):
     h = plan.how
+    if plan.empty_null:
+        values = [None if v == "" else v for v in values]
     if h == "double":
         return pa.array([None if v is None else float(v) for v in values], pa.float64())
     if h in ("long", "string", "binary"):

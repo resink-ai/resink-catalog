@@ -36,15 +36,18 @@ def check_read_only(con: duckdb.DuckDBPyConnection, sql: str) -> None:
         raise QueryError("only read-only SELECT statements are allowed")
 
 
+COMMENTS = re.compile(r"\A(?:\s+|--[^\n]*(?:\n|\Z)|/\*.*?\*/)*", re.DOTALL)
 USE_STATEMENT = re.compile(r'^\s*use\s+("(?:[^"]|"")+"|[A-Za-z_][\w$]*)\s*;', re.IGNORECASE)
 RESOLVED_SCHEMA = "_resolved"  # unqualified names that were resolved to a table; the query's search path
 
 
 def _split_use(sql: str, namespace: str | None) -> tuple[str, str | None]:
     """`USE ns; SELECT ...` chooses the default namespace for this query, like the `namespace` argument."""
-    m = USE_STATEMENT.match(sql)
+    lead = COMMENTS.match(sql).end()  # comments (and blank space) before USE are ignored
+    m = USE_STATEMENT.match(sql[lead:])
     if not m:
         return sql, namespace
+    sql = sql[lead:]
     name = m.group(1)
     if name.startswith('"'):
         name = name[1:-1].replace('""', '"')
@@ -60,22 +63,34 @@ def _table_refs(con: duckdb.DuckDBPyConnection, sql: str) -> tuple[list[tuple[st
     if ast.get("error"):
         raise QueryError(f"cannot parse SQL: {ast.get('error_message', 'syntax error')}")
     refs: list[tuple[str, str]] = []
-    ctes: set[str] = set()
 
-    def walk(node: Any) -> None:
+    def walk(node: Any, visible: frozenset[str]) -> None:
+        """`visible` are the CTE names in scope at this node: a name written without a schema that is one of them is
+        the CTE, not a table; the same name in a part of the query where no such CTE is in scope is a real table."""
         if isinstance(node, dict):
-            if node.get("type") == "BASE_TABLE":
-                refs.append((node.get("schema_name") or "", node["table_name"]))
+            inner = node
             if isinstance(node.get("cte_map"), dict):
-                ctes.update(str(e["key"]).lower() for e in node["cte_map"].get("map", []))
-            for v in node.values():
-                walk(v)
+                scope = visible
+                for entry in node["cte_map"].get("map", []):
+                    name = str(entry["key"]).lower()
+                    # a CTE sees the ones before it, and itself only when it is recursive
+                    recursive = "RECURSIVE_CTE" in json.dumps(entry["value"])
+                    walk(entry["value"], scope | {name} if recursive else scope)
+                    scope = scope | {name}
+                visible = scope
+                inner = {k: v for k, v in node.items() if k != "cte_map"}
+            if inner.get("type") == "BASE_TABLE":
+                schema, name = inner.get("schema_name") or "", inner["table_name"]
+                if schema or name.lower() not in visible:
+                    refs.append((schema, name))
+            for v in inner.values():
+                walk(v, visible)
         elif isinstance(node, list):
             for v in node:
-                walk(v)
+                walk(v, visible)
 
-    walk(ast)
-    return refs, ctes
+    walk(ast, frozenset())
+    return refs, set()
 
 
 def _catalog_tables(catalog: IcebergCatalog) -> list[tuple[str, str]]:

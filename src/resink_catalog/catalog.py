@@ -489,7 +489,7 @@ class Catalog:
                 for r in conn.execute("SELECT path, member, target_table FROM data_sources WHERE status != 'skipped'")
                 if (r["path"], r["member"]) not in mine
             }
-        plans = _plan(units, root, taken)
+        plans = _plan(units, root, taken, self._folder_namespaces(root))
         with closing(self._conn()) as conn, conn:
             conn.execute(
                 "INSERT INTO data_roots (path, name, last_scan) VALUES (?, ?, ?) "
@@ -516,6 +516,24 @@ class Catalog:
                     ),
                 )
         return {"sources": [s for s in self.sources() if s["root_id"] == root_id], "ignored": ignored}
+
+    def _folder_namespaces(self, root: Path) -> dict[Path, str]:
+        """The namespace the CSV and Parquet files already tracked in each database folder of `root` import into,
+        where they all agree. A new file in such a folder goes there too, so a folder is not split in two namespaces
+        (this is what makes a catalog made by an older version, whose folders were named differently, stay in one
+        piece). A folder whose files are in several namespaces has none: the usual naming rule applies."""
+        found: dict[Path, set[str]] = defaultdict(set)
+        with closing(self._conn()) as conn:
+            for r in conn.execute(
+                "SELECT path, target_table FROM data_sources WHERE format != 'sqlite' AND status NOT IN ('skipped') "
+                "AND target_table != ''"
+            ):
+                try:
+                    parts = Path(r["path"]).relative_to(root).parts
+                except ValueError:
+                    continue
+                found[root / parts[0] if len(parts) > 1 else root].add(r["target_table"].split(".", 1)[0])
+        return {d: next(iter(n)) for d, n in found.items() if len(n) == 1}
 
     def register_file(self, path: Path | str, table: str | None = None) -> int:
         """Make a single file a source (status `proposed`) without importing it. Returns the source id."""
@@ -772,13 +790,20 @@ class Catalog:
             if file_hash(path) != s["content_hash"]:
                 self._set_status(s["id"], "changed")
                 report["changed"].append(_label(s))
-                report.setdefault("_ids", []).append(s["id"])
+                report.setdefault("_ids", []).append((s["id"], _label(s)))
             else:
                 report["unchanged"].append(_label(s))
         ids = report.pop("_ids", [])
         if apply:
-            for sid in ids:
-                report["imported"].append(self.import_source(sid).as_dict())
+            for sid, label in ids:
+                result = self.import_source(sid)
+                if result.outcome == "unchanged":
+                    # the file changed but this table did not (a SQLite file holds many): no new snapshot, so it is
+                    # not counted as changed or imported
+                    report["changed"].remove(label)
+                    report["unchanged"].append(label)
+                else:
+                    report["imported"].append(result.as_dict())
         return report
 
     def set_table(self, source_id: int, table: str) -> dict:
@@ -954,6 +979,11 @@ def database_namespace(root: Path, file: Path) -> str:
     return slug(parts[0] if len(parts) > 1 else root.name, "imported")
 
 
+def _database_dir(root: Path, file: Path) -> Path:
+    parts = file.relative_to(root).parts
+    return root / parts[0] if len(parts) > 1 else root
+
+
 def sqlite_namespace(file: Path) -> str:
     return slug(file.stem, "imported")
 
@@ -1005,7 +1035,9 @@ def _discover(root: Path, home: Path | None = None) -> tuple[list[_Unit], dict[s
     return units, dict(ignored)
 
 
-def _plan(units: list[_Unit], root: Path, taken: dict[str, str] | None = None) -> dict[tuple[Path, str], dict]:
+def _plan(
+    units: list[_Unit], root: Path, taken: dict[str, str] | None = None, folders: dict[Path, str] | None = None
+) -> dict[tuple[Path, str], dict]:
     """Choose target tables, in one namespace per database (`database_namespace`, `sqlite_namespace`). CSV or Parquet
     files whose names differ only by digits or dates and whose columns match are exports of one source: they share
     one table and are appended one file at a time. Two unrelated sources that want the same table name are never
@@ -1032,7 +1064,7 @@ def _plan(units: list[_Unit], root: Path, taken: dict[str, str] | None = None) -
     # members, table, mode, status, error, member name
     wanted: list[tuple[list[tuple[Path, str]], str, str, str, str | None]] = []
     for (_, key, cols), members in groups.items():
-        ns = database_namespace(root, members[0])
+        ns = (folders or {}).get(_database_dir(root, members[0])) or database_namespace(root, members[0])
         if not cols:
             for f in members:
                 wanted.append(
