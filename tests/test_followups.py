@@ -190,3 +190,34 @@ def test_empty_quoted_cells_in_a_file_with_no_other_quotes_are_null(tmp_path, ca
     from resink_catalog.readers import read_csv
 
     assert read_csv(q).column("s").to_pylist() == ["a, b", None, 'say "hi"']
+
+
+# ---- inf and nan in numeric columns
+
+
+def test_infinity_and_nan_text_in_a_numeric_column_are_floats(tmp_path, catalog):
+    import math
+
+    db = make_db(
+        tmp_path / "pp.sqlite",
+        """create table t (era numeric, n integer, only_int integer, w text, bad numeric);
+        insert into t values (1, 1, 1, 'inf', 1), ('', 2, 2, 'x', 2), ('INF', 3, 3, 'y', 3), ('-Infinity', 4, 4, 'z', 'inf'),
+                             (2.5, 5, 5, 'v', 'oops'), ('nan', 6, 'NaN', 'u', 7);""",
+    )
+    r = catalog.import_database(db)[0]
+    t = read(catalog, "pp.t")
+    assert t.schema.field("era").type == pa.float64()
+    era = t.column("era").to_pylist()
+    assert era[0] == 1.0 and era[1] is None and era[2] == math.inf and era[3] == -math.inf and era[4] == 2.5
+    assert math.isnan(era[5])
+    assert t.schema.field("only_int").type == pa.float64()  # integers and one 'NaN': double
+    assert math.isnan(t.column("only_int").to_pylist()[5])
+    assert t.schema.field("n").type == pa.int64()  # untouched
+    assert t.schema.field("w").type == pa.string() and t.column("w").to_pylist()[0] == "inf"  # a text column
+    assert t.schema.field("bad").type == pa.string()  # 'oops' is not one of them: falls back as before
+    assert t.column("bad").to_pylist()[3] == "inf"
+    notes = "\n".join(r.notes)
+    assert "column era: declared numeric; 1 empty-string" in notes
+    assert "column era: declared numeric; 3 text values spell infinity or not-a-number (for example" in notes
+    assert "column only_int" in notes and "1 text values spell" in notes
+    assert "column bad" in notes and "mixed values" in notes
