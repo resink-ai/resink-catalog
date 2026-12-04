@@ -1,5 +1,5 @@
 // What the SQL editor remembers in this browser (no server involved): open tabs and the run history.
-export type Tab = { id: string; title: string; sql: string; namespace: string };
+export type Tab = { id: string; title: string; sql: string; namespace: string; asOf?: Record<string, number> };
 export type HistoryItem = { sql: string; namespace: string; at: number; ms: number; rows: number | null; error: string | null };
 const TABS = "resink-catalog.sql-tabs";
 const HISTORY = "resink-catalog.sql-history";

@@ -175,3 +175,20 @@ dl.facts dd { margin: 0; overflow-wrap: anywhere; }
 
 .push progress { display: block; width: 100%; max-width: 24rem; }
 .confirm { border: 1px solid var(--warn); background: var(--warn-bg); color: var(--text); padding: 0.75rem 1rem; border-radius: 6px; margin: 0.75rem 0; }
+
+/* home, profile, chart */
+.stats { display: flex; gap: 2rem; flex-wrap: wrap; margin: 1rem 0; }
+.stat { display: flex; flex-direction: column; }
+.stat-value { font-size: 1.8rem; font-weight: 600; }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem; }
+@media (max-width: 800px) { .two { grid-template-columns: 1fr; } .stats { gap: 1rem; } }
+.problems { list-style: none; padding: 0; }
+.problems > li { margin-bottom: 0.75rem; }
+.bar { display: inline-block; width: 5rem; height: 0.6rem; background: var(--row); border-radius: 3px; vertical-align: middle; overflow: hidden; }
+.bar > span { display: block; height: 100%; background: var(--accent); }
+.chart-svg { width: 100%; max-width: 44rem; height: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; }
+.chart-svg .grid { stroke: var(--border); stroke-width: 1; }
+.chart-svg .axis { stroke: var(--muted); stroke-width: 1; }
+.chart-svg .tick { fill: var(--muted); font-size: 11px; }
+.chart-svg .mark { fill: var(--accent); }
+.chart-svg .line { stroke: var(--accent); stroke-width: 2; }

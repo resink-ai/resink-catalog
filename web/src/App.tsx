@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { FoldersView } from "./FoldersView";
+import { Home } from "./Home";
 import { SqlView } from "./SqlView";
 import { TablesView } from "./TablesView";
 import { applyTheme, loadTheme, nextTheme, type Theme } from "./theme";
@@ -12,7 +13,7 @@ export function App() {
   const [theme, setTheme] = useState<Theme>(loadTheme);
   useEffect(() => applyTheme(theme), [theme]);
 
-  const section = path.startsWith("/folders") ? "folders" : path.startsWith("/sql") ? "sql" : "tables";
+  const section = path.startsWith("/folders") ? "folders" : path.startsWith("/sql") ? "sql" : path.startsWith("/tables") ? "tables" : "home";
   const selected = path.startsWith("/tables/") ? decodeURIComponent(path.slice("/tables/".length)) : null;
   const link = (to: string, label: string, key: string) => (
     <a href={to} aria-current={section === key ? "page" : undefined} onClick={(e) => { e.preventDefault(); go(to); }}>
@@ -25,6 +26,7 @@ export function App() {
       <header className="top">
         <strong className="brand">Resink Catalog</strong>
         <nav aria-label="Main">
+          {link("/", "Home", "home")}
           {link("/tables", "Tables", "tables")}
           {link("/folders", "Folders", "folders")}
           {link("/sql", "SQL", "sql")}
@@ -34,6 +36,7 @@ export function App() {
         </button>
       </header>
       <main>
+        {section === "home" && <Home go={go} />}
         {section === "tables" && <TablesView selected={selected} go={go} />}
         {section === "folders" && <FoldersView go={go} />}
         {section === "sql" && <SqlView key={search} search={search} go={go} />}
