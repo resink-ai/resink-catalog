@@ -226,6 +226,7 @@ class Catalog:
                 )
             ]
         imports = [x["last_import"] for x in sources if x["last_import"]]
+        kinds = ", ".join(sorted({f.file_format.name for f in files})) or "no data files"
         return {
             "namespace": ns,
             "table": tbl,
@@ -233,7 +234,7 @@ class Catalog:
             "data_files": len(files),
             "location": t.location(),
             "metadata_location": t.metadata_location,
-            "format": f"Iceberg v{t.metadata.format_version}, {', '.join(sorted({f.file_format.name for f in files})) or 'no data files'}",
+            "format": f"Iceberg v{t.metadata.format_version}, {kinds}",
             "created_ms": snaps[0].timestamp_ms if snaps else t.metadata.last_updated_ms,
             "last_updated_ms": t.metadata.last_updated_ms,
             "last_import": max(imports) if imports else None,
