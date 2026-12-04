@@ -4,12 +4,13 @@ import os
 import socket
 import sqlite3
 import threading
-from datetime import datetime
 import time
+from datetime import datetime
 from urllib.parse import parse_qs, urlsplit
 
 import httpx2
-from fake_cloud import browser
+import pytest
+from fake_cloud import ACCOUNTS, PUSH, browser
 from fastapi.testclient import TestClient
 from push_helpers import rows
 from test_ui_push import job, sign_in, wait, web  # noqa: F401  (the fixtures and helpers of the push UI tests)
@@ -175,3 +176,29 @@ def test_a_file_written_in_the_second_it_was_imported_is_not_reported_as_changed
     assert flag() is False
     os.utime(d / "a.csv", (stamp + 2, stamp + 2))
     assert flag() is True
+
+
+def test_a_callback_that_arrives_as_the_attempt_is_replaced_is_never_exchanged(cloud, store, cred_dir, monkeypatch):  # noqa: F811
+    """The listener got its code, then the attempt was replaced: the code must not be traded for tokens."""
+    from resink_catalog.cloud.signin import LoginError, login
+
+    real = CallbackListener.wait
+    stop = threading.Event()
+
+    def wait_then_replaced(self, state, timeout, stop_event=None):
+        code = real(self, state, timeout, stop_event)
+        stop.set()  # a newer sign-in started right after the callback came in
+        return code
+
+    monkeypatch.setattr(CallbackListener, "wait", wait_then_replaced)
+    with pytest.raises(LoginError, match="replaced by a newer attempt"):
+        login(
+            ACCOUNTS,
+            PUSH,
+            store=store,
+            transport=cloud.transport(),
+            open_browser=browser(cloud),
+            out=lambda s: None,
+            stop=stop,
+        )
+    assert cloud.calls("POST", "/v1/device/token") == [] and store.get("access_token") is None
