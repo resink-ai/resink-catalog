@@ -52,6 +52,40 @@ export type Details = {
   last_import: string | null;
   sources: { id: number; path: string; member: string; format: string; status: string; last_import: string | null; root_id: number | null }[];
 };
+export type CloudStatus = {
+  signed_in: boolean;
+  reason?: string;
+  problem?: string | null;
+  device_id?: string;
+  org_id?: string;
+  workspaces?: { id: string; name: string; default?: boolean }[];
+  target_workspace_id?: string | null;
+  accounts_url?: string | null;
+  push_url?: string | null;
+  login: { state: "idle" | "waiting" | "done" | "error"; url?: string | null; error?: string[] };
+};
+export type PushJob = {
+  table: string;
+  state: "running" | "needs_confirmation" | "done" | "error";
+  admission: { over_included_bytes?: number; estimated_extra_monthly_cost?: { amount?: string; currency?: string } } | null;
+  error: string[] | null;
+  lines: string[];
+  progress: null | {
+    planned_snapshots: number;
+    snapshots: number;
+    files_uploaded: number;
+    bytes_uploaded: number;
+    workspace_id: string;
+    cloud_name: string;
+    last_pushed_snapshot_id: number | null;
+  };
+};
+export type PushState = {
+  table: string;
+  current_snapshot_id: number | null;
+  targets: { workspace_id: string; target: string; last_pushed_snapshot_id: number | null; pushed_at: string | null; behind: number | null; up_to_date: boolean }[];
+  job: PushJob | null;
+};
 export type Sample = { columns: string[]; rows: unknown[][] };
 export type Root = { id: number; path: string; name: string; last_scan: string | null; counts: Record<string, number> };
 export type Source = {
@@ -119,6 +153,12 @@ const enc = encodeURIComponent;
 
 export const api = {
   tables: () => call<TableSummary[]>("GET", "/api/v1/tables"),
+  cloud: () => call<CloudStatus>("GET", "/api/v1/cloud"),
+  cloudLogin: (workspace?: string) => call<CloudStatus["login"]>("POST", "/api/v1/cloud/login", workspace ? { workspace } : undefined),
+  cloudLogout: (local = false) => call<{ signed_out: boolean }>("POST", "/api/v1/cloud/logout", { local }),
+  pushState: (name: string) => call<PushState>("GET", `/api/v1/tables/${enc(name)}/push`),
+  push: (name: string, body: { workspace?: string; target?: string } = {}) => call<PushJob>("POST", `/api/v1/tables/${enc(name)}/push`, body),
+  pushAnswer: (name: string, accept: boolean) => call<PushJob>("POST", `/api/v1/tables/${enc(name)}/push/confirm`, { accept }),
   explore: () => call<Explore>("GET", "/api/v1/explore"),
   table: (name: string, notesAfter = 0) =>
     call<TableInfo>("GET", `/api/v1/tables/${enc(name)}${notesAfter ? `?notes_after=${notesAfter}` : ""}`),

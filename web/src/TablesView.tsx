@@ -2,9 +2,10 @@ import { useEffect, useState } from "react";
 import { api, type Author, type Details, type Explore, type Note, type Sample, type TableInfo } from "./api";
 import { Badge, DataTable, ErrorNote } from "./components";
 import { bytes } from "./format";
+import { PushPanel } from "./PushPanel";
 import { Tree } from "./Tree";
 
-type Tab = "schema" | "sample" | "details" | "snapshots" | "notes";
+type Tab = "schema" | "sample" | "details" | "snapshots" | "push" | "notes";
 
 export function TablesView({ selected, go }: { selected: string | null; go: (to: string) => void }) {
   const [data, setData] = useState<Explore | null>(null);
@@ -128,9 +129,9 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
       <TableActions name={info.name} go={go} />
       {info.tags.length > 0 && <TagList tags={info.tags} />}
       <div role="tablist" aria-label="Table views" className="tabs">
-        {(["schema", "sample", "details", "snapshots", "notes"] as Tab[]).map((t) => (
+        {(["schema", "sample", "details", "snapshots", "push", "notes"] as Tab[]).map((t) => (
           <button key={t} role="tab" aria-selected={tab === t} onClick={() => setTab(t)}>
-            {t === "schema" ? "Schema" : t === "sample" ? "Sample rows" : t === "details" ? "Details" : t === "snapshots" ? "Snapshot history" : `Notes and tags (${info.notes_total + info.tags.length})`}
+            {t === "schema" ? "Schema" : t === "sample" ? "Sample rows" : t === "details" ? "Details" : t === "push" ? "Push" : t === "snapshots" ? "Snapshot history" : `Notes and tags (${info.notes_total + info.tags.length})`}
           </button>
         ))}
       </div>
@@ -144,6 +145,7 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
         )}
         {tab === "sample" && (sample ? <DataTable caption="Sample rows" columns={sample.columns} rows={sample.rows} /> : <p className="muted">Loading…</p>)}
         {tab === "details" && <DetailsPanel d={info.details} go={go} />}
+        {tab === "push" && <PushPanel name={info.name} blockers={info.push_blockers} />}
         {tab === "snapshots" && (
           <DataTable
             caption="Snapshot history"
