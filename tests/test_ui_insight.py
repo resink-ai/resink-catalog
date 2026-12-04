@@ -223,3 +223,11 @@ async def test_saved_queries_are_readable_over_mcp(home, cat):
     assert "weekly" in str(listed)
     got = await server.call_tool("get_saved_query", {"name": "weekly"})
     assert "select 7" in str(got)
+
+
+def test_diff_counts_duplicate_rows_by_multiplicity(api, cat):
+    cat.write_table("d.t", pd.DataFrame({"a": [1, 1, 2]}))
+    cat.write_table("d.t", pd.DataFrame({"a": [1, 2]}))
+    ids = [s.snapshot_id for s in cat.iceberg.load_table(("d", "t")).metadata.snapshots]
+    d = api.get("/api/v1/tables/d.t/diff", params={"from_snapshot": ids[0], "to_snapshot": ids[-1]}).json()
+    assert d["deleted"] == 1 and d["added"] == 0  # one of the two identical rows is gone
