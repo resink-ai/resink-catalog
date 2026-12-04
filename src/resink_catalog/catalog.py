@@ -23,7 +23,7 @@ from pyiceberg.expressions import EqualTo
 
 from .home import default_home, ensure_home, init_db
 from .lock import CatalogLock
-from .query import query_arrow, run_query
+from .query import cancel_query, query_arrow, run_query
 from .readers import ReadError, apply_types, detect_format, file_hash, read_file_notes, skip_reason, type_name
 from .restore_journal import recover as recover_interrupted_restore
 from .sqlite_reader import list_objects, read_table
@@ -450,8 +450,23 @@ class Catalog:
         in `namespace` (without one: in `main`, or the only table of that name)."""
         return query_arrow(self.iceberg, sql, limit, namespace).to_pandas()
 
-    def query_json(self, sql: str, limit: int = 1000, namespace: str | None = None) -> dict:
-        return run_query(self.iceberg, sql, limit=limit, namespace=namespace)
+    def query_json(
+        self, sql: str, limit: int = 1000, namespace: str | None = None, query_id: str | None = None
+    ) -> dict:
+        return run_query(self.iceberg, sql, limit=limit, namespace=namespace, query_id=query_id)
+
+    def query_csv(self, sql: str, namespace: str | None = None, query_id: str | None = None, limit: int = 1_000_000):
+        """The whole result (up to `limit` rows) as CSV text, for download."""
+        import pyarrow.csv as pacsv
+
+        table = query_arrow(self.iceberg, sql, limit, namespace, query_id)
+        sink = io.BytesIO()
+        pacsv.write_csv(table, sink)
+        return sink.getvalue(), table.num_rows
+
+    @staticmethod
+    def cancel_query(query_id: str) -> bool:
+        return cancel_query(query_id)
 
     # ----------------------------------------------------------------- sources
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from typing import Any
 
 import duckdb
@@ -168,7 +169,36 @@ def _explain(catalog: IcebergCatalog, error: str, namespace: str | None) -> str:
     return error
 
 
-def query_arrow(catalog: IcebergCatalog, sql: str, limit: int | None = None, namespace: str | None = None) -> pa.Table:
+_running: dict[str, duckdb.DuckDBPyConnection] = {}
+_cancelled: set[str] = set()
+_registry = threading.Lock()
+
+
+def cancel_query(query_id: str) -> bool:
+    """Stop a running query (DuckDB interrupts it); a query that has not started yet is refused when it does.
+    Returns whether there was something to stop."""
+    with _registry:
+        con = _running.get(query_id)
+        _cancelled.add(query_id)
+        if len(_cancelled) > 1000:  # ids of queries that never came: keep the set small
+            _cancelled.clear()
+            _cancelled.add(query_id)
+    if con is None:
+        return False
+    try:
+        con.interrupt()
+    except duckdb.Error:
+        pass
+    return True
+
+
+def query_arrow(
+    catalog: IcebergCatalog,
+    sql: str,
+    limit: int | None = None,
+    namespace: str | None = None,
+    query_id: str | None = None,
+) -> pa.Table:
     """Run a read-only query; `limit` (if given) is pushed into the SQL. `namespace` is the default namespace for
     names written without one (a leading `USE ns;` does the same)."""
     sql, namespace = _split_use(sql, namespace)
@@ -181,6 +211,13 @@ def query_arrow(catalog: IcebergCatalog, sql: str, limit: int | None = None, nam
             "autoload_known_extensions": False,
         }
     )
+    if query_id:
+        with _registry:
+            if query_id in _cancelled:
+                _cancelled.discard(query_id)
+                con.close()
+                raise QueryError("query cancelled")
+            _running[query_id] = con
     con.execute(f'CREATE SCHEMA "{RESOLVED_SCHEMA}"')
     con.execute(f"SET search_path = '{RESOLVED_SCHEMA},main'")
     con.execute("SET lock_configuration = true")
@@ -200,17 +237,27 @@ def query_arrow(catalog: IcebergCatalog, sql: str, limit: int | None = None, nam
             text = f"SELECT * FROM ({text}) AS _q LIMIT {int(limit)}"
         try:
             return con.sql(text).to_arrow_table()
+        except duckdb.InterruptException as e:
+            raise QueryError("query cancelled") from e
         except duckdb.Error as e:
             raise QueryError(_explain(catalog, str(e).splitlines()[0], namespace)) from e
     finally:
+        if query_id:
+            with _registry:
+                _running.pop(query_id, None)
+                _cancelled.discard(query_id)
         con.close()
 
 
 def run_query(
-    catalog: IcebergCatalog, sql: str, limit: int = DEFAULT_LIMIT, namespace: str | None = None
+    catalog: IcebergCatalog,
+    sql: str,
+    limit: int = DEFAULT_LIMIT,
+    namespace: str | None = None,
+    query_id: str | None = None,
 ) -> dict[str, Any]:
     """JSON-friendly result for the HTTP API: at most `limit` rows, `truncated` says if there were more."""
-    table = query_arrow(catalog, sql, limit + 1, namespace)
+    table = query_arrow(catalog, sql, limit + 1, namespace, query_id)
     rows = table.to_pylist()
     return {
         "columns": table.column_names,
