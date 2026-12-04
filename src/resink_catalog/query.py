@@ -219,6 +219,15 @@ def query_arrow(
                 con.close()
                 raise QueryError("query cancelled")
             _running[query_id] = con
+
+    def stop_if_cancelled() -> None:
+        """A cancel can land at any step, also while tables are being read (nothing runs on the connection then, so
+        `interrupt` does nothing): every step asks, and the query stops at the next one."""
+        if query_id:
+            with _registry:
+                if query_id in _cancelled:
+                    raise QueryError("query cancelled")
+
     con.execute(f'CREATE SCHEMA "{RESOLVED_SCHEMA}"')
     con.execute(f"SET search_path = '{RESOLVED_SCHEMA},main'")
     con.execute("SET lock_configuration = true")
@@ -226,7 +235,9 @@ def query_arrow(
         check_read_only(con, sql)
         refs, ctes = _table_refs(con, sql)
         needed, unqualified = _resolve(catalog, refs, ctes, namespace)
+        stop_if_cancelled()
         for i, ident in enumerate(needed):  # only the tables the query names are read
+            stop_if_cancelled()
             ns, name = ident
             snapshot = (as_of or {}).get(f"{ns}.{name}".lower())
             tbl = catalog.load_table(ident)
@@ -237,13 +248,17 @@ def query_arrow(
             )
             con.execute(f'CREATE SCHEMA IF NOT EXISTS "{ns}"')
             con.execute(f'CREATE VIEW "{ns}"."{name}" AS SELECT * FROM _src{i}')
+        stop_if_cancelled()  # the last table may have loaded while the cancel arrived
         for plain, ident in unqualified.items():
             con.execute(f'CREATE VIEW "{RESOLVED_SCHEMA}"."{plain}" AS SELECT * FROM "{ident[0]}"."{ident[1]}"')
         text = sql.strip().rstrip(";")
         if limit is not None:
             text = f"SELECT * FROM ({text}) AS _q LIMIT {int(limit)}"
         try:
-            return con.sql(text).to_arrow_table()
+            stop_if_cancelled()
+            result = con.sql(text).to_arrow_table()
+            stop_if_cancelled()  # a cancel that landed between the last check and the start is still reported
+            return result
         except duckdb.InterruptException as e:
             raise QueryError("query cancelled") from e
         except duckdb.Error as e:
