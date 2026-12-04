@@ -24,8 +24,16 @@ STORE = None  # tests put a file-based token store here; None is the OS credenti
 CONFIRM_SECONDS = 600  # a push waiting for the price answer gives up after this long
 
 
+def _words(line: str) -> str:
+    """The CLI's lines, said for a page: no `error:` prefix, no `--yes`."""
+    line = line.removeprefix("error: ")
+    return line.replace(
+        "; rerun with --yes to accept", ". Nothing was sent; push again and continue to accept the price"
+    )
+
+
 def _problem_lines(e: CloudError) -> list[str]:
-    return list(e.lines())
+    return [_words(line) for line in e.lines()]
 
 
 @dataclass
@@ -67,6 +75,7 @@ class CloudUi:
         self.catalog = catalog  # a callable giving the Catalog
         self.login_state: dict = {"state": "idle"}
         self._generation = 0
+        self._stop: threading.Event | None = None
         self.jobs: dict[str, PushJob] = {}
         self._lock = threading.Lock()
 
@@ -105,6 +114,9 @@ class CloudUi:
         }
 
     def start_login(self, workspace: str | None = None) -> dict:
+        if self._stop is not None:
+            self._stop.set()  # the earlier attempt closes its listener and cannot complete
+        self._stop = stop = threading.Event()
         self._generation += 1
         gen = self._generation
         self.login_state = {"state": "waiting", "url": None}
@@ -121,6 +133,7 @@ class CloudUi:
                     transport=CLOUD_TRANSPORT,
                     open_browser=opened,
                     out=lambda s: None,
+                    stop=stop,
                 )
                 result = {"state": "done"}
             except CloudError as e:

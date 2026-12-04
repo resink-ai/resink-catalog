@@ -36,6 +36,22 @@ def _now() -> str:
 # ------------------------------------------------------------------------------------------------------ overview
 
 
+def modified_since_import(s: dict) -> bool:
+    """An imported file whose modification time is later than its import: the table does not reflect it any more."""
+    if s["status"] != "imported" or not s["last_import"]:
+        return False
+    try:
+        modified = datetime.fromtimestamp(os.stat(s["path"]).st_mtime, timezone.utc)
+    except OSError:
+        return False
+    return modified > datetime.fromisoformat(s["last_import"])
+
+
+def annotate_sources(sources: list[dict]) -> list[dict]:
+    """Each source with `changed_since_import`, so Folders can mark the file the overview points at."""
+    return [{**s, "changed_since_import": modified_since_import(s)} for s in sources]
+
+
 def overview(cat: Catalog) -> dict:
     """Counts, recent imports and pushes, and the problems to act on, each with where it is fixed."""
     spaces = tables = rows = size = 0
@@ -87,13 +103,8 @@ def overview(cat: Catalog) -> dict:
     for s in sources:
         if s["status"] == "changed":
             stale.append(src(s, "changed since the last scan"))
-        elif s["status"] == "imported" and s["last_import"]:
-            try:
-                modified = datetime.fromtimestamp(os.stat(s["path"]).st_mtime, timezone.utc)
-            except OSError:
-                continue
-            if modified > datetime.fromisoformat(s["last_import"]):
-                stale.append(src(s, "the file was modified after it was imported"))
+        elif modified_since_import(s):
+            stale.append(src(s, "the file was modified after it was imported"))
     add("changed", "Files changed since the last import", stale, "/folders")
     return {
         "counts": {"namespaces": spaces, "tables": tables, "rows": rows, "size_bytes": size, "sources": len(sources)},

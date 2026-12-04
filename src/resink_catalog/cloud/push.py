@@ -305,7 +305,10 @@ def record_push_state(cat: Catalog, table: str, workspace: str, target: str, las
             "INSERT INTO push_state (table_name, workspace_id, target, cloud_table_id, last_pushed_snapshot_id, "
             "pushed_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (table_name, workspace_id, target) DO UPDATE SET "
             "cloud_table_id = coalesce(excluded.cloud_table_id, push_state.cloud_table_id), "
-            "last_pushed_snapshot_id = excluded.last_pushed_snapshot_id, pushed_at = excluded.pushed_at",
+            "last_pushed_snapshot_id = excluded.last_pushed_snapshot_id, "
+            # a push that sent nothing does not move "last pushed at"
+            "pushed_at = CASE WHEN push_state.last_pushed_snapshot_id IS excluded.last_pushed_snapshot_id "
+            "THEN push_state.pushed_at ELSE excluded.pushed_at END",
             (table, workspace, target, cloud_id, last, datetime.now(timezone.utc).isoformat(timespec="seconds")),
         )
 
