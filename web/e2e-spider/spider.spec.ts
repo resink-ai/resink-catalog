@@ -60,7 +60,7 @@ test("browsing without a search: every namespace expanded shows every table, in 
   await page.goto("/tables");
   const tree = page.getByRole("tree", { name: "Namespaces" });
   const buttons = tree.locator("button.tree-ns");
-  expect(await buttons.count()).toBe(NAMESPACES);
+  await expect(buttons).toHaveCount(NAMESPACES);
   for (let i = 0; i < NAMESPACES; i++) await buttons.nth(i).click();
   await expect(tree.locator("a")).toHaveCount(TABLES); // none dropped
   await expect(tree.locator("button.tree-ns[aria-expanded=true]")).toHaveCount(NAMESPACES);
@@ -68,8 +68,10 @@ test("browsing without a search: every namespace expanded shows every table, in 
   await page.goto("/sql");
   const schema = page.getByLabel("Schema browser");
   const sb = schema.locator("button.tree-ns");
+  await expect(sb).toHaveCount(NAMESPACES);
   for (let i = 0; i < NAMESPACES; i++) await sb.nth(i).click();
   await expect(schema.getByRole("button", { name: /^Insert / }).filter({ hasNotText: /^$/ })).toHaveCount(TABLES);
+  await page.goto("/tables/chinook.tracks"); // the next tests continue on this table's page
 });
 
 test("details tab: size, files, location and the source file", async () => {
@@ -94,7 +96,14 @@ test("data profile: on demand, per column", async () => {
 
 test("query this table from its page; autocomplete; run the selected text; charts", async () => {
   await page.getByRole("button", { name: "Query this table" }).click();
-  await expect(page).toHaveURL(/\/sql\?table=chinook\.tracks/);
+  await expect(page).toHaveURL(/\/sql$/); // the link is taken out of the address bar once it has been used
+  const tabs = await page.getByRole("tab").count();
+  await page.reload(); // L1: a reload does not open the link's tab again
+  await expect(editor(page)).toContainText("select * from tracks limit 100");
+  expect(await page.getByRole("tab").count()).toBe(tabs);
+  await page.goto("/sql?table=chinook.tracks"); // the same link once more: back to its tab, not a new one
+  await expect(editor(page)).toContainText("select * from tracks limit 100");
+  expect(await page.getByRole("tab").count()).toBe(tabs);
   await expect(editor(page)).toContainText("select * from tracks limit 100");
   await expect(page.getByLabel("Default namespace")).toHaveValue("chinook");
   await page.getByRole("button", { name: "Run" }).click();
