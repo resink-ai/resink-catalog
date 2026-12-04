@@ -19,6 +19,7 @@ from . import __version__
 from .catalog import Catalog, ImportErrorForUser
 from .cloud.http import CloudError
 from .cloud.ui import CloudUi
+from . import insight
 from .iceberg_rest import build_router
 from .mcp_server import build_server
 from .query import QueryError
@@ -48,6 +49,7 @@ class QueryBody(BaseModel):
     sql: str
     limit: int = 1000
     namespace: str | None = None  # default namespace for table names written without one
+    as_of: dict[str, int] | None = None  # 'namespace.table' -> snapshot id: read those tables as they were then
     query_id: str | None = None  # lets the client cancel this query (POST /api/v1/query/{id}/cancel)
 
 
@@ -101,6 +103,13 @@ class PushBody(BaseModel):
 
 class ConfirmBody(BaseModel):
     accept: bool
+
+
+class SaveQueryBody(BaseModel):
+    name: str
+    sql: str
+    namespace: str = ""
+    overwrite: bool = False
 
 
 class RenameBody(BaseModel):
@@ -175,6 +184,10 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
         lines = exc.lines()
         return JSONResponse({"detail": "\n".join(lines), "lines": lines}, status_code=400)
 
+    @app.exception_handler(insight.InsightError)
+    def _insight_error(request: Request, exc: insight.InsightError):
+        return JSONResponse({"detail": str(exc)}, status_code=400)
+
     @app.exception_handler(QueryError)
     def _query_error(request: Request, exc: QueryError):
         return JSONResponse({"detail": str(exc)}, status_code=400)
@@ -188,9 +201,41 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
         """Namespaces, tables, columns, tags and the start of notes: everything the UI's tree searches."""
         return catalog().explore()
 
-    @app.get("/api/v1/tables/{name}/sample")
-    def table_sample(name: str, limit: int = 20) -> dict:
+    @app.get("/api/v1/overview")
+    def overview() -> dict:
+        return insight.overview(catalog())
+
+    @app.get("/api/v1/tables/{name}/profile")
+    def table_profile(name: str, sample: int = insight.PROFILE_SAMPLE_ROWS) -> dict:
         try:
+            return insight.profile(catalog(), name, max(1, min(sample, 5_000_000)))
+        except (NoSuchTableError, NoSuchNamespaceError):
+            raise HTTPException(404, f"no such table: {name}") from None
+
+    @app.get("/api/v1/tables/{name}/diff")
+    def table_diff(name: str, from_snapshot: int, to_snapshot: int) -> dict:
+        try:
+            return insight.diff(catalog(), name, from_snapshot, to_snapshot)
+        except (NoSuchTableError, NoSuchNamespaceError):
+            raise HTTPException(404, f"no such table: {name}") from None
+
+    @app.get("/api/v1/queries")
+    def saved_queries() -> list[dict]:
+        return insight.list_saved(catalog())
+
+    @app.post("/api/v1/queries")
+    def save_query(body: SaveQueryBody) -> dict:
+        return insight.save_query(catalog(), body.name, body.sql, body.namespace, body.overwrite)
+
+    @app.delete("/api/v1/queries/{query_id}")
+    def delete_saved_query(query_id: int) -> dict:
+        return insight.delete_saved(catalog(), query_id)
+
+    @app.get("/api/v1/tables/{name}/sample")
+    def table_sample(name: str, limit: int = 20, snapshot_id: int | None = None) -> dict:
+        try:
+            if snapshot_id is not None:
+                return insight.sample_at(catalog(), name, snapshot_id, max(1, min(limit, 1000)))
             return catalog().sample(name, max(1, min(limit, 1000)))
         except (NoSuchTableError, NoSuchNamespaceError):
             raise HTTPException(404, f"no such table: {name}") from None
@@ -204,12 +249,12 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
 
     @app.post("/api/v1/query")
     def query(body: QueryBody) -> dict:
-        return catalog().query_json(body.sql, body.limit, body.namespace, body.query_id)
+        return catalog().query_json(body.sql, body.limit, body.namespace, body.query_id, body.as_of)
 
     @app.post("/api/v1/query/csv")
     def query_csv(body: QueryBody) -> Response:
         """The whole result as a CSV download (up to a million rows)."""
-        data, rows = catalog().query_csv(body.sql, body.namespace, body.query_id)
+        data, rows = catalog().query_csv(body.sql, body.namespace, body.query_id, as_of=body.as_of)
         return Response(data, media_type="text/csv", headers={"X-Row-Count": str(rows)})
 
     @app.post("/api/v1/query/{query_id}/cancel")

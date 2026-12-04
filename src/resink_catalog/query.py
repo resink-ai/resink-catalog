@@ -198,6 +198,7 @@ def query_arrow(
     limit: int | None = None,
     namespace: str | None = None,
     query_id: str | None = None,
+    as_of: dict[str, int] | None = None,
 ) -> pa.Table:
     """Run a read-only query; `limit` (if given) is pushed into the SQL. `namespace` is the default namespace for
     names written without one (a leading `USE ns;` does the same)."""
@@ -227,7 +228,13 @@ def query_arrow(
         needed, unqualified = _resolve(catalog, refs, ctes, namespace)
         for i, ident in enumerate(needed):  # only the tables the query names are read
             ns, name = ident
-            con.register(f"_src{i}", catalog.load_table(ident).scan().to_arrow())
+            snapshot = (as_of or {}).get(f"{ns}.{name}".lower())
+            tbl = catalog.load_table(ident)
+            if snapshot is not None and tbl.snapshot_by_id(int(snapshot)) is None:
+                raise QueryError(f"{ns}.{name} has no snapshot {snapshot}")
+            con.register(
+                f"_src{i}", (tbl.scan(snapshot_id=int(snapshot)) if snapshot is not None else tbl.scan()).to_arrow()
+            )
             con.execute(f'CREATE SCHEMA IF NOT EXISTS "{ns}"')
             con.execute(f'CREATE VIEW "{ns}"."{name}" AS SELECT * FROM _src{i}')
         for plain, ident in unqualified.items():
@@ -255,9 +262,10 @@ def run_query(
     limit: int = DEFAULT_LIMIT,
     namespace: str | None = None,
     query_id: str | None = None,
+    as_of: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """JSON-friendly result for the HTTP API: at most `limit` rows, `truncated` says if there were more."""
-    table = query_arrow(catalog, sql, limit + 1, namespace, query_id)
+    table = query_arrow(catalog, sql, limit + 1, namespace, query_id, {k.lower(): v for k, v in (as_of or {}).items()})
     rows = table.to_pylist()
     return {
         "columns": table.column_names,

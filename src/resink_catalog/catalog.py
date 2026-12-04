@@ -451,15 +451,30 @@ class Catalog:
         return query_arrow(self.iceberg, sql, limit, namespace).to_pandas()
 
     def query_json(
-        self, sql: str, limit: int = 1000, namespace: str | None = None, query_id: str | None = None
+        self,
+        sql: str,
+        limit: int = 1000,
+        namespace: str | None = None,
+        query_id: str | None = None,
+        as_of: dict[str, int] | None = None,
     ) -> dict:
-        return run_query(self.iceberg, sql, limit=limit, namespace=namespace, query_id=query_id)
+        """`as_of` maps 'namespace.table' to a snapshot id: the query then reads that table as it was then."""
+        return run_query(self.iceberg, sql, limit=limit, namespace=namespace, query_id=query_id, as_of=as_of)
 
-    def query_csv(self, sql: str, namespace: str | None = None, query_id: str | None = None, limit: int = 1_000_000):
+    def query_csv(
+        self,
+        sql: str,
+        namespace: str | None = None,
+        query_id: str | None = None,
+        limit: int = 1_000_000,
+        as_of: dict[str, int] | None = None,
+    ):
         """The whole result (up to `limit` rows) as CSV text, for download."""
         import pyarrow.csv as pacsv
 
-        table = query_arrow(self.iceberg, sql, limit, namespace, query_id)
+        table = query_arrow(
+            self.iceberg, sql, limit, namespace, query_id, {k.lower(): v for k, v in (as_of or {}).items()}
+        )
         sink = io.BytesIO()
         pacsv.write_csv(table, sink)
         return sink.getvalue(), table.num_rows
