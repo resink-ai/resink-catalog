@@ -47,7 +47,9 @@ def test_cancelling_before_the_query_starts_refuses_it(api):
     assert api.post("/api/v1/query/early/cancel").json() == {"cancelled": False}
     r = api.post("/api/v1/query", json={"sql": "select 1", "query_id": "early"})
     assert r.status_code == 400 and "cancelled" in r.json()["detail"]
-    assert api.post("/api/v1/query", json={"sql": "select 1", "query_id": "early"}).status_code == 200  # the id is free again
+    assert (
+        api.post("/api/v1/query", json={"sql": "select 1", "query_id": "early"}).status_code == 200
+    )  # the id is free again
 
 
 def test_download_is_the_whole_result_not_the_first_page(api):

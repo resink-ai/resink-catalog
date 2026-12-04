@@ -8,7 +8,7 @@ export function routes(map: Record<string, Route | unknown>) {
     if (!(key in map)) return { ok: false, status: 404, statusText: "nf", json: async () => ({ detail: `no route ${key}` }) };
     const v = map[key];
     const body = typeof v === "function" ? (v as Route)(url, init) : v;
-    return { ok: true, status: 200, statusText: "OK", json: async () => body, text: async () => String(body), blob: async () => new Blob([String(body)]) };
+    return { ok: true, status: 200, statusText: "OK", headers: new Headers({ "X-Row-Count": "1" }), json: async () => body, text: async () => String(body), blob: async () => new Blob([String(body)]) };
   });
   vi.stubGlobal("fetch", fn);
   return fn;

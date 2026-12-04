@@ -36,7 +36,7 @@ export function App() {
       <main>
         {section === "tables" && <TablesView selected={selected} go={go} />}
         {section === "folders" && <FoldersView go={go} />}
-        {section === "sql" && <SqlView key={search} search={search} />}
+        {section === "sql" && <SqlView key={search} search={search} go={go} />}
       </main>
     </>
   );

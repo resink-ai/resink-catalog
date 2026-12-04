@@ -88,9 +88,10 @@ export type QueryResult = { columns: string[]; rows: unknown[][]; truncated: boo
 
 export const TYPE_NAMES = ["string", "long", "double", "boolean", "date", "timestamp"] as const;
 
-async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function raw(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
   const res = await fetch(path, {
     method,
+    signal,
     headers: {
       ...(getToken() ? { Authorization: `Bearer ${getToken()}` } : {}),
       ...(body === undefined ? {} : { "Content-Type": "application/json" }),
@@ -107,7 +108,11 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
     }
     throw new ApiError(res.status, res.status === 401 ? "Not signed in: open the link printed by `resink-catalog serve`." : detail);
   }
-  return (await res.json()) as T;
+  return res;
+}
+
+async function call<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  return (await (await raw(method, path, body, signal)).json()) as T;
 }
 
 const enc = encodeURIComponent;
@@ -139,8 +144,20 @@ export const api = {
   forgetSource: (id: number) => call<Source>("DELETE", `/api/v1/sources/${id}`),
   setTable: (id: number, table: string) => call<Source>("POST", `/api/v1/sources/${id}/table`, { table }),
   /** `namespace` is the default for table names written without one. */
-  query: (sql: string, namespace?: string) =>
-    call<QueryResult>("POST", "/api/v1/query", { sql, ...(namespace ? { namespace } : {}) }),
+  query: (sql: string, namespace?: string, opts: { queryId?: string; signal?: AbortSignal } = {}) =>
+    call<QueryResult>(
+      "POST",
+      "/api/v1/query",
+      { sql, ...(namespace ? { namespace } : {}), ...(opts.queryId ? { query_id: opts.queryId } : {}) },
+      opts.signal,
+    ),
+  /** Stops a running query on the server (the browser's own abort only stops waiting for it). */
+  cancelQuery: (queryId: string) => call<{ cancelled: boolean }>("POST", `/api/v1/query/${enc(queryId)}/cancel`),
+  /** The whole result as CSV, not only the page shown. */
+  queryCsv: async (sql: string, namespace?: string): Promise<{ blob: Blob; rows: number }> => {
+    const res = await raw("POST", "/api/v1/query/csv", { sql, ...(namespace ? { namespace } : {}) });
+    return { blob: await res.blob(), rows: Number(res.headers.get("X-Row-Count") ?? 0) };
+  },
 };
 
 /** Only the choices that differ from what was inferred need to be sent (and remembered). */

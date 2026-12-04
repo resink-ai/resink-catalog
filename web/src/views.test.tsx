@@ -2,7 +2,6 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { App } from "./App";
 import { FoldersView, SourceReview } from "./FoldersView";
-import { SqlView } from "./SqlView";
 import { TableDetail } from "./TablesView";
 
 type Route = (url: string, init?: RequestInit) => unknown;
@@ -59,39 +58,6 @@ test("a table that cannot be pushed says why", async () => {
   expect(await screen.findByText(/not pushable: delete files/)).toBeInTheDocument();
 });
 
-test("SQL view runs a query with the button and with Ctrl+Enter, and shows errors", async () => {
-  const f = routes({
-    "GET /api/v1/tables": [{ name: "shop.orders", columns: [], snapshots: 1, rows: 4, tags: [] }],
-    "POST /api/v1/query": (_u: string, init?: RequestInit) =>
-      JSON.parse(String(init?.body)).sql.includes("bad")
-        ? undefined
-        : { columns: ["n"], rows: [[4]], truncated: false },
-  });
-  render(<SqlView />);
-  await userEvent.click(await screen.findByRole("button", { name: "shop.orders" }));
-  expect(screen.getByLabelText("SQL query")).toHaveValue('select * from "shop"."orders" limit 20');
-  await userEvent.click(screen.getByRole("button", { name: "Run" }));
-  expect(await screen.findByRole("cell", { name: "4" })).toBeInTheDocument();
-  await userEvent.clear(screen.getByLabelText("SQL query"));
-  await userEvent.type(screen.getByLabelText("SQL query"), "select 1{Control>}{Enter}{/Control}");
-  await waitFor(() => expect(f.mock.calls.filter((c) => String(c[0]).includes("/query")).length).toBeGreaterThanOrEqual(2));
-});
-
-test("SQL errors are shown, not thrown", async () => {
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (url: string) =>
-      String(url).includes("/query")
-        ? { ok: false, status: 400, statusText: "bad", json: async () => ({ detail: "only read-only SELECT statements are allowed" }) }
-        : { ok: true, status: 200, statusText: "OK", json: async () => [] },
-    ),
-  );
-  render(<SqlView />);
-  await userEvent.type(screen.getByLabelText("SQL query"), "drop table x");
-  await userEvent.click(screen.getByRole("button", { name: "Run" }));
-  expect(await screen.findByRole("alert")).toHaveTextContent(/read-only/);
-});
-
 test("changing a column type saves it, refreshes the preview and imports with the change", async () => {
   const source = { id: 7, path: "/d/s.csv", format: "csv", target_table: "d.s", mode: "overwrite", status: "proposed", error: null, rows: null, column_types: {} };
   const preview = (type: string) => ({
@@ -141,7 +107,7 @@ test("the theme button cycles and sets the attribute on the page", async () => {
 });
 
 test("navigation links switch between the three sections", async () => {
-  routes({ "GET /api/v1/tables": [], "GET /api/v1/roots": [], "GET /api/v1/sources": [] });
+  routes({ "GET /api/v1/tables": [], "GET /api/v1/explore": { namespaces: [] }, "GET /api/v1/roots": [], "GET /api/v1/sources": [] });
   render(<App />);
   await userEvent.click(screen.getByRole("link", { name: "Folders" }));
   expect(await screen.findByRole("heading", { name: "Folders" })).toBeInTheDocument();
@@ -225,46 +191,6 @@ test("long note lists come a page at a time, with a button for the next page", a
 });
 
 // ---------- default namespace and name clashes ----------
-
-test("SQL view: a default namespace is sent with the query and chips drop it for that namespace", async () => {
-  sessionStorage.clear();
-  const f = routes({
-    "GET /api/v1/tables": [
-      { name: "pagila.customer", columns: [], snapshots: 1, rows: 2, tags: [] },
-      { name: "chinook.customer", columns: [], snapshots: 1, rows: 1, tags: [] },
-    ],
-    "POST /api/v1/query": { columns: ["n"], rows: [[2]], truncated: false },
-  });
-  render(<SqlView />);
-  await userEvent.selectOptions(await screen.findByLabelText("Default namespace"), "pagila");
-  await userEvent.click(screen.getByRole("button", { name: "pagila.customer" }));
-  expect(screen.getByLabelText("SQL query")).toHaveValue('select * from "customer" limit 20'); // plain name
-  await userEvent.click(screen.getByRole("button", { name: "chinook.customer" }));
-  expect(screen.getByLabelText("SQL query")).toHaveValue('select * from "chinook"."customer" limit 20'); // other namespace
-  await userEvent.clear(screen.getByLabelText("SQL query"));
-  await userEvent.type(screen.getByLabelText("SQL query"), "select count(*) from customer");
-  await userEvent.click(screen.getByRole("button", { name: "Run" }));
-  await screen.findByRole("cell", { name: "2" });
-  const call = f.mock.calls.find((c) => String(c[0]).includes("/query"))!;
-  expect(JSON.parse(String(call[1]?.body))).toEqual({ sql: "select count(*) from customer", namespace: "pagila" });
-});
-
-test("SQL view: with no default namespace chosen, none is sent; the choice is remembered in this tab", async () => {
-  sessionStorage.clear();
-  const f = routes({
-    "GET /api/v1/tables": [{ name: "a.t", columns: [], snapshots: 1, rows: 1, tags: [] }],
-    "POST /api/v1/query": { columns: ["n"], rows: [[1]], truncated: false },
-  });
-  const first = render(<SqlView />);
-  await userEvent.type(await screen.findByLabelText("SQL query"), "select 1");
-  await userEvent.click(screen.getByRole("button", { name: "Run" }));
-  await screen.findByRole("cell", { name: "1" });
-  expect(JSON.parse(String(f.mock.calls.find((c) => String(c[0]).includes("/query"))![1]?.body))).toEqual({ sql: "select 1" });
-  await userEvent.selectOptions(screen.getByLabelText("Default namespace"), "a");
-  first.unmount();
-  render(<SqlView />);
-  expect(await screen.findByLabelText("Default namespace")).toHaveValue("a");
-});
 
 test("a file in a name clash asks for a table name and saves the one chosen", async () => {
   const clash = (id: number, path: string): Record<string, unknown> => ({

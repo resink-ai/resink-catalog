@@ -159,3 +159,16 @@ dl.facts dd { margin: 0; overflow-wrap: anywhere; }
 }
 .list .tree li a { display: inline; padding: 0; border: 0; background: none; font-weight: 600; }
 .list .tree li a[aria-current="page"] { background: var(--info-bg); padding: 0 0.3rem; border-radius: 4px; }
+
+/* SQL page */
+.sql-page { display: grid; grid-template-columns: 17rem 1fr; gap: 1.25rem; }
+.sql-schema { max-height: 85vh; overflow: auto; }
+.sql-main { min-width: 0; }
+.editor { border: 1px solid var(--border); border-radius: 6px; background: var(--surface); }
+.editor .cm-editor { min-height: 9rem; max-height: 22rem; font-size: 0.95rem; }
+.editor .cm-scroller { overflow: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.editor .cm-editor.cm-focused { outline: 2px solid var(--accent); }
+.sql-tab { display: inline-flex; align-items: center; }
+.sql-tabs { flex-wrap: wrap; }
+.history ul { list-style: none; padding: 0; margin: 0; max-height: 14rem; overflow: auto; }
+@media (max-width: 800px) { .sql-page { display: block; } .sql-schema { max-height: 14rem; margin-bottom: 1rem; } }
