@@ -7,7 +7,6 @@ import sqlite3
 import threading
 from contextlib import closing
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import duckdb

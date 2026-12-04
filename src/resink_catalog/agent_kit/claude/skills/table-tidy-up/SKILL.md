@@ -1,7 +1,7 @@
 ---
 name: table-tidy-up
 description: Review a user's local Resink catalog for tables that belong together, duplicates, unclear names and failed imports, and propose a tidy-up plan. Use when the user asks to organise, clean up or merge their tables or files.
-allowed-tools: mcp__resink-catalog__list_tables mcp__resink-catalog__describe_table mcp__resink-catalog__sample_table mcp__resink-catalog__query_sql mcp__resink-catalog__list_sources mcp__resink-catalog__add_tags mcp__resink-catalog__write_note
+allowed-tools: mcp__resink-catalog__list_tables mcp__resink-catalog__describe_table mcp__resink-catalog__sample_table mcp__resink-catalog__query_sql mcp__resink-catalog__list_sources mcp__resink-catalog__add_tags mcp__resink-catalog__write_note mcp__resink-catalog__list_saved_queries mcp__resink-catalog__get_saved_query
 ---
 
 # Table tidy-up

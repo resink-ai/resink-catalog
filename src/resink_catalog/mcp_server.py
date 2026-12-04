@@ -19,8 +19,7 @@ from mcp_types import ToolAnnotations
 from pydantic import Field
 from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
 
-from . import __version__
-from . import insight
+from . import __version__, insight
 from .catalog import Catalog, ImportErrorForUser
 from .query import QueryError
 

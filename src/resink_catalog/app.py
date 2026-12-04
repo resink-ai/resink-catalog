@@ -15,11 +15,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
 
-from . import __version__
+from . import __version__, insight
 from .catalog import Catalog, ImportErrorForUser
 from .cloud.http import CloudError
 from .cloud.ui import CloudUi
-from . import insight
 from .iceberg_rest import build_router
 from .mcp_server import build_server
 from .query import QueryError
