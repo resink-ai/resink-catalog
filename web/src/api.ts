@@ -34,6 +34,23 @@ export type TableInfo = {
   schema: { name: string; type: string; required: boolean }[];
   snapshots: Snapshot[];
   location: string;
+  details: Details;
+};
+export type ExploreColumn = { name: string; type: string };
+export type ExploreTable = { name: string; table: string; rows: number; columns: ExploreColumn[]; tags: string[]; notes: string[] };
+export type Explore = { namespaces: { name: string; tables: ExploreTable[] }[] };
+export type Details = {
+  namespace: string;
+  table: string;
+  size_bytes: number;
+  data_files: number;
+  location: string;
+  metadata_location: string;
+  format: string;
+  created_ms: number;
+  last_updated_ms: number;
+  last_import: string | null;
+  sources: { id: number; path: string; member: string; format: string; status: string; last_import: string | null; root_id: number | null }[];
 };
 export type Sample = { columns: string[]; rows: unknown[][] };
 export type Root = { id: number; path: string; name: string; last_scan: string | null; counts: Record<string, number> };
@@ -97,6 +114,7 @@ const enc = encodeURIComponent;
 
 export const api = {
   tables: () => call<TableSummary[]>("GET", "/api/v1/tables"),
+  explore: () => call<Explore>("GET", "/api/v1/explore"),
   table: (name: string, notesAfter = 0) =>
     call<TableInfo>("GET", `/api/v1/tables/${enc(name)}${notesAfter ? `?notes_after=${notesAfter}` : ""}`),
   sample: (name: string) => call<Sample>("GET", `/api/v1/tables/${enc(name)}/sample?limit=20`),

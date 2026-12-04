@@ -8,7 +8,7 @@ import { usePath } from "./useRoute";
 const THEME_LABEL: Record<Theme, string> = { system: "Theme: system", light: "Theme: light", dark: "Theme: dark" };
 
 export function App() {
-  const [path, go] = usePath();
+  const [path, go, search] = usePath();
   const [theme, setTheme] = useState<Theme>(loadTheme);
   useEffect(() => applyTheme(theme), [theme]);
 
@@ -36,7 +36,7 @@ export function App() {
       <main>
         {section === "tables" && <TablesView selected={selected} go={go} />}
         {section === "folders" && <FoldersView go={go} />}
-        {section === "sql" && <SqlView />}
+        {section === "sql" && <SqlView key={search} search={search} />}
       </main>
     </>
   );
