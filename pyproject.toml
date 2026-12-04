@@ -28,6 +28,9 @@ dependencies = [
   "pandas>=2.3.3",
   "pyiceberg[pyarrow,sql-sqlite]>=0.12.0",
   "uvicorn>=0.30",
+  # A fresh install resolves fastapi 0.165.x with opentelemetry-api 1.46, and every page then answers 500
+  # ("TypeError: get_logger() takes 1 positional argument"). The lock file has 1.45.x, which works.
+  "opentelemetry-api<1.46",
   # OS credential store for the push client's tokens (MIT); Linux uses a 0600 file instead
   "keyring>=25; sys_platform == 'darwin' or sys_platform == 'win32'",
 ]
