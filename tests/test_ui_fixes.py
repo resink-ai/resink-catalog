@@ -4,6 +4,7 @@ import os
 import socket
 import sqlite3
 import threading
+from datetime import datetime
 import time
 from urllib.parse import parse_qs, urlsplit
 
@@ -154,3 +155,23 @@ def test_sources_say_which_files_changed_since_the_import(home, tmp_path):
     ov = api.get("/api/v1/overview").json()
     item = next(p for p in ov["problems"] if p["kind"] == "changed")["items"][0]
     assert item["id"] == by["b.csv"]["id"]  # the overview and Folders agree on which file
+
+
+def test_a_file_written_in_the_second_it_was_imported_is_not_reported_as_changed(home, tmp_path):
+    """The import time is kept to the second; the file's time is not. Without care a file imported right after it was
+    written looks modified (found when the sources test failed one run in three)."""
+    d = tmp_path / "d"
+    d.mkdir()
+    (d / "a.csv").write_text("x\n1\n")
+    cat = Catalog(home)
+    cat.add_folder(d)
+    cat.import_folder(d)
+    src = cat.sources()[0]
+    cat.close()
+    stamp = datetime.fromisoformat(src["last_import"]).timestamp()
+    api = TestClient(create_app("t0k", home), base_url="http://127.0.0.1:8765", headers=H)
+    flag = lambda: api.get("/api/v1/sources").json()[0]["changed_since_import"]  # noqa: E731
+    os.utime(d / "a.csv", (stamp + 0.9, stamp + 0.9))
+    assert flag() is False
+    os.utime(d / "a.csv", (stamp + 2, stamp + 2))
+    assert flag() is True

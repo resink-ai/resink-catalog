@@ -44,7 +44,8 @@ def modified_since_import(s: dict) -> bool:
         modified = datetime.fromtimestamp(os.stat(s["path"]).st_mtime, timezone.utc)
     except OSError:
         return False
-    return modified > datetime.fromisoformat(s["last_import"])
+    # last_import is stored to the second: a file written in the second it was imported is not "changed since"
+    return modified.replace(microsecond=0) > datetime.fromisoformat(s["last_import"])
 
 
 def annotate_sources(sources: list[dict]) -> list[dict]:
