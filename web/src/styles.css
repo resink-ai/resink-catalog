@@ -212,3 +212,7 @@ dl.facts dd { margin: 0; overflow-wrap: anywhere; }
 .editor .cm-placeholder { color: var(--muted); }
 .cm-tooltip.cm-tooltip-autocomplete { background: var(--surface); color: var(--text); border: 1px solid var(--border); }
 .cm-tooltip-autocomplete ul li[aria-selected] { background: var(--info-bg); color: var(--info); }
+
+/* long paths and names break instead of widening the page */
+code, dd, .muted, li, p { overflow-wrap: anywhere; }
+tr.focused { outline: 2px solid var(--accent); outline-offset: -2px; background: var(--info-bg); }

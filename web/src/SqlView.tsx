@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type Explore, type QueryResult, type SavedQuery } from "./api";
 import { Chart } from "./Chart";
+import { plural } from "./format";
 import { DataTable, ErrorNote } from "./components";
 import { Editor, type EditorHandle } from "./Editor";
 import { addHistory, clearHistory, ident, loadHistory, loadTabs, newTab, qualified, saveTabs, type HistoryItem, type Tab } from "./sqlStore";
@@ -32,16 +33,21 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
     const wanted = new URLSearchParams(search).get("table");
     if (wanted) {
       const s = starter(wanted);
-      const t = newTab(saved.tabs.length + 1, s.sql, s.namespace, wanted);
       const snap = new URLSearchParams(search).get("snapshot") ?? "";
-      if (/^\d+$/.test(snap)) {
-        t.asOf = { [wanted]: snap };
-        t.title = `${wanted} @ ${snap}`;
-      }
+      const title = /^\d+$/.test(snap) ? `${wanted} @ ${snap}` : wanted;
+      // the same link again (a reload, a second click) goes to the tab it made, not to a new one
+      const same = saved.tabs.find((t) => t.title === title && t.sql === s.sql && t.namespace === s.namespace);
+      if (same) return { tabs: saved.tabs, active: same.id };
+      const t = newTab(saved.tabs.length + 1, s.sql, s.namespace, title);
+      if (/^\d+$/.test(snap)) t.asOf = { [wanted]: snap };
       return { tabs: [...saved.tabs, t], active: t.id };
     }
     return saved;
   });
+  // the link has done its work: take it out of the address bar, so a reload does not open it again
+  useEffect(() => {
+    if (search) window.history.replaceState(null, "", location.pathname);
+  }, [search]);
   const { tabs, active } = state;
   const tab = tabs.find((t) => t.id === active) ?? tabs[0];
   const patch = (p: Partial<Tab>) => setState((s) => ({ ...s, tabs: s.tabs.map((t) => (t.id === tab.id ? { ...t, ...p } : t)) }));
@@ -106,6 +112,7 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
   const [saveName, setSaveName] = useState("");
   const [saveError, setSaveError] = useState<string | null>(null);
   const [exists, setExists] = useState(false);
+  const [savedNote, setSavedNote] = useState<string | null>(null);
   const [showChart, setShowChart] = useState(false);
   const loadSaved = () => api.savedQueries().then(setSaved).catch(() => {});
   useEffect(() => void loadSaved(), []);
@@ -114,6 +121,7 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
     try {
       await api.saveQuery(saveName, (editor.current?.runText() ?? tab.sql).trim() || tab.sql, tab.namespace, overwrite);
       setExists(false);
+      setSavedNote(tab.asOf ? `Saved "${saveName.trim()}" without the snapshot: opened later it reads the current data.` : null);
       patch({ title: saveName.trim() });
       setSaveName("");
       await loadSaved();
@@ -233,7 +241,7 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
           {running && <span role="status" className="muted">Running…</span>}
           {!running && result && (
             <span role="status" className="muted">
-              {result.rows.length} row{result.rows.length === 1 ? "" : "s"}
+              {plural(result.rows.length, "row")}
               {result.truncated ? " (more rows exist; Download CSV has them all)" : ""}
               {took !== null ? ` · ${took < 1000 ? `${took} ms` : `${(took / 1000).toFixed(2)} s`}` : ""}
             </span>
@@ -256,6 +264,12 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
               <button type="submit" disabled={!saveName.trim() || !tab.sql.trim()}>Save</button>
               {exists && <button type="button" className="danger" onClick={() => void save(true)}>Replace the saved one</button>}
             </form>
+            {tab.asOf && (
+              <p role="note" className="muted small">
+                This tab reads an older snapshot. A saved query keeps only the SQL, so opened later it reads the current data.
+              </p>
+            )}
+            {savedNote && <p role="status" className="small">{savedNote}</p>}
             <ErrorNote error={saveError} />
             {saved.length === 0 && <p className="muted small">Nothing saved yet.</p>}
             <ul>
@@ -290,7 +304,7 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
                   </button>
                   <span className="muted small">
                     {" "}
-                    {new Date(h.at).toLocaleString()} · {h.ms} ms · {h.error ? h.error : `${h.rows} rows`}
+                    {new Date(h.at).toLocaleString()} · {h.ms} ms · {h.error ? h.error : plural(h.rows ?? 0, "row")}
                   </span>
                 </li>
               ))}

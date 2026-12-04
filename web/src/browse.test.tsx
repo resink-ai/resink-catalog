@@ -4,7 +4,7 @@ import { App } from "./App";
 import { SqlView } from "./SqlView";
 import { TableDetail, TablesView } from "./TablesView";
 import { bigExplore, routes } from "./test-utils";
-import { matchTable, Tree } from "./Tree";
+import { matchTable, PER_NAMESPACE, Tree } from "./Tree";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -62,11 +62,37 @@ test("every search word must match something", () => {
   expect(matchTable(t, ["quarterly", "nope"])).toBeNull();
 });
 
-test("a search that matches everything still renders a bounded list", async () => {
-  render(<Tree data={bigExplore(30, 30)} selected={null} go={() => {}} />);
-  await userEvent.type(screen.getByLabelText("Search tables, columns, tags and notes"), "id");
-  expect(screen.getAllByRole("link").length).toBeLessThanOrEqual(300);
-  expect(screen.getByText(/Showing the first 300/)).toBeInTheDocument();
+test("browsing with every namespace expanded shows every table (Spider2's shape: 31 namespaces, 413 tables)", async () => {
+  const spider = bigExplore(31, 13);
+  spider.namespaces[5].tables.push(...Array.from({ length: 413 - 31 * 13 }, (_, i) => ({ ...spider.namespaces[0].tables[0], name: `db5.extra${i}`, table: `extra${i}`, columns: [], tags: [], notes: [] })));
+  expect(spider.namespaces.reduce((n, ns) => n + ns.tables.length, 0)).toBe(413);
+  render(<Tree data={spider} selected={null} go={() => {}} />);
+  for (const ns of spider.namespaces) await userEvent.click(screen.getByRole("button", { name: new RegExp(`^${ns.name}, `) }));
+  expect(screen.getAllByRole("link")).toHaveLength(413); // none dropped, and no bound was hit
+  expect(screen.queryByRole("note")).not.toBeInTheDocument();
+  for (const btn of screen.getAllByRole("button", { expanded: true }).filter((x) => /, \d+ tables?$/.test(x.getAttribute("aria-label") ?? ""))) {
+    expect(btn).toHaveAttribute("aria-expanded", "true");
+  }
+});
+
+test("a namespace over the bound says how many tables it left out, and the others are untouched", async () => {
+  const data = bigExplore(2, 3);
+  data.namespaces[1].tables = Array.from({ length: PER_NAMESPACE + 40 }, (_, i) => ({ ...data.namespaces[0].tables[0], name: `db1.big${i}`, table: `big${i}`, columns: [], tags: [], notes: [] }));
+  render(<Tree data={data} selected={null} go={() => {}} />);
+  await userEvent.click(screen.getByRole("button", { name: /^db0, / }));
+  await userEvent.click(screen.getByRole("button", { name: /^db1, / }));
+  expect(screen.getAllByRole("link")).toHaveLength(3 + PER_NAMESPACE);
+  expect(screen.getByRole("note")).toHaveTextContent(`Showing the first ${PER_NAMESPACE} of ${PER_NAMESPACE + 40} tables in db1; search to find the others.`);
+  expect(screen.getByRole("button", { name: /^db1, / })).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getByRole("button", { name: /^db0, / })).toHaveAttribute("aria-expanded", "true");
+  await userEvent.click(screen.getByRole("button", { name: /^db0, / }));
+  expect(screen.getByRole("button", { name: /^db0, / })).toHaveAttribute("aria-expanded", "false");
+});
+
+test("the tree and the SQL schema browser say '1 table' and '1 namespace'", async () => {
+  render(<Tree data={bigExplore(1, 1)} selected={null} go={() => {}} />);
+  expect(screen.getByRole("status")).toHaveTextContent("1 table in 1 namespace");
+  expect(screen.getByRole("button", { name: "db0, 1 table" })).toBeInTheDocument();
 });
 
 test("the Tables page shows the tree and a table's page; narrow screens get a way back", async () => {

@@ -239,3 +239,26 @@ test("a result with no number says there is nothing to chart", () => {
   render(<Chart result={{ columns: ["a"], rows: [["x"]], truncated: false }} />);
   expect(screen.getByText(/no numeric column/)).toBeInTheDocument();
 });
+
+test("Home: a problem's file links straight to it in Folders, and counts say 1 table, 1 row", async () => {
+  routes({ "GET /api/v1/overview": { ...overview, counts: { namespaces: 1, tables: 1, rows: 1, size_bytes: 10, sources: 1 }, recent_imports: [{ table: "a.t", path: "/d/a.csv", member: "", rows: 1, at: "2026-12-03T10:00:00+00:00" }] } });
+  const go = vi.fn();
+  render(<Home go={go} />);
+  const counts = await screen.findByLabelText("Counts");
+  expect(within(counts).getByText("namespace")).toBeInTheDocument();
+  expect(within(counts).getByText("table")).toBeInTheDocument();
+  expect(within(counts).getByText("row")).toBeInTheDocument();
+  expect(screen.getByText(/1 row · /)).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("link", { name: "Open bad.csv in Folders" }));
+  expect(go).toHaveBeenCalledWith("/folders?source=2");
+});
+
+test("saving a query from an older snapshot says the snapshot is not kept", async () => {
+  routes({ "GET /api/v1/explore": bigExplore(1, 1), "GET /api/v1/queries": [], "POST /api/v1/queries": { id: 1, name: "old", sql: "select 1", namespace: "db0", created_at: "", updated_at: "" } });
+  render(<SqlView search="?table=db0.t0&snapshot=42" />);
+  await userEvent.click(await screen.findByRole("button", { name: /^Saved/ }));
+  expect(screen.getAllByRole("note").some((n) => /keeps only the SQL/.test(n.textContent ?? ""))).toBe(true); // before saving
+  await userEvent.type(screen.getByLabelText("Save this query as"), "old");
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByText(/without the snapshot: opened later it reads the current data/)).toBeInTheDocument();
+});

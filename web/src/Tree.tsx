@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import type { Explore, ExploreTable } from "./api";
+import { plural } from "./format";
 
 /** Why a table matched the search, or null when it did not. Every word must match something about the table. */
 export function matchTable(t: ExploreTable, words: string[]): string[] | null {
@@ -16,7 +17,8 @@ export function matchTable(t: ExploreTable, words: string[]): string[] | null {
   return why;
 }
 
-const SHOWN = 300; // a search that matches everything still renders a bounded list
+/** Every expanded namespace shows its tables, up to this many; a namespace with more says how many it left out. */
+export const PER_NAMESPACE = 200;
 
 /** Namespaces, then tables (expand one to see its columns), with a search box over table, column, tag and note. */
 export function Tree({ data, selected, go, onPickColumn, onPickTable }: {
@@ -50,14 +52,13 @@ export function Tree({ data, selected, go, onPickColumn, onPickTable }: {
     next.has(key) ? next.delete(key) : next.add(key);
     return next;
   };
-  let budget = SHOWN;
   const tableCount = data.namespaces.reduce((n, ns) => n + ns.tables.length, 0);
   return (
     <div className="tree">
       <label htmlFor="tree-search" className="sr-only">Search tables, columns, tags and notes</label>
       <input id="tree-search" type="search" placeholder="Search tables, columns, tags, notes" value={query} onChange={(e) => setQuery(e.target.value)} />
       <p className="muted small" role="status">
-        {words.length ? `${view.total} of ${tableCount} tables match` : `${tableCount} tables in ${data.namespaces.length} namespace${data.namespaces.length === 1 ? "" : "s"}`}
+        {words.length ? `${view.total.toLocaleString()} of ${plural(tableCount, "table")} match` : `${plural(tableCount, "table")} in ${plural(data.namespaces.length, "namespace")}`}
       </p>
       <ul role="tree" aria-label="Namespaces">
         {view.spaces.map((ns) => {
@@ -65,20 +66,18 @@ export function Tree({ data, selected, go, onPickColumn, onPickTable }: {
           const rows = words.length ? ns.hits : data.namespaces.find((x) => x.name === ns.name)!.tables.map((t) => ({ t, why: [] as string[] }));
           return (
             <li key={ns.name} role="treeitem" aria-expanded={expanded}>
-              <button className="tree-ns" aria-label={`${ns.name}, ${words.length ? ns.hits.length : ns.count} tables`} onClick={() => setOpen(toggle(open, ns.name))}>
+              <button className="tree-ns" aria-expanded={expanded} aria-label={`${ns.name}, ${plural(words.length ? ns.hits.length : ns.count, "table")}`} onClick={() => setOpen(toggle(open, ns.name))}>
                 <span aria-hidden>{expanded ? "▾" : "▸"}</span> <strong>{ns.name}</strong>
                 <span className="muted small"> {words.length ? ns.hits.length : ns.count}</span>
               </button>
               {expanded && (
                 <ul role="group">
-                  {rows.map(({ t, why }) => {
-                    if (budget <= 0) return null;
-                    budget--;
+                  {rows.slice(0, PER_NAMESPACE).map(({ t, why }) => {
                     const showCols = cols.has(t.name);
                     return (
                       <li key={t.name} role="treeitem" aria-expanded={showCols}>
                         <span className="tree-table">
-                          <button className="ghost small" aria-label={`${showCols ? "Hide" : "Show"} columns of ${t.name}`} onClick={() => setCols(toggle(cols, t.name))}>
+                          <button className="ghost small" aria-expanded={showCols} aria-label={`${showCols ? "Hide" : "Show"} columns of ${t.name}`} onClick={() => setCols(toggle(cols, t.name))}>
                             {showCols ? "▾" : "▸"}
                           </button>
                           {onPickTable ? (
@@ -114,13 +113,18 @@ export function Tree({ data, selected, go, onPickColumn, onPickTable }: {
                       </li>
                     );
                   })}
+                  {rows.length > PER_NAMESPACE && (
+                    <li className="muted small" role="note">
+                      Showing the first {PER_NAMESPACE} of {plural(rows.length, "table")} in {ns.name}
+                      {words.length ? "; narrow the search" : "; search to find the others"}.
+                    </li>
+                  )}
                 </ul>
               )}
             </li>
           );
         })}
       </ul>
-      {words.length > 0 && view.total > SHOWN && <p className="muted small">Showing the first {SHOWN}; narrow the search.</p>}
       {words.length > 0 && view.total === 0 && <p className="muted">No table matches “{query}”.</p>}
     </div>
   );
