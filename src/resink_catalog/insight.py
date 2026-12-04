@@ -182,7 +182,8 @@ def profile(cat: Catalog, name: str, sample_rows: int = PROFILE_SAMPLE_ROWS, sec
                     entry["top"] = [
                         {"value": v, "count": int(k)}
                         for v, k in con.execute(
-                            f"SELECT {c}, count(*) k FROM t WHERE {c} IS NOT NULL GROUP BY {c} ORDER BY k DESC, {c} LIMIT 5"
+                            f"SELECT {c}, count(*) k FROM t WHERE {c} IS NOT NULL "
+                            f"GROUP BY {c} ORDER BY k DESC, {c} LIMIT 5"
                         ).fetchall()
                     ]
             except duckdb.InterruptException:
