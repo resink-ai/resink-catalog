@@ -5,8 +5,8 @@ import { DataTable, ErrorNote } from "./components";
 /** Snapshot history with the ways to look at an older version: its rows, a query as of it, and what changed between two. */
 export function Versions({ name, snapshots, go }: { name: string; snapshots: Snapshot[]; go?: (to: string) => void }) {
   const newest = [...snapshots].reverse();
-  const [sample, setSample] = useState<{ id: number; data: Sample } | null>(null);
-  const [pick, setPick] = useState<number[]>([]);
+  const [sample, setSample] = useState<{ id: string; data: Sample } | null>(null);
+  const [pick, setPick] = useState<string[]>([]);
   const [diff, setDiff] = useState<Diff | null>(null);
   const [error, setError] = useState<string | null>(null);
   const guard = async (fn: () => Promise<void>) => {
@@ -17,11 +17,11 @@ export function Versions({ name, snapshots, go }: { name: string; snapshots: Sna
       setError((e as Error).message);
     }
   };
-  const toggle = (id: number) => {
+  const toggle = (id: string) => {
     setDiff(null);
     setPick((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id].slice(-2)));
   };
-  const [a, b] = pick.length === 2 ? [...pick].sort((x, y) => snapshots.findIndex((s) => s.snapshot_id === x) - snapshots.findIndex((s) => s.snapshot_id === y)) : [0, 0];
+  const [a, b] = pick.length === 2 ? [...pick].sort((x, y) => snapshots.findIndex((s) => s.snapshot_id === x) - snapshots.findIndex((s) => s.snapshot_id === y)) : ["", ""];
   return (
     <div>
       <ErrorNote error={error} />

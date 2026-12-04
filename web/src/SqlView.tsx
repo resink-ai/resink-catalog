@@ -33,8 +33,8 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
     if (wanted) {
       const s = starter(wanted);
       const t = newTab(saved.tabs.length + 1, s.sql, s.namespace, wanted);
-      const snap = Number(new URLSearchParams(search).get("snapshot"));
-      if (snap) {
+      const snap = new URLSearchParams(search).get("snapshot") ?? "";
+      if (/^\d+$/.test(snap)) {
         t.asOf = { [wanted]: snap };
         t.title = `${wanted} @ ${snap}`;
       }

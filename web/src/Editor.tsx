@@ -1,10 +1,22 @@
 import { autocompletion, closeBrackets, completionKeymap } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { sql, StandardSQL } from "@codemirror/lang-sql";
-import { defaultHighlightStyle, syntaxHighlighting } from "@codemirror/language";
+import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
+import { tags as t } from "@lezer/highlight";
 import { Compartment, EditorState } from "@codemirror/state";
 import { drawSelection, EditorView, keymap, lineNumbers, placeholder } from "@codemirror/view";
+import { columnSource } from "./completion";
 import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
+
+/** Colours come from the page's own variables, so the editor follows the light and dark themes. */
+const highlight = HighlightStyle.define([
+  { tag: [t.keyword, t.operatorKeyword, t.modifier], color: "var(--accent)", fontWeight: "600" },
+  { tag: [t.string, t.special(t.string)], color: "var(--ok)" },
+  { tag: [t.number, t.bool, t.null], color: "var(--warn)" },
+  { tag: [t.lineComment, t.blockComment], color: "var(--muted)", fontStyle: "italic" },
+  { tag: [t.typeName, t.standard(t.name), t.function(t.variableName)], color: "var(--info)" },
+  { tag: [t.operator, t.punctuation], color: "var(--muted)" },
+]);
 
 export type EditorHandle = {
   /** The selected text, or the whole query when nothing is selected. */
@@ -29,7 +41,10 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor({ va
   const cb = useRef({ onChange, onRun });
   cb.current = { onChange, onRun };
 
-  const language = () => sql({ dialect: StandardSQL, schema, defaultSchema, upperCaseKeywords: false });
+  const language = () => {
+    const l = sql({ dialect: StandardSQL, schema, defaultSchema, upperCaseKeywords: false });
+    return [l, l.language.data.of({ autocomplete: columnSource(schema, defaultSchema) })];
+  };
 
   useEffect(() => {
     const v = new EditorView({
@@ -41,7 +56,7 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor({ va
           history(),
           drawSelection(),
           closeBrackets(),
-          syntaxHighlighting(defaultHighlightStyle),
+          syntaxHighlighting(highlight),
           autocompletion({ activateOnTyping: true }),
           lang.current.of(language()),
           placeholder("select * from namespace.table limit 10"),

@@ -8,7 +8,8 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "test": "vitest run",
-    "e2e": "playwright test"
+    "e2e": "playwright test",
+    "e2e:spider": "playwright test -c playwright.spider.config.ts"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.4",
@@ -17,6 +18,7 @@
     "@codemirror/language": "^6.13.1",
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.44.2",
+    "@lezer/highlight": "^1.2.5",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },

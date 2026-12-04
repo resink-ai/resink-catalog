@@ -40,6 +40,24 @@ NO_UI = (
 )
 
 
+SNAPSHOT_KEYS = frozenset({"snapshot_id", "current_snapshot_id", "last_pushed_snapshot_id", "from", "to"})
+
+
+def snapshot_ids_as_text(value):
+    """Iceberg snapshot ids are 64-bit numbers, and a browser reads JSON numbers as doubles: past 2**53 the last digits
+    are lost, and the id no longer names a snapshot. The web UI's routes send them as text; requests take either."""
+    if isinstance(value, dict):
+        return {
+            k: str(v)
+            if k in SNAPSHOT_KEYS and isinstance(v, int) and not isinstance(v, bool)
+            else snapshot_ids_as_text(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [snapshot_ids_as_text(v) for v in value]
+    return value
+
+
 def _bearer(request: Request) -> str | None:
     scheme, _, value = request.headers.get("authorization", "").partition(" ")
     return value.strip() if scheme.lower() == "bearer" and value else None
@@ -49,7 +67,9 @@ class QueryBody(BaseModel):
     sql: str
     limit: int = 1000
     namespace: str | None = None  # default namespace for table names written without one
-    as_of: dict[str, int] | None = None  # 'namespace.table' -> snapshot id: read those tables as they were then
+    as_of: dict[str, int] | None = (
+        None  # 'namespace.table' -> snapshot id (a number or its text): read those tables as they were then
+    )
     query_id: str | None = None  # lets the client cancel this query (POST /api/v1/query/{id}/cancel)
 
 
@@ -194,7 +214,7 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
 
     @app.get("/api/v1/tables")
     def tables() -> list[dict]:
-        return catalog().list_tables()
+        return snapshot_ids_as_text(catalog().list_tables())
 
     @app.get("/api/v1/explore")
     def explore() -> dict:
@@ -215,7 +235,7 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
     @app.get("/api/v1/tables/{name}/diff")
     def table_diff(name: str, from_snapshot: int, to_snapshot: int) -> dict:
         try:
-            return insight.diff(catalog(), name, from_snapshot, to_snapshot)
+            return snapshot_ids_as_text(insight.diff(catalog(), name, from_snapshot, to_snapshot))
         except (NoSuchTableError, NoSuchNamespaceError):
             raise HTTPException(404, f"no such table: {name}") from None
 
@@ -235,7 +255,7 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
     def table_sample(name: str, limit: int = 20, snapshot_id: int | None = None) -> dict:
         try:
             if snapshot_id is not None:
-                return insight.sample_at(catalog(), name, snapshot_id, max(1, min(limit, 1000)))
+                return snapshot_ids_as_text(insight.sample_at(catalog(), name, snapshot_id, max(1, min(limit, 1000))))
             return catalog().sample(name, max(1, min(limit, 1000)))
         except (NoSuchTableError, NoSuchNamespaceError):
             raise HTTPException(404, f"no such table: {name}") from None
@@ -243,7 +263,7 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
     @app.get("/api/v1/tables/{name}")
     def table(name: str, notes_after: int = 0, notes_limit: int = 50) -> dict:
         try:
-            return catalog().table_info(name, notes_after, notes_limit)
+            return snapshot_ids_as_text(catalog().table_info(name, notes_after, notes_limit))
         except (NoSuchTableError, NoSuchNamespaceError):
             raise HTTPException(404, f"no such table: {name}") from None
 
@@ -279,17 +299,19 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
     @app.get("/api/v1/tables/{name}/push")
     def push_status(name: str) -> dict:
         try:
-            return cloud.state(name)
+            return snapshot_ids_as_text(cloud.state(name))
         except (NoSuchTableError, NoSuchNamespaceError):
             raise HTTPException(404, f"no such table: {name}") from None
 
     @app.post("/api/v1/tables/{name}/push")
     def push_start(name: str, body: PushBody | None = None) -> dict:
-        return cloud.start_push(name, body.workspace if body else None, body.target if body else None)
+        return snapshot_ids_as_text(
+            cloud.start_push(name, body.workspace if body else None, body.target if body else None)
+        )
 
     @app.post("/api/v1/tables/{name}/push/confirm")
     def push_confirm(name: str, body: ConfirmBody) -> dict:
-        return cloud.answer(name, body.accept)
+        return snapshot_ids_as_text(cloud.answer(name, body.accept))
 
     @app.get("/api/v1/sources")
     def sources(status: str | None = None) -> list[dict]:

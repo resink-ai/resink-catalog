@@ -77,9 +77,9 @@ test("a profile that ran out of time says which columns are missing", async () =
   expect(await screen.findByText(/Stopped after 20 seconds/)).toBeInTheDocument();
 });
 
-const snaps = [1, 2, 3].map((i) => ({ snapshot_id: i, timestamp_ms: 1700000000000 + i * 1000, operation: "append", added_records: i, deleted_records: 0, total_records: i * 2 }));
+const snaps = [1, 2, 3].map((i) => ({ snapshot_id: String(i), timestamp_ms: 1700000000000 + i * 1000, operation: "append", added_records: i, deleted_records: 0, total_records: i * 2 }));
 const diffBody = {
-  table: "shop.t", from: 1, to: 3, rows_from: 2, rows_to: 6, exact: true, added: 4, deleted: 1, columns: ["id"], note: null,
+  table: "shop.t", from: "1", to: "3", rows_from: 2, rows_to: 6, exact: true, added: 4, deleted: 1, columns: ["id"], note: null,
   added_sample: [["7"], ["8"]], deleted_sample: [["2"]],
   schema: { added: [{ name: "b", type: "string" }], dropped: [], renamed: [{ from: "x", to: "y" }], retyped: [{ name: "a", from: "int", to: "long" }] },
 };
@@ -118,7 +118,7 @@ test("opening the SQL page from a snapshot reads that snapshot and says so", asy
   await userEvent.click(screen.getByRole("button", { name: "Run" }));
   await screen.findByRole("cell", { name: "3" });
   const body = JSON.parse(String((f.mock.calls.find((c) => String(c[0]).endsWith("/api/v1/query"))![1] as RequestInit).body));
-  expect(body.as_of).toEqual({ "db0.t0": 42 });
+  expect(body.as_of).toEqual({ "db0.t0": "42" });
   await userEvent.click(screen.getByRole("button", { name: "Use current data" }));
   await userEvent.click(screen.getByRole("button", { name: "Run" }));
   await waitFor(() => expect(f.mock.calls.filter((c) => String(c[0]).endsWith("/api/v1/query")).length).toBe(2));

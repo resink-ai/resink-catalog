@@ -192,3 +192,23 @@ dl.facts dd { margin: 0; overflow-wrap: anywhere; }
 .chart-svg .tick { fill: var(--muted); font-size: 11px; }
 .chart-svg .mark { fill: var(--accent); }
 .chart-svg .line { stroke: var(--accent); stroke-width: 2; }
+
+/* narrow windows: nothing makes the page scroll sideways (wide tables scroll inside their own box) */
+.editor { max-width: 100%; overflow: hidden; }
+.editor .cm-placeholder { white-space: normal; }
+@media (max-width: 800px) {
+  .tabs { flex-wrap: wrap; }
+  main, main > *, main section, .detail, .list { min-width: 0; max-width: 100%; }
+  .table-wrap { max-width: 100%; }
+}
+.table-wrap, .card { position: relative; } /* screen-reader-only text inside a wide table must not widen the page */
+
+/* the editor follows the theme */
+.editor .cm-editor { background: var(--surface); color: var(--text); }
+.editor .cm-gutters { background: var(--row); color: var(--muted); border-right: 1px solid var(--border); }
+.editor .cm-cursor { border-left-color: var(--text); }
+.editor .cm-activeLine, .editor .cm-activeLineGutter { background: transparent; }
+.editor .cm-selectionBackground, .editor .cm-editor.cm-focused .cm-selectionBackground { background: var(--info-bg) !important; }
+.editor .cm-placeholder { color: var(--muted); }
+.cm-tooltip.cm-tooltip-autocomplete { background: var(--surface); color: var(--text); border: 1px solid var(--border); }
+.cm-tooltip-autocomplete ul li[aria-selected] { background: var(--info-bg); color: var(--info); }

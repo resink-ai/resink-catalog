@@ -87,6 +87,7 @@ def test_push_shows_progress_then_the_pushed_state_and_then_behind(web, cloud):
     st = web.get("/api/v1/tables/shop.orders/push").json()
     (t,) = st["targets"]
     assert t["up_to_date"] is True and t["behind"] == 0 and t["last_pushed_snapshot_id"] == st["current_snapshot_id"]
+    assert isinstance(st["current_snapshot_id"], str)
     web.cat.write_table("shop.orders", rows(5, start=100), mode="append")  # new local snapshot
     t = web.get("/api/v1/tables/shop.orders/push").json()["targets"][0]
     assert t["up_to_date"] is False and t["behind"] == 1

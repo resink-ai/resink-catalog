@@ -119,11 +119,11 @@ def versions(cat):
 def test_sample_and_query_as_of_a_snapshot(api, versions):
     first = versions[0]
     s = api.get("/api/v1/tables/shop.orders/sample", params={"snapshot_id": first}).json()
-    assert [r[0] for r in s["rows"]] == [1, 2, 3] and s["snapshot_id"] == first
+    assert [r[0] for r in s["rows"]] == [1, 2, 3] and s["snapshot_id"] == str(first)
     now = api.get("/api/v1/tables/shop.orders/sample").json()
     assert len(now["rows"]) == 4
     q = api.post(
-        "/api/v1/query", json={"sql": "select count(*) n from shop.orders", "as_of": {"shop.orders": first}}
+        "/api/v1/query", json={"sql": "select count(*) n from shop.orders", "as_of": {"shop.orders": str(first)}}
     ).json()
     assert q["rows"] == [[3]]
     assert api.post("/api/v1/query", json={"sql": "select count(*) n from shop.orders"}).json()["rows"] == [[4]]
@@ -231,3 +231,20 @@ def test_diff_counts_duplicate_rows_by_multiplicity(api, cat):
     ids = [s.snapshot_id for s in cat.iceberg.load_table(("d", "t")).metadata.snapshots]
     d = api.get("/api/v1/tables/d.t/diff", params={"from_snapshot": ids[0], "to_snapshot": ids[-1]}).json()
     assert d["deleted"] == 1 and d["added"] == 0  # one of the two identical rows is gone
+
+
+def test_snapshot_ids_reach_the_browser_as_text_so_no_digit_is_lost(api, versions):
+    """Snapshot ids are 64-bit; a browser reads JSON numbers as doubles and rounds them past 2**53 (found by the
+    Playwright run: 'the table has no snapshot 4761878058162376000')."""
+    assert max(versions) > 2**53
+    info = api.get("/api/v1/tables/shop.orders").json()
+    assert [s["snapshot_id"] for s in info["snapshots"]] == [str(i) for i in versions]
+    d = api.get(
+        "/api/v1/tables/shop.orders/diff", params={"from_snapshot": str(versions[0]), "to_snapshot": str(versions[-1])}
+    ).json()
+    assert d["from"] == str(versions[0]) and d["to"] == str(versions[-1])
+    listed = api.get("/api/v1/tables").json()
+    assert isinstance(listed[0]["current_snapshot_id"], str)
+    assert api.get("/api/v1/tables/shop.orders/sample", params={"snapshot_id": str(versions[1])}).json()[
+        "snapshot_id"
+    ] == str(versions[1])
