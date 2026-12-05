@@ -29,3 +29,16 @@ export function getToken(): string | null {
 export function resetToken(): void {
   current = null;
 }
+
+/** Opening the token link in a tab that already shows the page changes only the #fragment, so nothing reloads and the
+ * page would keep saying "Not signed in". Take the new token and load the page again. Returns a function to stop. */
+export function watchTokenLinks(reload: () => void = () => location.reload()): () => void {
+  const onHash = () => {
+    if (/(?:^#|&)token=/.test(location.hash)) {
+      takeTokenFromUrl();
+      reload();
+    }
+  };
+  window.addEventListener("hashchange", onHash);
+  return () => window.removeEventListener("hashchange", onHash);
+}

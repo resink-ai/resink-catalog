@@ -1,50 +1,39 @@
 import { useEffect, useState } from "react";
-import { api, type Author, type Note, type Sample, type TableInfo, type TableSummary } from "./api";
+import { api, type Author, type Details, type Explore, type Note, type Sample, type TableInfo } from "./api";
 import { Badge, DataTable, ErrorNote } from "./components";
+import { bytes } from "./format";
+import { Tree } from "./Tree";
 
-type Tab = "schema" | "sample" | "snapshots" | "notes";
+type Tab = "schema" | "sample" | "details" | "snapshots" | "notes";
 
 export function TablesView({ selected, go }: { selected: string | null; go: (to: string) => void }) {
-  const [tables, setTables] = useState<TableSummary[] | null>(null);
+  const [data, setData] = useState<Explore | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    api.tables().then(setTables).catch((e) => setError(e.message));
-  }, [selected]); // a rename or a drop changes the list
+    api.explore().then(setData).catch((e) => setError(e.message));
+  }, [selected]); // a rename or a drop changes the tree
 
   if (error) return <ErrorNote error={error} />;
-  if (!tables) return <p className="muted">Loading…</p>;
+  if (!data) return <p className="muted">Loading…</p>;
+  const empty = data.namespaces.length === 0;
   return (
-    <div className="split">
+    <div className={`split${selected ? " has-selection" : ""}`}>
       <section aria-label="Tables" className="list">
         <h2>Tables</h2>
-        {tables.length === 0 && (
+        {empty && (
           <p className="muted">
             No tables yet. Add a folder of CSV or Parquet files under <a href="/folders" onClick={(e) => { e.preventDefault(); go("/folders"); }}>Folders</a>.
           </p>
         )}
-        <ul>
-          {tables.map((t) => (
-            <li key={t.name}>
-              <a
-                href={`/tables/${t.name}`}
-                aria-current={t.name === selected ? "page" : undefined}
-                onClick={(e) => {
-                  e.preventDefault();
-                  go(`/tables/${t.name}`);
-                }}
-              >
-                <strong>{t.name}</strong>
-                {t.tags.length > 0 && <TagList tags={t.tags} />}
-                <span className="muted">
-                  {t.rows} rows · {t.snapshots} snapshot{t.snapshots === 1 ? "" : "s"}
-                </span>
-              </a>
-            </li>
-          ))}
-        </ul>
+        {!empty && <Tree data={data} selected={selected} go={go} />}
       </section>
       <section aria-label="Table detail" className="detail">
+        {selected && (
+          <button className="ghost back" onClick={() => go("/tables")}>
+            ← All tables
+          </button>
+        )}
         {selected ? <TableDetail key={selected} name={selected} go={go} /> : <p className="muted">Select a table.</p>}
       </section>
     </div>
@@ -131,12 +120,17 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
         {info.name}{" "}
         {info.push_ready ? <Badge tone="ok">ready to push</Badge> : <Badge tone="warn">not pushable: {info.push_blockers.join(", ")}</Badge>}
       </h2>
+      <div className="row">
+        <button className="primary" onClick={() => go?.(`/sql?table=${encodeURIComponent(info.name)}`)}>
+          Query this table
+        </button>
+      </div>
       <TableActions name={info.name} go={go} />
       {info.tags.length > 0 && <TagList tags={info.tags} />}
       <div role="tablist" aria-label="Table views" className="tabs">
-        {(["schema", "sample", "snapshots", "notes"] as Tab[]).map((t) => (
+        {(["schema", "sample", "details", "snapshots", "notes"] as Tab[]).map((t) => (
           <button key={t} role="tab" aria-selected={tab === t} onClick={() => setTab(t)}>
-            {t === "schema" ? "Schema" : t === "sample" ? "Sample rows" : t === "snapshots" ? "Snapshot history" : `Notes and tags (${info.notes_total + info.tags.length})`}
+            {t === "schema" ? "Schema" : t === "sample" ? "Sample rows" : t === "details" ? "Details" : t === "snapshots" ? "Snapshot history" : `Notes and tags (${info.notes_total + info.tags.length})`}
           </button>
         ))}
       </div>
@@ -149,6 +143,7 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
           />
         )}
         {tab === "sample" && (sample ? <DataTable caption="Sample rows" columns={sample.columns} rows={sample.rows} /> : <p className="muted">Loading…</p>)}
+        {tab === "details" && <DetailsPanel d={info.details} go={go} />}
         {tab === "snapshots" && (
           <DataTable
             caption="Snapshot history"
@@ -160,6 +155,47 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
         )}
         {tab === "notes" && <Annotations info={info} onChange={() => void reload()} />}
       </div>
+    </div>
+  );
+}
+
+const when = (ms: number) => new Date(ms).toLocaleString();
+
+export function DetailsPanel({ d, go }: { d: Details; go?: (to: string) => void }) {
+  const rows: [string, React.ReactNode][] = [
+    ["Namespace", d.namespace],
+    ["Size on disk", `${bytes(d.size_bytes)} (${d.size_bytes.toLocaleString()} bytes)`],
+    ["Data files", d.data_files.toLocaleString()],
+    ["Format", d.format],
+    ["Location", <code key="l">{d.location}</code>],
+    ["Created", when(d.created_ms)],
+    ["Last changed", when(d.last_updated_ms)],
+    ["Last import", d.last_import ? new Date(d.last_import).toLocaleString() : "never imported from a file"],
+  ];
+  return (
+    <div>
+      <dl className="facts" aria-label="Details">
+        {rows.map(([k, v]) => (
+          <div key={k}>
+            <dt>{k}</dt>
+            <dd>{v}</dd>
+          </div>
+        ))}
+      </dl>
+      <h3>Source files</h3>
+      {d.sources.length === 0 ? (
+        <p className="muted">This table was not imported from a file.</p>
+      ) : (
+        <ul aria-label="Source files">
+          {d.sources.map((s) => (
+            <li key={s.id}>
+              <code>{s.path}</code>
+              {s.member ? ` (table ${s.member})` : ""} <Badge tone={s.status === "imported" ? "ok" : "warn"}>{s.status}</Badge>{" "}
+              <a href="/folders" onClick={(e) => { e.preventDefault(); go?.("/folders"); }}>Open in Folders</a>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

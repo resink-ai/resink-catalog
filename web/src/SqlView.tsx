@@ -14,10 +14,18 @@ const remembered = () => {
   }
 };
 
-export function SqlView() {
-  const [sql, setSql] = useState("");
+/** `/sql?table=ns.t`: the namespace chosen and a starter query for that table. */
+export function starter(table: string): { namespace: string; sql: string } {
+  const [ns, ...rest] = table.split(".");
+  return { namespace: ns, sql: `select * from ${quoted(rest.join("."))} limit 100` };
+}
+
+export function SqlView({ search = "" }: { search?: string }) {
+  const wanted = new URLSearchParams(search).get("table");
+  const first = wanted ? starter(wanted) : null;
+  const [sql, setSql] = useState(first?.sql ?? "");
   const [tables, setTables] = useState<string[]>([]);
-  const [namespace, setNamespace] = useState(remembered);
+  const [namespace, setNamespace] = useState(first?.namespace ?? remembered());
   useEffect(() => {
     api.tables().then((t) => setTables(t.map((x) => x.name))).catch(() => setTables([]));
   }, []);

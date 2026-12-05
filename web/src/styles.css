@@ -132,3 +132,30 @@ td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .note.ai { border-left-color: var(--info); }
 .note.user { border-left-color: var(--ok); }
 .note p { margin: 0.25rem 0 0; white-space: pre-wrap; }
+
+/* tree, details */
+.tree ul { list-style: none; margin: 0; padding-left: 0; }
+.tree ul ul { padding-left: 1.1rem; }
+.tree-ns { all: unset; cursor: pointer; display: block; padding: 0.2rem 0; width: 100%; }
+.tree-ns:focus-visible { outline: 2px solid var(--accent); }
+.tree-table { display: flex; align-items: baseline; gap: 0.25rem; flex-wrap: wrap; }
+.tree-cols { font-size: 0.9em; }
+.tree input[type="search"] { width: 100%; box-sizing: border-box; }
+.list .tree { max-height: 75vh; overflow: auto; }
+dl.facts { display: grid; grid-template-columns: max-content 1fr; gap: 0.35rem 1rem; margin: 0 0 1rem; }
+dl.facts > div { display: contents; }
+dl.facts dt { color: var(--muted); }
+dl.facts dd { margin: 0; overflow-wrap: anywhere; }
+.back { display: none; }
+
+/* narrow windows: the detail comes first and the tree is one tap away */
+@media (max-width: 800px) {
+  .split { display: block; }
+  .split.has-selection .list { display: none; }
+  .back { display: inline-block; margin-bottom: 0.5rem; }
+  .list .tree { max-height: none; }
+  .row { flex-wrap: wrap; }
+  header.top nav { flex-wrap: wrap; }
+}
+.list .tree li a { display: inline; padding: 0; border: 0; background: none; font-weight: 600; }
+.list .tree li a[aria-current="page"] { background: var(--info-bg); padding: 0 0.3rem; border-radius: 4px; }

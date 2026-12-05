@@ -157,6 +157,11 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
     def tables() -> list[dict]:
         return catalog().list_tables()
 
+    @app.get("/api/v1/explore")
+    def explore() -> dict:
+        """Namespaces, tables, columns, tags and the start of notes: everything the UI's tree searches."""
+        return catalog().explore()
+
     @app.get("/api/v1/tables/{name}/sample")
     def table_sample(name: str, limit: int = 20) -> dict:
         try:

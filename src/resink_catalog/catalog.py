@@ -176,6 +176,71 @@ class Catalog:
                 )
         return sorted(out, key=lambda d: d["name"])
 
+    def explore(self) -> dict:
+        """What the web UI's tree needs in one call: namespaces with their tables, each table's columns and types, tags,
+        and the start of its notes (so the tree can search by table, column, tag or note without a call per table)."""
+        tags: dict[str, list[str]] = defaultdict(list)
+        for t in self.list_tags():
+            tags[t["table"]].append(t["tag"])
+        notes: dict[str, list[str]] = defaultdict(list)
+        for n in self._all_notes():
+            notes[".".join(n["target"].split(".")[:2])].append(n["body"][:300])
+        spaces = []
+        for ns in sorted(self.iceberg.list_namespaces()):
+            tables = []
+            for ident in sorted(self.iceberg.list_tables(ns)):
+                t = self.iceberg.load_table(ident)
+                snap = t.current_snapshot()
+                name = ".".join(ident)
+                tables.append(
+                    {
+                        "name": name,
+                        "table": ident[-1],
+                        "rows": int(snap.summary["total-records"]) if snap and snap.summary else 0,
+                        "columns": [{"name": f.name, "type": str(f.field_type)} for f in t.schema().fields],
+                        "tags": tags.get(name, []),
+                        "notes": notes.get(name, [])[:5],
+                    }
+                )
+            spaces.append({"name": ".".join(ns), "tables": tables})
+        return {"namespaces": spaces}
+
+    def _all_notes(self) -> list[dict]:
+        with closing(self._conn()) as conn:
+            return [dict(r) for r in conn.execute("SELECT target, body FROM notes ORDER BY id")]
+
+    def details(self, name: str) -> dict:
+        """Where a table lives and what it is made of: size on disk, data files, location, the files it was imported
+        from, when it was created and last imported, its format and its namespace."""
+        ns, tbl = split_name(name)
+        t = self.iceberg.load_table((ns, tbl))
+        files = [task.file for task in t.scan().plan_files()]
+        snaps = t.metadata.snapshots
+        with closing(self._conn()) as conn:
+            sources = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, path, member, format, status, last_import, root_id FROM data_sources "
+                    "WHERE target_table = ? AND status NOT IN ('skipped', 'forgotten') ORDER BY path, member",
+                    (f"{ns}.{tbl}",),
+                )
+            ]
+        imports = [x["last_import"] for x in sources if x["last_import"]]
+        kinds = ", ".join(sorted({f.file_format.name for f in files})) or "no data files"
+        return {
+            "namespace": ns,
+            "table": tbl,
+            "size_bytes": sum(f.file_size_in_bytes for f in files),
+            "data_files": len(files),
+            "location": t.location(),
+            "metadata_location": t.metadata_location,
+            "format": f"Iceberg v{t.metadata.format_version}, {kinds}",
+            "created_ms": snaps[0].timestamp_ms if snaps else t.metadata.last_updated_ms,
+            "last_updated_ms": t.metadata.last_updated_ms,
+            "last_import": max(imports) if imports else None,
+            "sources": sources,
+        }
+
     def push_blockers(self, name: str) -> list[str]:
         """Reasons push protocol v0 would refuse this table (empty list: it can be pushed)."""
         t = self.iceberg.load_table(split_name(name))
@@ -341,6 +406,7 @@ class Catalog:
                 for s in t.metadata.snapshots
             ],
             "location": t.location(),
+            "details": self.details(f"{ns}.{tbl}"),
         }
 
     def _write(self, name: str, data: pa.Table, mode: str, source_file: str | None = None) -> tuple[bool, int]:
