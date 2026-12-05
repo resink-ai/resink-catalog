@@ -102,10 +102,11 @@ test("Query this table opens the SQL page with the table's namespace and a start
   await userEvent.click(await screen.findByRole("button", { name: "Query this table" }));
   expect(go).toHaveBeenCalledWith("/sql?table=shop.orders");
   unmount();
-  routes({ "GET /api/v1/tables": [{ name: "shop.orders", columns: [], snapshots: 1, rows: 4, tags: [] }, { name: "hr.people", columns: [], snapshots: 1, rows: 1, tags: [] }] });
+  localStorage.clear();
+  routes({ "GET /api/v1/explore": bigExplore(1, 1) });
   render(<SqlView search="?table=shop.orders" />);
-  expect(screen.getByLabelText("SQL query")).toHaveValue('select * from "orders" limit 100');
-  expect(await screen.findByLabelText("Default namespace")).toHaveValue("shop");
+  expect(screen.getByLabelText("SQL query")).toHaveValue("select * from orders limit 100");
+  expect(screen.getByRole("tab", { name: "shop.orders" })).toBeInTheDocument();
 });
 
 test("the app routes /tables/<name>", async () => {

@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
@@ -46,6 +46,7 @@ class QueryBody(BaseModel):
     sql: str
     limit: int = 1000
     namespace: str | None = None  # default namespace for table names written without one
+    query_id: str | None = None  # lets the client cancel this query (POST /api/v1/query/{id}/cancel)
 
 
 class RootBody(BaseModel):
@@ -178,7 +179,17 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
 
     @app.post("/api/v1/query")
     def query(body: QueryBody) -> dict:
-        return catalog().query_json(body.sql, body.limit, body.namespace)
+        return catalog().query_json(body.sql, body.limit, body.namespace, body.query_id)
+
+    @app.post("/api/v1/query/csv")
+    def query_csv(body: QueryBody) -> Response:
+        """The whole result as a CSV download (up to a million rows)."""
+        data, rows = catalog().query_csv(body.sql, body.namespace, body.query_id)
+        return Response(data, media_type="text/csv", headers={"X-Row-Count": str(rows)})
+
+    @app.post("/api/v1/query/{query_id}/cancel")
+    def cancel(query_id: str) -> dict:
+        return {"cancelled": catalog().cancel_query(query_id)}
 
     @app.get("/api/v1/sources")
     def sources(status: str | None = None) -> list[dict]:

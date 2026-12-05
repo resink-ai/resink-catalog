@@ -19,11 +19,13 @@ export function matchTable(t: ExploreTable, words: string[]): string[] | null {
 const SHOWN = 300; // a search that matches everything still renders a bounded list
 
 /** Namespaces, then tables (expand one to see its columns), with a search box over table, column, tag and note. */
-export function Tree({ data, selected, go, onPickColumn }: {
+export function Tree({ data, selected, go, onPickColumn, onPickTable }: {
   data: Explore;
   selected: string | null;
   go: (to: string) => void;
   onPickColumn?: (table: string, column: string) => void;
+  /** In the SQL editor a table name is inserted into the query instead of opening the table's page. */
+  onPickTable?: (table: string) => void;
 }) {
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState<Set<string>>(() => new Set(selected ? [selected.split(".")[0]] : []));
@@ -79,13 +81,19 @@ export function Tree({ data, selected, go, onPickColumn }: {
                           <button className="ghost small" aria-label={`${showCols ? "Hide" : "Show"} columns of ${t.name}`} onClick={() => setCols(toggle(cols, t.name))}>
                             {showCols ? "▾" : "▸"}
                           </button>
-                          <a
-                            href={`/tables/${t.name}`}
-                            aria-current={t.name === selected ? "page" : undefined}
-                            onClick={(e) => { e.preventDefault(); go(`/tables/${t.name}`); }}
-                          >
-                            {t.table}
-                          </a>
+                          {onPickTable ? (
+                            <button className="ghost small" aria-label={`Insert ${t.name}`} onClick={() => onPickTable(t.name)}>
+                              {t.table}
+                            </button>
+                          ) : (
+                            <a
+                              href={`/tables/${t.name}`}
+                              aria-current={t.name === selected ? "page" : undefined}
+                              onClick={(e) => { e.preventDefault(); go(`/tables/${t.name}`); }}
+                            >
+                              {t.table}
+                            </a>
+                          )}
                           <span className="muted small"> {t.rows.toLocaleString()} rows</span>
                           {why.length > 0 && <span className="muted small"> · matches {[...new Set(why)].join(", ")}</span>}
                         </span>
@@ -94,7 +102,7 @@ export function Tree({ data, selected, go, onPickColumn }: {
                             {t.columns.map((c) => (
                               <li key={c.name} role="treeitem" aria-selected={false}>
                                 {onPickColumn ? (
-                                  <button className="ghost small" onClick={() => onPickColumn(t.name, c.name)}>{c.name}</button>
+                                  <button className="ghost small" aria-label={`Insert ${t.name}.${c.name}`} onClick={() => onPickColumn(t.name, c.name)}>{c.name}</button>
                                 ) : (
                                   <span>{c.name}</span>
                                 )}
