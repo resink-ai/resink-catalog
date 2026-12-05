@@ -2,7 +2,9 @@ import { useCallback, useEffect, useState } from "react";
 import { api, changedTypes, TYPE_NAMES, type ImportResult, type Preview, type Root, type Source } from "./api";
 import { Badge, DataTable, ErrorNote, statusTone } from "./components";
 
-export function FoldersView({ go }: { go: (to: string) => void }) {
+/** `?source=ID` (from a link on Home) marks that file and scrolls to it. */
+export function FoldersView({ go, search = "" }: { go: (to: string) => void; search?: string }) {
+  const focus = Number(new URLSearchParams(search).get("source")) || null;
   const [roots, setRoots] = useState<Root[]>([]);
   const [sources, setSources] = useState<Source[]>([]);
   const [path, setPath] = useState("");
@@ -97,7 +99,12 @@ export function FoldersView({ go }: { go: (to: string) => void }) {
                 </thead>
                 <tbody>
                   {mine.map((s) => (
-                    <tr key={s.id}>
+                    <tr
+                      key={s.id}
+                      className={s.id === focus ? "focused" : undefined}
+                      aria-current={s.id === focus ? "location" : undefined}
+                      ref={s.id === focus ? (el) => el?.scrollIntoView?.({ block: "center" }) : undefined}
+                    >
                       <td>
                         {s.path.slice(root.path.length + 1)}
                         {s.member && <span className="muted"> › {s.member}</span>}
@@ -114,9 +121,19 @@ export function FoldersView({ go }: { go: (to: string) => void }) {
                       <td>{s.status === "skipped" ? "" : s.mode === "append" ? "append (repeated export)" : "replace"}</td>
                       <td>
                         <Badge tone={statusTone(s.status)}>{s.status}</Badge>
+                        {s.changed_since_import && <Badge tone="warn">file changed since import</Badge>}
                         {s.error && <div className="muted small">{s.error}</div>}
                       </td>
                       <td>
+                        {s.status === "imported" && s.changed_since_import && (
+                          <button
+                            disabled={busy}
+                            onClick={() => void guard(async () => summarize(await api.importSource(s.id)))}
+                            aria-label={`Import ${s.path.split("/").pop()} again`}
+                          >
+                            Import again
+                          </button>
+                        )}
                         {s.status === "dropped" && (
                           <>
                             <button

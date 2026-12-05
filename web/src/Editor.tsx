@@ -5,7 +5,7 @@ import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { tags as t } from "@lezer/highlight";
 import { Compartment, EditorState } from "@codemirror/state";
 import { drawSelection, EditorView, keymap, lineNumbers, placeholder } from "@codemirror/view";
-import { columnSource } from "./completion";
+import { columnSource, mergedSource } from "./completion";
 import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
 
 /** Colours come from the page's own variables, so the editor follows the light and dark themes. */
@@ -57,7 +57,7 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor({ va
           drawSelection(),
           closeBrackets(),
           syntaxHighlighting(highlight),
-          autocompletion({ activateOnTyping: true }),
+          autocompletion({ activateOnTyping: true, override: [mergedSource] }),
           lang.current.of(language()),
           placeholder("select * from namespace.table limit 10"),
           keymap.of([{ key: "Mod-Enter", run: () => (cb.current.onRun(), true) }, ...completionKeymap, ...historyKeymap, ...defaultKeymap]),

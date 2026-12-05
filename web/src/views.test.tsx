@@ -369,3 +369,21 @@ test("forgetting one table of a database file names the table", async () => {
   await userEvent.click(await screen.findByRole("button", { name: "Forget genres of chinook.sqlite" }));
   expect(await screen.findByText("Stopped tracking genres of chinook.sqlite.")).toBeInTheDocument();
 });
+
+test("Folders marks a file that changed after it was imported, and the Home link focuses it", async () => {
+  const mk = (id: number, name: string, changed: boolean) => ({ id, root_id: 1, path: `/d/${name}`, member: "", format: "csv", target_table: `d.${name.replace(".csv", "")}`, mode: "overwrite", status: "imported", error: null, rows: 2, column_types: {}, changed_since_import: changed });
+  const f = routes({
+    "GET /api/v1/roots": [{ id: 1, path: "/d", name: "d", last_scan: null, counts: { imported: 2 } }],
+    "GET /api/v1/sources": [mk(1, "a.csv", false), mk(2, "b.csv", true)],
+    "POST /api/v1/sources/import": [{ source_id: 2, path: "/d/b.csv", table: "d.b", outcome: "updated", rows: 3, error: null }],
+  });
+  render(<FoldersView go={() => {}} search="?source=2" />);
+  const b = await screen.findByRole("row", { name: /b\.csv/ });
+  expect(within(b).getByText("file changed since import")).toBeInTheDocument();
+  expect(b).toHaveAttribute("aria-current", "location"); // the file the link named
+  const a = screen.getByRole("row", { name: /a\.csv/ });
+  expect(within(a).queryByText("file changed since import")).not.toBeInTheDocument();
+  expect(a).not.toHaveAttribute("aria-current");
+  await userEvent.click(within(b).getByRole("button", { name: "Import b.csv again" }));
+  await waitFor(() => expect(f.mock.calls.some((c) => String(c[0]).endsWith("/sources/import"))).toBe(true));
+});

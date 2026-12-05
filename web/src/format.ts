@@ -9,3 +9,8 @@ export function bytes(n: number): string {
   }
   return `${v.toFixed(v < 10 ? 1 : 0)} ${units[i]}`;
 }
+
+/** "1 table", "2 tables": the number and the right form of the noun (`many` when it is not just an added s). */
+export function plural(n: number, one: string, many = `${one}s`): string {
+  return `${n.toLocaleString()} ${n === 1 ? one : many}`;
+}

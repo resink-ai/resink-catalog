@@ -33,8 +33,8 @@ test("the schema browser inserts names at the cursor, quoted when needed, and dr
   render(<SqlView />);
   await userEvent.selectOptions(await screen.findByLabelText("Default namespace"), "pagila");
   const browser = screen.getByLabelText("Schema browser");
-  await userEvent.click(within(browser).getByRole("button", { name: "pagila, 1 tables" }));
-  await userEvent.click(within(browser).getByRole("button", { name: "chinook, 1 tables" }));
+  await userEvent.click(within(browser).getByRole("button", { name: "pagila, 1 table" }));
+  await userEvent.click(within(browser).getByRole("button", { name: "chinook, 1 table" }));
   await userEvent.click(within(browser).getByRole("button", { name: "Insert pagila.customer" }));
   expect(box()).toHaveValue("customer"); // a name in the default namespace is written plain
   await userEvent.click(within(browser).getByRole("button", { name: "Insert chinook.customer" }));
@@ -136,7 +136,7 @@ test("history keeps what ran, in this browser only, and reopens it", async () =>
   await userEvent.clear(box());
   await userEvent.click(screen.getByRole("button", { name: /History \(1\)/ }));
   const hist = screen.getByLabelText("Query history");
-  expect(within(hist).getByText(/ms · 1 rows/)).toBeInTheDocument();
+  expect(within(hist).getByText(/ms · 1 row/)).toBeInTheDocument();
   await userEvent.click(within(hist).getByRole("button", { name: /Open: select 1/ }));
   expect(box()).toHaveValue("select 1");
   expect(f.mock.calls.every((c) => !String(c[0]).includes("history"))).toBe(true); // no server involved
@@ -177,4 +177,30 @@ test("column completion: the columns of the tables after FROM or JOIN, resolved 
   expect(ask("select Mil| from tracks")).toBeNull(); // `tracks` is in two namespaces: no guess
   expect(ask("select a| from nope", "chinook")).toBeNull();
   expect(ask("select a| from chinook.genres g join chinook.tracks t on 1=1")?.options).toHaveLength(3);
+});
+
+test("completion: a name offered by two sources is offered once, and no keywords follow a dot", async () => {
+  const { mergeCompletions } = await import("./completion");
+  const ctx = (doc: string) => ({ state: { sliceDoc: (a: number, b: number) => doc.slice(a, b) } }) as never;
+  const a = () => ({ from: 9, options: [{ label: "TrackId", type: "property" }, { label: "Milliseconds", type: "property" }, { label: "limit", type: "keyword" }] });
+  const b = () => ({ from: 9, options: [{ label: "TrackId", type: "property" }, { label: "Milliseconds", type: "property" }, { label: "minute", type: "keyword" }] });
+  const after = await mergeCompletions([a, b, "not a source"], ctx("select t.Mi from tracks t"));
+  expect(after?.options.map((o) => o.label)).toEqual(["TrackId", "Milliseconds"]); // once each, no `limit`, no `minute`
+  const bare = await mergeCompletions([a, b], ctx("select  Mi from tracks"));
+  expect(bare?.options.map((o) => o.label)).toEqual(["TrackId", "Milliseconds", "limit", "minute"]); // keywords stay without a dot
+  expect(await mergeCompletions([() => null], ctx("x"))).toBeNull();
+});
+
+test("opening /sql?table= again goes to the tab it made, and the link leaves the address bar", async () => {
+  routes({ "GET /api/v1/explore": bigExplore(1, 1), "GET /api/v1/queries": [] });
+  history.pushState(null, "", "/sql?table=db0.t0");
+  const first = render(<SqlView search="?table=db0.t0" />);
+  expect(await screen.findAllByRole("tab")).toHaveLength(2); // the empty first tab and the table's
+  expect(location.search).toBe(""); // a reload now opens /sql, not the link again
+  first.unmount();
+  history.pushState(null, "", "/sql?table=db0.t0");
+  render(<SqlView search="?table=db0.t0" />); // the same link once more (reload, or a second click)
+  expect(await screen.findAllByRole("tab")).toHaveLength(2); // no third tab
+  expect(screen.getByRole("tab", { name: "db0.t0", selected: true })).toBeInTheDocument();
+  history.pushState(null, "", "/");
 });

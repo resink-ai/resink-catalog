@@ -61,3 +61,34 @@ def test_download_is_the_whole_result_not_the_first_page(api):
     lines = r.text.strip().splitlines()
     assert lines[0] == '"id","name"' and len(lines) == 2501 and lines[1] == '0,"a,b"'
     assert api.post("/api/v1/query/csv", json={"sql": "drop table shop.orders"}).status_code == 400
+
+
+def test_a_cancel_while_the_tables_are_loading_stops_the_query(api, monkeypatch):
+    """M1: `interrupt` does nothing while no statement runs, so a cancel during the (slow) table read was ignored and
+    the whole query then ran. Every step now checks the flag."""
+    from pyiceberg.table import DataScan
+
+    real = DataScan.to_arrow
+    started = threading.Event()
+
+    def slow(self, *a, **k):
+        started.set()
+        time.sleep(1.5)
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(DataScan, "to_arrow", slow)
+    out = {}
+    t = threading.Thread(
+        target=lambda: out.update(
+            r=api.post("/api/v1/query", json={"sql": "select count(*) from shop.orders", "query_id": "load1"})
+        )
+    )
+    t.start()
+    assert started.wait(5)
+    assert api.post("/api/v1/query/load1/cancel").json() == {"cancelled": True}  # it was running, loading
+    t.join(10)
+    assert out["r"].status_code == 400 and "cancelled" in out["r"].json()["detail"]
+    monkeypatch.undo()
+    assert api.post("/api/v1/query", json={"sql": "select count(*) from shop.orders", "query_id": "load1"}).json()[
+        "rows"
+    ] == [[2500]]

@@ -144,6 +144,7 @@ export type Source = {
   error: string | null;
   rows: number | null;
   column_types: Record<string, string>;
+  changed_since_import?: boolean; // the file was modified after it was imported
 };
 export type PreviewColumn = { name: string; inferred: string; type: string };
 export type Preview = {

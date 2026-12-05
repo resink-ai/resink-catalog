@@ -1,9 +1,13 @@
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { expect, test, type Page } from "@playwright/test";
 
 // One run through the whole UI on a catalog made from the Spider2 SQLite import (412 tables, 30 namespaces), plus the
 // local fake cloud. Screenshots go to SHOTS (desktop and narrow).
-const SHOTS = process.env.SHOTS ?? "../../../newbase-builder-a/.review/task53-shots";
+// Screenshots go to $SHOTS, or to web/e2e-shots (inside the repo, git-ignored).
+const SHOTS = process.env.SHOTS ?? "e2e-shots";
+mkdirSync(SHOTS, { recursive: true });
+const NAMESPACES = 32; // 30 databases, e2e (versions) and lng (the long-path files)
+const TABLES = 415; // 412 tables, e2e.versions, lng.trk and lng.changed
 const LINK = "/#token=e2e-token";
 const shot = (page: Page, name: string) => page.screenshot({ path: `${SHOTS}/${name}.png`, fullPage: false });
 const editor = (page: Page) => page.getByRole("textbox", { name: "SQL query" });
@@ -29,27 +33,45 @@ test.afterAll(async () => page.context().close());
 test("home: counts for the whole Spider2 catalog and the problems to act on", async () => {
   await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
   const counts = page.getByLabel("Counts");
-  await expect(counts).toContainText("31"); // 30 databases and the e2e namespace
-  await expect(counts).toContainText("413"); // 412 tables and e2e.versions
+  await expect(counts).toContainText(String(NAMESPACES));
+  await expect(counts).toContainText(String(TABLES));
   const problems = page.getByLabel("Problems to act on");
   await expect(problems).toContainText("Files and views that were skipped"); // the 28 SQLite views
   await shot(page, "01-home-desktop");
 });
 
-test("tables: find a table by a column in the tree of 413 tables, and open it", async () => {
+test("tables: find a table by a column in the tree of 415 tables, and open it", async () => {
   await nav(page).getByRole("link", { name: "Tables" }).click();
   const tree = page.getByRole("tree", { name: "Namespaces" });
   await expect(tree.getByRole("treeitem", { expanded: false }).first()).toBeVisible();
-  expect(await tree.getByRole("treeitem", { expanded: false }).count()).toBeGreaterThanOrEqual(31); // collapsed namespaces, not 413 tables
+  expect(await tree.getByRole("treeitem", { expanded: false }).count()).toBeGreaterThanOrEqual(NAMESPACES); // collapsed namespaces, not 415 tables
   await shot(page, "02-tree-desktop");
   await page.getByLabel("Search tables, columns, tags and notes").fill("Milliseconds");
-  await expect(page.getByRole("status").filter({ hasText: "tables match" })).toContainText(/\d+ of 413 tables match/);
+  await expect(page.getByRole("status").filter({ hasText: "tables match" })).toContainText(new RegExp(`\\d+ of ${TABLES} tables match`));
   await expect(page.getByRole("link", { name: "tracks", exact: true }).first()).toBeVisible();
   await expect(page.getByText("matches column Milliseconds").first()).toBeVisible();
   await shot(page, "03-search-desktop");
   await page.getByLabel("Search tables, columns, tags and notes").fill("chinook tracks");
   await page.getByRole("link", { name: "tracks", exact: true }).click();
   await expect(page.getByRole("heading", { name: /chinook\.tracks/ })).toBeVisible();
+});
+
+test("browsing without a search: every namespace expanded shows every table, in the tree and in the SQL schema browser", async () => {
+  await page.goto("/tables");
+  const tree = page.getByRole("tree", { name: "Namespaces" });
+  const buttons = tree.locator("button.tree-ns");
+  await expect(buttons).toHaveCount(NAMESPACES);
+  for (let i = 0; i < NAMESPACES; i++) await buttons.nth(i).click();
+  await expect(tree.locator("a")).toHaveCount(TABLES); // none dropped
+  await expect(tree.locator("button.tree-ns[aria-expanded=true]")).toHaveCount(NAMESPACES);
+  await shot(page, "02b-tree-all-expanded-desktop");
+  await page.goto("/sql");
+  const schema = page.getByLabel("Schema browser");
+  const sb = schema.locator("button.tree-ns");
+  await expect(sb).toHaveCount(NAMESPACES);
+  for (let i = 0; i < NAMESPACES; i++) await sb.nth(i).click();
+  await expect(schema.getByRole("button", { name: /^Insert / }).filter({ hasNotText: /^$/ })).toHaveCount(TABLES);
+  await page.goto("/tables/chinook.tracks"); // the next tests continue on this table's page
 });
 
 test("details tab: size, files, location and the source file", async () => {
@@ -74,7 +96,14 @@ test("data profile: on demand, per column", async () => {
 
 test("query this table from its page; autocomplete; run the selected text; charts", async () => {
   await page.getByRole("button", { name: "Query this table" }).click();
-  await expect(page).toHaveURL(/\/sql\?table=chinook\.tracks/);
+  await expect(page).toHaveURL(/\/sql$/); // the link is taken out of the address bar once it has been used
+  const tabs = await page.getByRole("tab").count();
+  await page.reload(); // L1: a reload does not open the link's tab again
+  await expect(editor(page)).toContainText("select * from tracks limit 100");
+  expect(await page.getByRole("tab").count()).toBe(tabs);
+  await page.goto("/sql?table=chinook.tracks"); // the same link once more: back to its tab, not a new one
+  await expect(editor(page)).toContainText("select * from tracks limit 100");
+  expect(await page.getByRole("tab").count()).toBe(tabs);
   await expect(editor(page)).toContainText("select * from tracks limit 100");
   await expect(page.getByLabel("Default namespace")).toHaveValue("chinook");
   await page.getByRole("button", { name: "Run" }).click();
@@ -243,6 +272,19 @@ test("the same pages on a phone: the tree and the detail take turns, nothing scr
   const noSideScroll = async () => expect(await m.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
   await noSideScroll();
   await shot(m, "20-home-narrow");
+  // M2b: paths of more than 100 characters (Home problems, Details, Folders) wrap instead of widening the page
+  const longName = await m.evaluate(() => [...document.querySelectorAll("code")].map((c) => c.textContent ?? "").find((t) => t.length > 100) ?? "");
+  expect(longName.length).toBeGreaterThan(100); // the failed file with the long name is on Home
+  await m.getByRole("link", { name: /^Open changed\.csv in Folders$/ }).click(); // the changed file, straight to its row
+  await expect(m.getByRole("row", { name: /changed\.csv/ })).toHaveAttribute("aria-current", "location");
+  await expect(m.getByText("file changed since import")).toBeVisible();
+  await noSideScroll();
+  await shot(m, "24-folders-focused-narrow");
+  await m.goto("/tables/lng.trk");
+  await m.getByRole("tab", { name: "Details" }).click();
+  expect(await m.getByLabel("Source files").locator("code").first().textContent().then((t) => (t ?? "").length)).toBeGreaterThan(100);
+  await noSideScroll();
+  await shot(m, "25-details-long-path-narrow");
   await m.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Tables" }).click();
   await expect(m.getByRole("tree", { name: "Namespaces" })).toBeVisible();
   await noSideScroll();

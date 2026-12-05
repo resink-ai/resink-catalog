@@ -26,6 +26,18 @@ with Catalog("$D/home") as c:
 PY
   touch $D/home/.ready
 fi
+# files with paths of more than 100 characters, a file that fails to import, and one changed after its import
+if [ ! -f $D/home/.long ]; then
+  L=$D/long/lng/$(printf 'a-very-long-directory-name-%.0s' 1 2 3 4)
+  mkdir -p $L
+  printf 'id,v\n1,a\n2,b\n' > $L/trk.csv
+  printf 'id\n1\n' > $D/long/lng/changed.csv
+  : > $D/long/bad_$(printf 'x%.0s' $(seq 110)).csv
+  uv run resink-catalog add-folder $D/long > /dev/null || true
+  uv run resink-catalog import $D/long > /dev/null || true
+  touch -d "+2 hours" $D/long/lng/changed.csv
+  touch $D/home/.long
+fi
 rm -rf $D/cred $D/cloud.url
 # the fake cloud is new on every run, so what an earlier run pushed to it is forgotten, and so are saved queries
 uv run python - <<PY

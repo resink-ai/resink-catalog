@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type Overview } from "./api";
 import { Badge, ErrorNote } from "./components";
-import { bytes } from "./format";
+import { bytes, plural } from "./format";
 
 const PROBLEM_TONE: Record<string, "bad" | "warn"> = { error: "bad", missing: "bad", clash: "warn", skipped: "warn", dropped: "warn", changed: "warn" };
 
@@ -30,9 +30,9 @@ export function Home({ go }: { go: (to: string) => void }) {
     <div>
       <h2>Home</h2>
       <div className="stats" aria-label="Counts">
-        {stat("namespaces", c.namespaces.toLocaleString())}
-        {stat("tables", c.tables.toLocaleString())}
-        {stat("rows", c.rows.toLocaleString())}
+        {stat(c.namespaces === 1 ? "namespace" : "namespaces", c.namespaces.toLocaleString())}
+        {stat(c.tables === 1 ? "table" : "tables", c.tables.toLocaleString())}
+        {stat(c.rows === 1 ? "row" : "rows", c.rows.toLocaleString())}
         {stat("on disk", bytes(c.size_bytes))}
       </div>
       {c.tables === 0 && (
@@ -55,7 +55,9 @@ export function Home({ go }: { go: (to: string) => void }) {
                 <ul>
                   {p.items.map((i) => (
                     <li key={i.id} className="small">
-                      <code>{i.path.split("/").pop()}</code>
+                      <a href={`/folders?source=${i.id}`} onClick={(e) => { e.preventDefault(); go(`/folders?source=${i.id}`); }} aria-label={`Open ${i.path.split("/").pop()} in Folders`}>
+                        <code>{i.path.split("/").pop()}</code>
+                      </a>
                       {i.member ? ` (${i.member})` : ""} <span className="muted">{i.why ?? ""}</span>
                     </li>
                   ))}
@@ -74,7 +76,7 @@ export function Home({ go }: { go: (to: string) => void }) {
           <ul>
             {ov.recent_imports.map((r, i) => (
               <li key={i}>
-                {link(`/tables/${r.table}`, r.table)} <span className="muted small">{r.rows?.toLocaleString() ?? "?"} rows · {new Date(r.at).toLocaleString()}</span>
+                {link(`/tables/${r.table}`, r.table)} <span className="muted small">{r.rows === null ? "? rows" : plural(r.rows, "row")} · {new Date(r.at).toLocaleString()}</span>
               </li>
             ))}
           </ul>

@@ -121,7 +121,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self.send_error(404)
             return
         self.server.result = {k: v[0] for k, v in parse_qs(url.query).items()}
-        body = b"<!doctype html><title>resink-catalog</title><p>You can close this tab and return to the terminal.</p>"
+        body = b"<!doctype html><title>resink-catalog</title><p>You are signed in. You can close this tab.</p>"
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -140,10 +140,14 @@ class CallbackListener:
         self.port = self.server.server_address[1]
         self.redirect_uri = f"http://127.0.0.1:{self.port}/callback"
 
-    def wait(self, state: str, timeout: float) -> str:
+    def wait(self, state: str, timeout: float, stop: threading.Event | None = None) -> str:
+        """Wait for the one callback. `stop` (set by whoever started a newer sign-in) ends the wait and closes the
+        listener at once, so an abandoned attempt neither keeps a port open nor can still complete."""
         self.server.deadline = time.monotonic() + timeout
         try:
             while self.server.result is None:
+                if stop is not None and stop.is_set():
+                    raise LoginError("this sign-in was replaced by a newer attempt")
                 remaining = self.server.deadline - time.monotonic()
                 if remaining <= 0:
                     raise LoginError("sign-in timed out after 5 minutes; run `resink-catalog login` again")
@@ -340,6 +344,7 @@ def login(
     path: Path | None = None,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
+    stop: threading.Event | None = None,
 ) -> Device:
     accounts_url, push_url = cloud_urls(accounts_url, push_url)  # https only: checked before the browser opens
     store = store or _open_store()  # before the browser: fail now, not after the user signed in
@@ -360,9 +365,11 @@ def login(
     try:
         if open_browser is not None:
             open_browser(url)
-        code = listener.wait(state, timeout)
+        code = listener.wait(state, timeout, stop)
     finally:
         listener.close()
+    if stop is not None and stop.is_set():  # replaced while the callback arrived: never exchange its code
+        raise LoginError("this sign-in was replaced by a newer attempt")
     grant = {
         "grant_type": "authorization_code",
         "client_id": CLIENT_ID,

@@ -314,7 +314,7 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
 
     @app.get("/api/v1/sources")
     def sources(status: str | None = None) -> list[dict]:
-        return catalog().sources(status)
+        return insight.annotate_sources(catalog().sources(status))
 
     @app.post("/api/v1/tables/{name}/tags")
     def add_tags(name: str, body: TagsBody) -> list[dict]:
