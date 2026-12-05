@@ -17,6 +17,8 @@ from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
 
 from . import __version__
 from .catalog import Catalog, ImportErrorForUser
+from .cloud.http import CloudError
+from .cloud.ui import CloudUi
 from .iceberg_rest import build_router
 from .mcp_server import build_server
 from .query import QueryError
@@ -84,6 +86,23 @@ class ScanBody(BaseModel):
     dropped: str | None = None  # 'reimport' or 'forget': what to do with sources whose table was dropped
 
 
+class LoginBody(BaseModel):
+    workspace: str | None = None
+
+
+class LogoutBody(BaseModel):
+    local: bool = False  # delete the local tokens without revoking the device at accounts
+
+
+class PushBody(BaseModel):
+    workspace: str | None = None
+    target: str | None = None  # 'namespace.name' in the cloud workspace (default: the same name)
+
+
+class ConfirmBody(BaseModel):
+    accept: bool
+
+
 class RenameBody(BaseModel):
     to: str  # 'namespace.table'
 
@@ -105,6 +124,7 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
         return app.state.catalog
 
     mcp_app = build_server(catalog).streamable_http_app(streamable_http_path="/")
+    cloud = CloudUi(catalog)
 
     @app.middleware("http")
     async def require_token(request: Request, call_next):
@@ -150,6 +170,11 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
     def _user_error(request: Request, exc: ImportErrorForUser):
         return JSONResponse({"detail": str(exc)}, status_code=400)
 
+    @app.exception_handler(CloudError)
+    def _cloud_error(request: Request, exc: CloudError):
+        lines = exc.lines()
+        return JSONResponse({"detail": "\n".join(lines), "lines": lines}, status_code=400)
+
     @app.exception_handler(QueryError)
     def _query_error(request: Request, exc: QueryError):
         return JSONResponse({"detail": str(exc)}, status_code=400)
@@ -190,6 +215,36 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
     @app.post("/api/v1/query/{query_id}/cancel")
     def cancel(query_id: str) -> dict:
         return {"cancelled": catalog().cancel_query(query_id)}
+
+    # ---- sign in and push (the CLI's flows, run here; tokens never leave the server)
+
+    @app.get("/api/v1/cloud")
+    def cloud_status() -> dict:
+        return cloud.status()
+
+    @app.post("/api/v1/cloud/login")
+    def cloud_login(body: LoginBody | None = None) -> dict:
+        """Starts the sign-in; the answer carries the address to open. Poll GET /api/v1/cloud for the result."""
+        return cloud.start_login(body.workspace if body else None)
+
+    @app.post("/api/v1/cloud/logout")
+    def cloud_logout(body: LogoutBody | None = None) -> dict:
+        return cloud.logout(bool(body and body.local))
+
+    @app.get("/api/v1/tables/{name}/push")
+    def push_status(name: str) -> dict:
+        try:
+            return cloud.state(name)
+        except (NoSuchTableError, NoSuchNamespaceError):
+            raise HTTPException(404, f"no such table: {name}") from None
+
+    @app.post("/api/v1/tables/{name}/push")
+    def push_start(name: str, body: PushBody | None = None) -> dict:
+        return cloud.start_push(name, body.workspace if body else None, body.target if body else None)
+
+    @app.post("/api/v1/tables/{name}/push/confirm")
+    def push_confirm(name: str, body: ConfirmBody) -> dict:
+        return cloud.answer(name, body.accept)
 
     @app.get("/api/v1/sources")
     def sources(status: str | None = None) -> list[dict]:

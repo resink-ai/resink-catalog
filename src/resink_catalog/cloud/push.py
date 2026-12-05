@@ -82,6 +82,7 @@ class PushReport:
     cloud_table_id: str | None = None
     cloud_name: str = ""  # the table's name in the cloud workspace, as the receiver names it
     sessions: list[str] = field(default_factory=list)
+    planned_snapshots: int = 0  # how many snapshots this push set out to send (for a progress display)
 
 
 DEFAULT_NAMESPACES = ("main", "default")  # dropped from cloud names: `main` is ours, `default` PyIceberg's/Spark's
@@ -387,12 +388,14 @@ class Pusher:
         transport=None,
         confirm: Callable[[dict], bool] = lambda admission: False,
         out: Callable[[str], None] = print,
+        on_report: Callable[[PushReport], None] | None = None,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         chunk_bytes: int = DEFAULT_CHUNK_BYTES,
     ):
         self.cat, self.device, self.confirm, self.out, self.sleep = cat, device, confirm, out, sleep
         self.clock = clock
+        self.on_report = on_report  # told of the report as soon as it exists, so a UI can show progress
         self.chunk_bytes = chunk_bytes
         self.api = Api(
             push_url or device.push_url,
@@ -430,6 +433,8 @@ class Pusher:
         local = f"{ns}.{tbl}"
         ws = workspace or self.device.default_workspace()
         report = PushReport(local, f"{tns}.{tname}", ws, cloud_name=cloud_table_name(tns, tname))
+        if self.on_report:
+            self.on_report(report)
         try:
             table = self.cat.iceberg.load_table((ns, tbl))
         except (NoSuchTableError, NoSuchNamespaceError):
@@ -444,6 +449,7 @@ class Pusher:
         cloud_last = state.get("last_pushed_source_snapshot_id") if state.get("exists") else None
         report.cloud_table_id = state.get("cloud_table_id")
         todo = new_snapshots(table, cloud_last)
+        report.planned_snapshots = len(todo)
         if not todo:
             if state.get("exists"):
                 record_push_state(self.cat, local, ws, report.target, cloud_last, report.cloud_table_id)
