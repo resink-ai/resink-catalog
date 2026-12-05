@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
 
-from . import __version__
+from . import __version__, insight
 from .catalog import Catalog, ImportErrorForUser
 from .cloud.http import CloudError
 from .cloud.ui import CloudUi
@@ -39,6 +39,24 @@ NO_UI = (
 )
 
 
+SNAPSHOT_KEYS = frozenset({"snapshot_id", "current_snapshot_id", "last_pushed_snapshot_id", "from", "to"})
+
+
+def snapshot_ids_as_text(value):
+    """Iceberg snapshot ids are 64-bit numbers, and a browser reads JSON numbers as doubles: past 2**53 the last digits
+    are lost, and the id no longer names a snapshot. The web UI's routes send them as text; requests take either."""
+    if isinstance(value, dict):
+        return {
+            k: str(v)
+            if k in SNAPSHOT_KEYS and isinstance(v, int) and not isinstance(v, bool)
+            else snapshot_ids_as_text(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [snapshot_ids_as_text(v) for v in value]
+    return value
+
+
 def _bearer(request: Request) -> str | None:
     scheme, _, value = request.headers.get("authorization", "").partition(" ")
     return value.strip() if scheme.lower() == "bearer" and value else None
@@ -48,6 +66,9 @@ class QueryBody(BaseModel):
     sql: str
     limit: int = 1000
     namespace: str | None = None  # default namespace for table names written without one
+    as_of: dict[str, int] | None = (
+        None  # 'namespace.table' -> snapshot id (a number or its text): read those tables as they were then
+    )
     query_id: str | None = None  # lets the client cancel this query (POST /api/v1/query/{id}/cancel)
 
 
@@ -101,6 +122,13 @@ class PushBody(BaseModel):
 
 class ConfirmBody(BaseModel):
     accept: bool
+
+
+class SaveQueryBody(BaseModel):
+    name: str
+    sql: str
+    namespace: str = ""
+    overwrite: bool = False
 
 
 class RenameBody(BaseModel):
@@ -175,22 +203,58 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
         lines = exc.lines()
         return JSONResponse({"detail": "\n".join(lines), "lines": lines}, status_code=400)
 
+    @app.exception_handler(insight.InsightError)
+    def _insight_error(request: Request, exc: insight.InsightError):
+        return JSONResponse({"detail": str(exc)}, status_code=400)
+
     @app.exception_handler(QueryError)
     def _query_error(request: Request, exc: QueryError):
         return JSONResponse({"detail": str(exc)}, status_code=400)
 
     @app.get("/api/v1/tables")
     def tables() -> list[dict]:
-        return catalog().list_tables()
+        return snapshot_ids_as_text(catalog().list_tables())
 
     @app.get("/api/v1/explore")
     def explore() -> dict:
         """Namespaces, tables, columns, tags and the start of notes: everything the UI's tree searches."""
         return catalog().explore()
 
-    @app.get("/api/v1/tables/{name}/sample")
-    def table_sample(name: str, limit: int = 20) -> dict:
+    @app.get("/api/v1/overview")
+    def overview() -> dict:
+        return insight.overview(catalog())
+
+    @app.get("/api/v1/tables/{name}/profile")
+    def table_profile(name: str, sample: int = insight.PROFILE_SAMPLE_ROWS) -> dict:
         try:
+            return insight.profile(catalog(), name, max(1, min(sample, 5_000_000)))
+        except (NoSuchTableError, NoSuchNamespaceError):
+            raise HTTPException(404, f"no such table: {name}") from None
+
+    @app.get("/api/v1/tables/{name}/diff")
+    def table_diff(name: str, from_snapshot: int, to_snapshot: int) -> dict:
+        try:
+            return snapshot_ids_as_text(insight.diff(catalog(), name, from_snapshot, to_snapshot))
+        except (NoSuchTableError, NoSuchNamespaceError):
+            raise HTTPException(404, f"no such table: {name}") from None
+
+    @app.get("/api/v1/queries")
+    def saved_queries() -> list[dict]:
+        return insight.list_saved(catalog())
+
+    @app.post("/api/v1/queries")
+    def save_query(body: SaveQueryBody) -> dict:
+        return insight.save_query(catalog(), body.name, body.sql, body.namespace, body.overwrite)
+
+    @app.delete("/api/v1/queries/{query_id}")
+    def delete_saved_query(query_id: int) -> dict:
+        return insight.delete_saved(catalog(), query_id)
+
+    @app.get("/api/v1/tables/{name}/sample")
+    def table_sample(name: str, limit: int = 20, snapshot_id: int | None = None) -> dict:
+        try:
+            if snapshot_id is not None:
+                return snapshot_ids_as_text(insight.sample_at(catalog(), name, snapshot_id, max(1, min(limit, 1000))))
             return catalog().sample(name, max(1, min(limit, 1000)))
         except (NoSuchTableError, NoSuchNamespaceError):
             raise HTTPException(404, f"no such table: {name}") from None
@@ -198,18 +262,18 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
     @app.get("/api/v1/tables/{name}")
     def table(name: str, notes_after: int = 0, notes_limit: int = 50) -> dict:
         try:
-            return catalog().table_info(name, notes_after, notes_limit)
+            return snapshot_ids_as_text(catalog().table_info(name, notes_after, notes_limit))
         except (NoSuchTableError, NoSuchNamespaceError):
             raise HTTPException(404, f"no such table: {name}") from None
 
     @app.post("/api/v1/query")
     def query(body: QueryBody) -> dict:
-        return catalog().query_json(body.sql, body.limit, body.namespace, body.query_id)
+        return catalog().query_json(body.sql, body.limit, body.namespace, body.query_id, body.as_of)
 
     @app.post("/api/v1/query/csv")
     def query_csv(body: QueryBody) -> Response:
         """The whole result as a CSV download (up to a million rows)."""
-        data, rows = catalog().query_csv(body.sql, body.namespace, body.query_id)
+        data, rows = catalog().query_csv(body.sql, body.namespace, body.query_id, as_of=body.as_of)
         return Response(data, media_type="text/csv", headers={"X-Row-Count": str(rows)})
 
     @app.post("/api/v1/query/{query_id}/cancel")
@@ -234,17 +298,19 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
     @app.get("/api/v1/tables/{name}/push")
     def push_status(name: str) -> dict:
         try:
-            return cloud.state(name)
+            return snapshot_ids_as_text(cloud.state(name))
         except (NoSuchTableError, NoSuchNamespaceError):
             raise HTTPException(404, f"no such table: {name}") from None
 
     @app.post("/api/v1/tables/{name}/push")
     def push_start(name: str, body: PushBody | None = None) -> dict:
-        return cloud.start_push(name, body.workspace if body else None, body.target if body else None)
+        return snapshot_ids_as_text(
+            cloud.start_push(name, body.workspace if body else None, body.target if body else None)
+        )
 
     @app.post("/api/v1/tables/{name}/push/confirm")
     def push_confirm(name: str, body: ConfirmBody) -> dict:
-        return cloud.answer(name, body.accept)
+        return snapshot_ids_as_text(cloud.answer(name, body.accept))
 
     @app.get("/api/v1/sources")
     def sources(status: str | None = None) -> list[dict]:

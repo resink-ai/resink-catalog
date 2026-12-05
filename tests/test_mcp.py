@@ -18,7 +18,17 @@ from resink_catalog.mcp_server import build_server
 
 pytestmark = pytest.mark.anyio  # anyio's pytest plugin runs the async tests and fixtures
 
-TOOLS = {"list_tables", "describe_table", "sample_table", "query_sql", "list_sources", "add_tags", "write_note"}
+TOOLS = {
+    "list_tables",
+    "describe_table",
+    "sample_table",
+    "query_sql",
+    "list_sources",
+    "add_tags",
+    "write_note",
+    "list_saved_queries",
+    "get_saved_query",
+}
 
 
 @pytest.fixture

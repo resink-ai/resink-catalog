@@ -8,8 +8,8 @@ afterEach(() => vi.unstubAllGlobals());
 const out = { state: "idle" } as const;
 const signedIn = { signed_in: true, device_id: "dev_1", workspaces: [{ id: "ws_main", name: "Main" }], target_workspace_id: "ws_main", login: out };
 const signedOut = { signed_in: false, reason: "not signed in: run `resink-catalog login` first", login: out };
-const idle = { table: "shop.orders", current_snapshot_id: 5, targets: [], job: null };
-const done = { state: "done", admission: null, error: null, lines: [], progress: { planned_snapshots: 1, snapshots: 1, files_uploaded: 2, bytes_uploaded: 2048, workspace_id: "ws_main", cloud_name: "orders", last_pushed_snapshot_id: 5 } };
+const idle = { table: "shop.orders", current_snapshot_id: "5", targets: [], job: null };
+const done = { state: "done", admission: null, error: null, lines: [], progress: { planned_snapshots: 1, snapshots: 1, files_uploaded: 2, bytes_uploaded: 2048, workspace_id: "ws_main", cloud_name: "orders", last_pushed_snapshot_id: "5" } };
 
 test("signed out: the push button waits for a sign-in, and Sign in opens the address the server gave", async () => {
   const open = vi.fn();
@@ -49,7 +49,7 @@ test("signed in: Push starts the job, shows progress and then the pushed state",
     "GET /api/v1/tables/shop.orders/push": () => ({ ...idle, targets, job }),
     "POST /api/v1/tables/shop.orders/push": () => {
       job = done;
-      targets = [{ workspace_id: "ws_main", target: "shop.orders", last_pushed_snapshot_id: 5, pushed_at: "2026-12-02T10:00:00+00:00", behind: 0, up_to_date: true }];
+      targets = [{ workspace_id: "ws_main", target: "shop.orders", last_pushed_snapshot_id: "5", pushed_at: "2026-12-02T10:00:00+00:00", behind: 0, up_to_date: true }];
       return done;
     },
   });
@@ -65,7 +65,7 @@ test("signed in: Push starts the job, shows progress and then the pushed state",
 test("a table that is behind says by how much", async () => {
   routes({
     "GET /api/v1/cloud": signedIn,
-    "GET /api/v1/tables/shop.orders/push": { ...idle, targets: [{ workspace_id: "ws_main", target: "shop.orders", last_pushed_snapshot_id: 3, pushed_at: null, behind: 2, up_to_date: false }] },
+    "GET /api/v1/tables/shop.orders/push": { ...idle, targets: [{ workspace_id: "ws_main", target: "shop.orders", last_pushed_snapshot_id: "3", pushed_at: null, behind: 2, up_to_date: false }] },
   });
   render(<PushPanel name="shop.orders" blockers={[]} />);
   expect(await screen.findByText("2 snapshots behind")).toBeInTheDocument();

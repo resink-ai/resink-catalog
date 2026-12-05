@@ -1,0 +1,241 @@
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { Chart, points, ticks } from "./Chart";
+import { Home } from "./Home";
+import { ProfilePanel } from "./ProfilePanel";
+import { SqlView } from "./SqlView";
+import { bigExplore, routes } from "./test-utils";
+import { Versions } from "./Versions";
+
+beforeEach(() => localStorage.clear());
+afterEach(() => vi.unstubAllGlobals());
+
+const overview = {
+  counts: { namespaces: 30, tables: 412, rows: 17719548, size_bytes: 1288490188, sources: 440 },
+  recent_imports: [{ table: "chinook.tracks", path: "/d/chinook.sqlite", member: "tracks", rows: 3503, at: "2026-12-03T10:00:00+00:00" }],
+  recent_pushes: [{ table: "chinook.tracks", workspace_id: "ws", target: "chinook.tracks", snapshot_id: 5, at: "2026-12-03T11:00:00+00:00" }],
+  problems: [
+    { kind: "clash", title: "Files that want the same table name", count: 2, link: "/folders", items: [{ id: 1, path: "/d/a/genres.csv", member: "", table: "x.genres", why: "wanted by more than one file" }] },
+    { kind: "error", title: "Files that failed to import", count: 12, link: "/folders", items: [{ id: 2, path: "/d/bad.csv", member: "", table: "x.bad", why: "the file is empty" }] },
+  ],
+};
+
+test("Home shows the counts, recent work, and problems that link to where they are fixed", async () => {
+  routes({ "GET /api/v1/overview": overview });
+  const go = vi.fn();
+  render(<Home go={go} />);
+  const counts = await screen.findByLabelText("Counts");
+  expect(within(counts).getByText("30")).toBeInTheDocument();
+  expect(within(counts).getByText("412")).toBeInTheDocument();
+  expect(within(counts).getByText("17,719,548")).toBeInTheDocument();
+  expect(within(counts).getByText("1.2 GB")).toBeInTheDocument();
+  const problems = screen.getByLabelText("Problems to act on");
+  expect(within(problems).getByText("Files that want the same table name")).toBeInTheDocument();
+  expect(within(problems).getByText(/the file is empty/)).toBeInTheDocument();
+  expect(within(problems).getByText("and 11 more")).toBeInTheDocument();
+  await userEvent.click(within(problems).getAllByRole("link", { name: "Fix in Folders" })[0]);
+  expect(go).toHaveBeenCalledWith("/folders");
+  await userEvent.click(within(screen.getByLabelText("Recent imports")).getByRole("link", { name: "chinook.tracks" }));
+  expect(go).toHaveBeenCalledWith("/tables/chinook.tracks");
+  expect(within(screen.getByLabelText("Recent pushes")).getByText(/to chinook.tracks/)).toBeInTheDocument();
+});
+
+test("Home with nothing to fix says so, and an empty catalog points at Folders", async () => {
+  routes({ "GET /api/v1/overview": { ...overview, counts: { namespaces: 0, tables: 0, rows: 0, size_bytes: 0, sources: 0 }, problems: [], recent_imports: [], recent_pushes: [] } });
+  const go = vi.fn();
+  render(<Home go={go} />);
+  expect(await screen.findByText("all clear")).toBeInTheDocument();
+  expect(screen.getByText("No imports yet.")).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("link", { name: "Add a folder" }));
+  expect(go).toHaveBeenCalledWith("/folders");
+});
+
+const profile = {
+  table: "shop.t", rows_total: 900000, rows_profiled: 200000, sampled: true, sample_limit: 200000, seconds_limit: 20, timed_out: false,
+  columns: [
+    { name: "n", type: "long", nulls: 20000, null_share: 0.1, distinct: 1234, min: "1", max: "99", top: [] },
+    { name: "s", type: "string", nulls: 0, null_share: 0, distinct: 3, min: "a", max: "c", top: [{ value: "a", count: 5 }, { value: "b", count: 2 }] },
+  ],
+};
+
+test("a profile is computed on demand and says when it only looked at a sample", async () => {
+  const f = routes({ "GET /api/v1/tables/shop.t/profile": profile });
+  render(<ProfilePanel name="shop.t" />);
+  expect(f).not.toHaveBeenCalled(); // nothing runs until asked
+  await userEvent.click(screen.getByRole("button", { name: "Profile this table" }));
+  expect(await screen.findByText(/Sampled: the first 200,000 of 900,000 rows/)).toBeInTheDocument();
+  const row = screen.getByRole("row", { name: /^n long/ });
+  expect(within(row).getByText("10.0%")).toBeInTheDocument();
+  expect(within(row).getByText("1,234")).toBeInTheDocument();
+  expect(within(screen.getByRole("row", { name: /^s string/ })).getByText("a (5), b (2)")).toBeInTheDocument();
+});
+
+test("a profile that ran out of time says which columns are missing", async () => {
+  routes({ "GET /api/v1/tables/shop.t/profile": { ...profile, sampled: false, timed_out: true, columns: [{ ...profile.columns[0] }, { ...profile.columns[1], unfinished: true, distinct: null }] } });
+  render(<ProfilePanel name="shop.t" />);
+  await userEvent.click(screen.getByRole("button", { name: "Profile this table" }));
+  expect(await screen.findByText(/Stopped after 20 seconds/)).toBeInTheDocument();
+});
+
+const snaps = [1, 2, 3].map((i) => ({ snapshot_id: String(i), timestamp_ms: 1700000000000 + i * 1000, operation: "append", added_records: i, deleted_records: 0, total_records: i * 2 }));
+const diffBody = {
+  table: "shop.t", from: "1", to: "3", rows_from: 2, rows_to: 6, exact: true, added: 4, deleted: 1, columns: ["id"], note: null,
+  added_sample: [["7"], ["8"]], deleted_sample: [["2"]],
+  schema: { added: [{ name: "b", type: "string" }], dropped: [], renamed: [{ from: "x", to: "y" }], retyped: [{ name: "a", from: "int", to: "long" }] },
+};
+
+test("snapshots: open the rows of an old one, query as of it, and compare two", async () => {
+  const f = routes({
+    "GET /api/v1/tables/shop.t/sample": { columns: ["id"], rows: [[1], [2]], snapshot_id: 1 },
+    "GET /api/v1/tables/shop.t/diff": diffBody,
+  });
+  const go = vi.fn();
+  render(<Versions name="shop.t" snapshots={snaps} go={go} />);
+  await userEvent.click(screen.getByRole("button", { name: "Rows as of snapshot 1" }));
+  expect(await screen.findByRole("heading", { name: "Rows as of snapshot 1" })).toBeInTheDocument();
+  expect(String(f.mock.calls.find((c) => String(c[0]).includes("/sample"))![0])).toContain("snapshot_id=1");
+  await userEvent.click(screen.getByRole("button", { name: "Query as of snapshot 2" }));
+  expect(go).toHaveBeenCalledWith("/sql?table=shop.t&snapshot=2");
+  expect(screen.getByRole("button", { name: "Compare the two selected" })).toBeDisabled();
+  await userEvent.click(screen.getByLabelText("Compare snapshot 3"));
+  await userEvent.click(screen.getByLabelText("Compare snapshot 1"));
+  await userEvent.click(screen.getByRole("button", { name: "Compare the two selected" }));
+  const sec = await screen.findByLabelText("Changes between snapshots");
+  expect(String(f.mock.calls.find((c) => String(c[0]).includes("/diff"))![0])).toContain("from_snapshot=1&to_snapshot=3"); // oldest first
+  expect(within(sec).getByText(/4 added/)).toBeInTheDocument();
+  expect(within(sec).getByText(/1 deleted/)).toBeInTheDocument();
+  const schema = within(sec).getByLabelText("Schema changes");
+  expect(within(schema).getByText(/added column/)).toHaveTextContent("b");
+  expect(within(schema).getByText(/renamed/)).toHaveTextContent("x to y");
+  expect(within(schema).getByText(/changed type/)).toHaveTextContent("int to long");
+  expect(within(sec).getByRole("table", { name: "Rows added (sample)" }, ) ?? null).toBeTruthy();
+});
+
+test("opening the SQL page from a snapshot reads that snapshot and says so", async () => {
+  const f = routes({ "GET /api/v1/explore": bigExplore(1, 1), "GET /api/v1/queries": [], "POST /api/v1/query": { columns: ["n"], rows: [[3]], truncated: false } });
+  render(<SqlView search="?table=db0.t0&snapshot=42" />);
+  expect(await screen.findByRole("note")).toHaveTextContent("db0.t0 as of snapshot 42");
+  await userEvent.click(screen.getByRole("button", { name: "Run" }));
+  await screen.findByRole("cell", { name: "3" });
+  const body = JSON.parse(String((f.mock.calls.find((c) => String(c[0]).endsWith("/api/v1/query"))![1] as RequestInit).body));
+  expect(body.as_of).toEqual({ "db0.t0": "42" });
+  await userEvent.click(screen.getByRole("button", { name: "Use current data" }));
+  await userEvent.click(screen.getByRole("button", { name: "Run" }));
+  await waitFor(() => expect(f.mock.calls.filter((c) => String(c[0]).endsWith("/api/v1/query")).length).toBe(2));
+  const second = JSON.parse(String((f.mock.calls.filter((c) => String(c[0]).endsWith("/api/v1/query"))[1][1] as RequestInit).body));
+  expect(second.as_of).toBeUndefined();
+});
+
+test("saved queries: save with a name, refuse a taken name until replace is chosen, open in a tab, delete", async () => {
+  let list: unknown[] = [];
+  let taken = false;
+  routes({
+    "GET /api/v1/explore": bigExplore(1, 1),
+    "GET /api/v1/queries": () => list,
+    "POST /api/v1/queries": (_u: string, init?: RequestInit) => {
+      const b = JSON.parse(String(init?.body));
+      if (taken && !b.overwrite) throw Object.assign(new Error("exists"), {});
+      list = [{ id: 1, name: b.name, sql: b.sql, namespace: b.namespace, created_at: "", updated_at: "" }];
+      return list[0];
+    },
+    "DELETE /api/v1/queries/1": () => ((list = []), { deleted: 1 }),
+  });
+  render(<SqlView />);
+  await userEvent.type(await screen.findByLabelText("SQL query"), "select 42");
+  await userEvent.click(screen.getByRole("button", { name: /Saved \(0\)/ }));
+  await userEvent.type(screen.getByLabelText("Save this query as"), "Answer");
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  const open = await screen.findByRole("button", { name: "Open saved query Answer" });
+  expect(screen.getByRole("button", { name: /Saved \(1\)/ })).toBeInTheDocument();
+  await userEvent.click(open);
+  expect(screen.getAllByRole("tab")).toHaveLength(2);
+  expect(screen.getByLabelText("SQL query")).toHaveValue("select 42");
+  await userEvent.click(screen.getByRole("button", { name: "Delete saved query Answer" }));
+  await waitFor(() => expect(screen.getByText("Nothing saved yet.")).toBeInTheDocument());
+});
+
+test("a taken saved-query name is refused with the server's words, and Replace sends overwrite", async () => {
+  const f = vi.fn(async (url: string, init?: RequestInit) => {
+    const u = String(url);
+    if (u.endsWith("/explore")) return { ok: true, status: 200, statusText: "OK", json: async () => bigExplore(1, 1) };
+    if (u.endsWith("/queries") && init?.method === "POST") {
+      const b = JSON.parse(String(init.body));
+      return b.overwrite
+        ? { ok: true, status: 200, statusText: "OK", json: async () => ({ id: 1, name: b.name, sql: b.sql, namespace: "", created_at: "", updated_at: "" }) }
+        : { ok: false, status: 400, statusText: "bad", json: async () => ({ detail: "a query named 'A' exists already: choose another name, or replace it" }) };
+    }
+    return { ok: true, status: 200, statusText: "OK", json: async () => [] };
+  });
+  vi.stubGlobal("fetch", f);
+  render(<SqlView />);
+  await userEvent.type(await screen.findByLabelText("SQL query"), "select 1");
+  await userEvent.click(screen.getByRole("button", { name: /Saved/ }));
+  await userEvent.type(screen.getByLabelText("Save this query as"), "A");
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("exists already");
+  await userEvent.click(screen.getByRole("button", { name: "Replace the saved one" }));
+  await waitFor(() => expect(f.mock.calls.some((c) => c[1]?.method === "POST" && JSON.parse(String(c[1].body)).overwrite === true)).toBe(true));
+});
+
+// ---- charts
+
+const result = {
+  columns: ["month", "sales", "cost", "note"],
+  rows: [["jan", 10, 4, "a"], ["feb", 25, 9, "b"], ["mar", null, 7, "c"], ["apr", "40", 12, "d"]],
+  truncated: false,
+};
+
+test("chart points: numbers only on Y, rows without one are counted, a scatter needs numbers on X", () => {
+  const bar = points(result, "month", "sales", "bar");
+  expect(bar.pts.map((p) => [p.label, p.y])).toEqual([["jan", 10], ["feb", 25], ["apr", 40]]);
+  expect(bar.skipped).toBe(1);
+  const sc = points(result, "cost", "sales", "scatter");
+  expect(sc.pts.map((p) => [p.x, p.y])).toEqual([[4, 10], [9, 25], [12, 40]]);
+  const none = points(result, "month", "sales", "scatter");
+  expect(none.pts).toHaveLength(0);
+});
+
+test("a chart never draws more than 2000 points and says how many it left out", () => {
+  const big = { columns: ["i", "v"], rows: Array.from({ length: 5000 }, (_, i) => [i, i]), truncated: false };
+  const r = points(big, "i", "v", "line");
+  expect(r.pts).toHaveLength(2000);
+  expect(r.skipped).toBe(3000);
+});
+
+test("ticks are round numbers inside the range", () => {
+  expect(ticks(0, 100)).toEqual([0, 20, 40, 60, 80, 100]);
+  expect(ticks(3, 3)).toEqual([3]);
+  expect(ticks(0, 1).every((t) => t >= 0 && t <= 1)).toBe(true);
+});
+
+test("the chart draws bars, a line or a scatter for the chosen columns, and the table stays", async () => {
+  render(<Chart result={result} />);
+  expect(screen.getByRole("img", { name: /bar chart of sales by month, 3 points/ })).toBeInTheDocument();
+  expect(document.querySelectorAll("rect[data-point]")).toHaveLength(3);
+  expect(screen.getByRole("note")).toHaveTextContent("1 of 4 rows are not drawn");
+  await userEvent.selectOptions(screen.getByLabelText("Chart type"), "line");
+  expect(document.querySelectorAll("circle[data-point]")).toHaveLength(3);
+  expect(document.querySelector("polyline")).not.toBeNull();
+  await userEvent.selectOptions(screen.getByLabelText("Chart type"), "scatter");
+  await userEvent.selectOptions(screen.getByLabelText("X"), "cost");
+  expect(screen.getByRole("img", { name: /scatter chart of sales by cost/ })).toBeInTheDocument();
+  await userEvent.selectOptions(screen.getByLabelText("Y"), "cost");
+  expect(screen.getByRole("img", { name: /scatter chart of cost by cost/ })).toBeInTheDocument();
+});
+
+test("the SQL result stays a table with a chart on request", async () => {
+  routes({ "GET /api/v1/explore": bigExplore(1, 1), "GET /api/v1/queries": [], "POST /api/v1/query": result });
+  render(<SqlView />);
+  await userEvent.type(await screen.findByLabelText("SQL query"), "select 1");
+  await userEvent.click(screen.getByRole("button", { name: "Run" }));
+  await screen.findByRole("cell", { name: "jan" });
+  expect(screen.queryByRole("img")).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Chart this result" }));
+  expect(screen.getByRole("img", { name: /chart/ })).toBeInTheDocument();
+  expect(screen.getByRole("cell", { name: "jan" })).toBeInTheDocument(); // still usable without it
+});
+
+test("a result with no number says there is nothing to chart", () => {
+  render(<Chart result={{ columns: ["a"], rows: [["x"]], truncated: false }} />);
+  expect(screen.getByText(/no numeric column/)).toBeInTheDocument();
+});

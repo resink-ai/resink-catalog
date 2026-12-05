@@ -9,7 +9,7 @@ from contextlib import closing
 from pathlib import Path
 
 HOME_ENV = "RESINK_CATALOG_HOME"
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 
 # Our own tables (design section 5). Iceberg metadata lives in PyIceberg's SQL catalog tables in the same file.
@@ -61,6 +61,15 @@ CREATE TABLE IF NOT EXISTS push_state (
     last_pushed_snapshot_id INTEGER,
     pushed_at TEXT NOT NULL,
     PRIMARY KEY (table_name, workspace_id, target)
+);
+-- queries the user saved in the UI (also read by MCP); the SQL is data, never run by the catalog by itself
+CREATE TABLE IF NOT EXISTS saved_queries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    sql TEXT NOT NULL,
+    namespace TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 -- push client: the last ended session of the idempotency chain for the body being pushed (push.py)
 CREATE TABLE IF NOT EXISTS push_chain (

@@ -16,7 +16,7 @@ export type Tag = { id: number; tag: string; source: Author };
 export type Note = { id: number; target: string; body: string; author: Author; created_at: string };
 export type TableSummary = { name: string; columns: string[]; snapshots: number; rows: number; tags: Tag[] };
 export type Snapshot = {
-  snapshot_id: number;
+  snapshot_id: string; // text: a 64-bit id does not survive being a JSON number in a browser
   timestamp_ms: number;
   operation: string;
   added_records: number;
@@ -77,15 +77,60 @@ export type PushJob = {
     bytes_uploaded: number;
     workspace_id: string;
     cloud_name: string;
-    last_pushed_snapshot_id: number | null;
+    last_pushed_snapshot_id: string | null;
   };
 };
 export type PushState = {
   table: string;
-  current_snapshot_id: number | null;
-  targets: { workspace_id: string; target: string; last_pushed_snapshot_id: number | null; pushed_at: string | null; behind: number | null; up_to_date: boolean }[];
+  current_snapshot_id: string | null;
+  targets: { workspace_id: string; target: string; last_pushed_snapshot_id: string | null; pushed_at: string | null; behind: number | null; up_to_date: boolean }[];
   job: PushJob | null;
 };
+export type Problem = { kind: string; title: string; count: number; link: string; items: { id: number; path: string; member: string; table: string; why: string | null }[] };
+export type Overview = {
+  counts: { namespaces: number; tables: number; rows: number; size_bytes: number; sources: number };
+  recent_imports: { table: string; path: string; member: string; rows: number | null; at: string }[];
+  recent_pushes: { table: string; workspace_id: string; target: string; snapshot_id: number | null; at: string }[];
+  problems: Problem[];
+};
+export type ColumnProfile = {
+  name: string;
+  type: string;
+  nulls: number;
+  null_share: number;
+  distinct: number | null;
+  min: string | null;
+  max: string | null;
+  top: { value: string; count: number }[];
+  unfinished?: boolean;
+  error?: string;
+};
+export type Profile = {
+  table: string;
+  rows_total: number;
+  rows_profiled: number;
+  sampled: boolean;
+  sample_limit: number;
+  seconds_limit: number;
+  timed_out: boolean;
+  columns: ColumnProfile[];
+};
+export type Diff = {
+  table: string;
+  from: string;
+  to: string;
+  rows_from: number;
+  rows_to: number;
+  exact: boolean;
+  added: number | null;
+  deleted: number | null;
+  added_sample: string[][] | null;
+  deleted_sample: string[][] | null;
+  columns: string[] | null;
+  note: string | null;
+  schema: { added: { name: string; type: string }[]; dropped: { name: string; type: string }[]; renamed: { from: string; to: string }[]; retyped: { name: string; from: string; to: string }[] };
+};
+export type SavedQuery = { id: number; name: string; sql: string; namespace: string; created_at: string; updated_at: string };
 export type Sample = { columns: string[]; rows: unknown[][] };
 export type Root = { id: number; path: string; name: string; last_scan: string | null; counts: Record<string, number> };
 export type Source = {
@@ -159,6 +204,13 @@ export const api = {
   pushState: (name: string) => call<PushState>("GET", `/api/v1/tables/${enc(name)}/push`),
   push: (name: string, body: { workspace?: string; target?: string } = {}) => call<PushJob>("POST", `/api/v1/tables/${enc(name)}/push`, body),
   pushAnswer: (name: string, accept: boolean) => call<PushJob>("POST", `/api/v1/tables/${enc(name)}/push/confirm`, { accept }),
+  overview: () => call<Overview>("GET", "/api/v1/overview"),
+  profile: (name: string, sample?: number) => call<Profile>("GET", `/api/v1/tables/${enc(name)}/profile${sample ? `?sample=${sample}` : ""}`),
+  sampleAt: (name: string, snapshotId: string) => call<Sample & { snapshot_id: string }>("GET", `/api/v1/tables/${enc(name)}/sample?limit=20&snapshot_id=${snapshotId}`),
+  diff: (name: string, from: string, to: string) => call<Diff>("GET", `/api/v1/tables/${enc(name)}/diff?from_snapshot=${from}&to_snapshot=${to}`),
+  savedQueries: () => call<SavedQuery[]>("GET", "/api/v1/queries"),
+  saveQuery: (name: string, sql: string, namespace: string, overwrite = false) => call<SavedQuery>("POST", "/api/v1/queries", { name, sql, namespace, overwrite }),
+  deleteQuery: (id: number) => call<{ deleted: number }>("DELETE", `/api/v1/queries/${id}`),
   explore: () => call<Explore>("GET", "/api/v1/explore"),
   table: (name: string, notesAfter = 0) =>
     call<TableInfo>("GET", `/api/v1/tables/${enc(name)}${notesAfter ? `?notes_after=${notesAfter}` : ""}`),
@@ -184,18 +236,18 @@ export const api = {
   forgetSource: (id: number) => call<Source>("DELETE", `/api/v1/sources/${id}`),
   setTable: (id: number, table: string) => call<Source>("POST", `/api/v1/sources/${id}/table`, { table }),
   /** `namespace` is the default for table names written without one. */
-  query: (sql: string, namespace?: string, opts: { queryId?: string; signal?: AbortSignal } = {}) =>
+  query: (sql: string, namespace?: string, opts: { queryId?: string; signal?: AbortSignal; asOf?: Record<string, string> } = {}) =>
     call<QueryResult>(
       "POST",
       "/api/v1/query",
-      { sql, ...(namespace ? { namespace } : {}), ...(opts.queryId ? { query_id: opts.queryId } : {}) },
+      { sql, ...(namespace ? { namespace } : {}), ...(opts.queryId ? { query_id: opts.queryId } : {}), ...(opts.asOf && Object.keys(opts.asOf).length ? { as_of: opts.asOf } : {}) },
       opts.signal,
     ),
   /** Stops a running query on the server (the browser's own abort only stops waiting for it). */
   cancelQuery: (queryId: string) => call<{ cancelled: boolean }>("POST", `/api/v1/query/${enc(queryId)}/cancel`),
   /** The whole result as CSV, not only the page shown. */
-  queryCsv: async (sql: string, namespace?: string): Promise<{ blob: Blob; rows: number }> => {
-    const res = await raw("POST", "/api/v1/query/csv", { sql, ...(namespace ? { namespace } : {}) });
+  queryCsv: async (sql: string, namespace?: string, asOf?: Record<string, string>): Promise<{ blob: Blob; rows: number }> => {
+    const res = await raw("POST", "/api/v1/query/csv", { sql, ...(namespace ? { namespace } : {}), ...(asOf && Object.keys(asOf).length ? { as_of: asOf } : {}) });
     return { blob: await res.blob(), rows: Number(res.headers.get("X-Row-Count") ?? 0) };
   },
 };

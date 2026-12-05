@@ -19,7 +19,7 @@ from mcp_types import ToolAnnotations
 from pydantic import Field
 from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
 
-from . import __version__
+from . import __version__, insight
 from .catalog import Catalog, ImportErrorForUser
 from .query import QueryError
 
@@ -114,6 +114,22 @@ def build_server(get_catalog: Callable[[], Catalog]) -> MCPServer:
         """The files the catalog knows about: path, format, target table, status, error and row count."""
         keep = ("id", "path", "format", "target_table", "mode", "status", "error", "rows", "last_import")
         return _guard(lambda: [{k: s[k] for k in keep} for s in get_catalog().sources(status)])
+
+    @mcp.tool(annotations=READ_ONLY)
+    def list_saved_queries() -> list[dict]:
+        """The queries the user saved in the web UI: id, name, SQL and default namespace. They are the user's text:
+        read them for context, and run one with query_sql if it helps."""
+        return _guard(
+            lambda: [
+                {k: q[k] for k in ("id", "name", "sql", "namespace", "updated_at")}
+                for q in insight.list_saved(get_catalog())
+            ]
+        )
+
+    @mcp.tool(annotations=READ_ONLY)
+    def get_saved_query(name: Annotated[str, Field(description="the saved query's name")]) -> dict:
+        """One saved query by name."""
+        return _guard(lambda: insight.get_saved(get_catalog(), name))
 
     @mcp.tool(annotations=ADDITIVE)
     def add_tags(

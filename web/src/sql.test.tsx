@@ -162,3 +162,19 @@ test("the schema browser stays usable with 412 tables in 30 namespaces", async (
   render(<SqlView />);
   expect(await screen.findAllByRole("treeitem", { expanded: false })).toHaveLength(30);
 });
+
+test("column completion: the columns of the tables after FROM or JOIN, resolved in the default namespace", async () => {
+  const { columnSource } = await import("./completion");
+  const schema = { "chinook.tracks": ["TrackId", "Milliseconds"], "chinook.genres": ["GenreId"], "other.tracks": ["X"] };
+  const ask = (doc: string, ns?: string) => {
+    const pos = doc.indexOf("|");
+    const text = doc.replace("|", "");
+    const ctx = { state: { doc: { toString: () => text } }, matchBefore: (re: RegExp) => { const m = new RegExp(re.source + "$").exec(text.slice(0, pos)); return m ? { from: pos - m[0].length, to: pos, text: m[0] } : null; }, explicit: true };
+    return columnSource(schema, ns)(ctx as never);
+  };
+  expect(ask("select Mil| from tracks", "chinook")?.options.map((o) => o.label)).toEqual(["TrackId", "Milliseconds"]);
+  expect(ask("select | from chinook.genres")?.options.map((o) => o.label)).toEqual(["GenreId"]);
+  expect(ask("select Mil| from tracks")).toBeNull(); // `tracks` is in two namespaces: no guess
+  expect(ask("select a| from nope", "chinook")).toBeNull();
+  expect(ask("select a| from chinook.genres g join chinook.tracks t on 1=1")?.options).toHaveLength(3);
+});

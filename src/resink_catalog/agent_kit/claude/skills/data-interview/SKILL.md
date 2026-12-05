@@ -1,7 +1,7 @@
 ---
 name: data-interview
 description: Interview the user about a table in their local Resink catalog, then write down what it means. Use when the user wants help understanding, documenting or labelling their data files, or asks what a table or column is.
-allowed-tools: mcp__resink-catalog__list_tables mcp__resink-catalog__describe_table mcp__resink-catalog__sample_table mcp__resink-catalog__query_sql mcp__resink-catalog__list_sources mcp__resink-catalog__add_tags mcp__resink-catalog__write_note
+allowed-tools: mcp__resink-catalog__list_tables mcp__resink-catalog__describe_table mcp__resink-catalog__sample_table mcp__resink-catalog__query_sql mcp__resink-catalog__list_sources mcp__resink-catalog__add_tags mcp__resink-catalog__write_note mcp__resink-catalog__list_saved_queries mcp__resink-catalog__get_saved_query
 ---
 
 # Data interview

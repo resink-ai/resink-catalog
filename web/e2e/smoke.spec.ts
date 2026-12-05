@@ -9,9 +9,12 @@ test("a folder of exports becomes tables you can inspect and query, in both them
   const nav = page.getByRole("navigation", { name: "Main" });
   expect((await page.request.get("/api/v1/tables")).status()).toBe(401);
   await page.goto(LINK);
-  await expect(page.getByRole("heading", { name: "Tables" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Home" })).toBeVisible(); // the first page is the overview
   await expect(page).toHaveURL(/\/$/);
   expect(await page.context().cookies()).toEqual([]);
+  await expect(page.getByText("Nothing here yet.")).toBeVisible();
+  await nav.getByRole("link", { name: "Tables" }).click();
+  await expect(page.getByRole("heading", { name: "Tables" })).toBeVisible();
   await expect(page.getByText("No tables yet")).toBeVisible();
 
   // L2.1 browse folders: add the folder, see every file proposed, nothing imported yet

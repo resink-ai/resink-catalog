@@ -175,3 +175,40 @@ dl.facts dd { margin: 0; overflow-wrap: anywhere; }
 
 .push progress { display: block; width: 100%; max-width: 24rem; }
 .confirm { border: 1px solid var(--warn); background: var(--warn-bg); color: var(--text); padding: 0.75rem 1rem; border-radius: 6px; margin: 0.75rem 0; }
+
+/* home, profile, chart */
+.stats { display: flex; gap: 2rem; flex-wrap: wrap; margin: 1rem 0; }
+.stat { display: flex; flex-direction: column; }
+.stat-value { font-size: 1.8rem; font-weight: 600; }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem; }
+@media (max-width: 800px) { .two { grid-template-columns: 1fr; } .stats { gap: 1rem; } }
+.problems { list-style: none; padding: 0; }
+.problems > li { margin-bottom: 0.75rem; }
+.bar { display: inline-block; width: 5rem; height: 0.6rem; background: var(--row); border-radius: 3px; vertical-align: middle; overflow: hidden; }
+.bar > span { display: block; height: 100%; background: var(--accent); }
+.chart-svg { width: 100%; max-width: 44rem; height: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; }
+.chart-svg .grid { stroke: var(--border); stroke-width: 1; }
+.chart-svg .axis { stroke: var(--muted); stroke-width: 1; }
+.chart-svg .tick { fill: var(--muted); font-size: 11px; }
+.chart-svg .mark { fill: var(--accent); }
+.chart-svg .line { stroke: var(--accent); stroke-width: 2; }
+
+/* narrow windows: nothing makes the page scroll sideways (wide tables scroll inside their own box) */
+.editor { max-width: 100%; overflow: hidden; }
+.editor .cm-placeholder { white-space: normal; }
+@media (max-width: 800px) {
+  .tabs { flex-wrap: wrap; }
+  main, main > *, main section, .detail, .list { min-width: 0; max-width: 100%; }
+  .table-wrap { max-width: 100%; }
+}
+.table-wrap, .card { position: relative; } /* screen-reader-only text inside a wide table must not widen the page */
+
+/* the editor follows the theme */
+.editor .cm-editor { background: var(--surface); color: var(--text); }
+.editor .cm-gutters { background: var(--row); color: var(--muted); border-right: 1px solid var(--border); }
+.editor .cm-cursor { border-left-color: var(--text); }
+.editor .cm-activeLine, .editor .cm-activeLineGutter { background: transparent; }
+.editor .cm-selectionBackground, .editor .cm-editor.cm-focused .cm-selectionBackground { background: var(--info-bg) !important; }
+.editor .cm-placeholder { color: var(--muted); }
+.cm-tooltip.cm-tooltip-autocomplete { background: var(--surface); color: var(--text); border: 1px solid var(--border); }
+.cm-tooltip-autocomplete ul li[aria-selected] { background: var(--info-bg); color: var(--info); }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, type Explore, type QueryResult } from "./api";
+import { api, type Explore, type QueryResult, type SavedQuery } from "./api";
+import { Chart } from "./Chart";
 import { DataTable, ErrorNote } from "./components";
 import { Editor, type EditorHandle } from "./Editor";
 import { addHistory, clearHistory, ident, loadHistory, loadTabs, newTab, qualified, saveTabs, type HistoryItem, type Tab } from "./sqlStore";
@@ -32,6 +33,11 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
     if (wanted) {
       const s = starter(wanted);
       const t = newTab(saved.tabs.length + 1, s.sql, s.namespace, wanted);
+      const snap = new URLSearchParams(search).get("snapshot") ?? "";
+      if (/^\d+$/.test(snap)) {
+        t.asOf = { [wanted]: snap };
+        t.title = `${wanted} @ ${snap}`;
+      }
       return { tabs: [...saved.tabs, t], active: t.id };
     }
     return saved;
@@ -72,7 +78,7 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
     const t0 = performance.now();
     let item: HistoryItem;
     try {
-      const r = await api.query(text, tab.namespace || undefined, { queryId: id, signal: abort.signal });
+      const r = await api.query(text, tab.namespace || undefined, { queryId: id, signal: abort.signal, asOf: tab.asOf });
       setResult(r);
       item = { sql: text, namespace: tab.namespace, at: Date.now(), ms: Math.round(performance.now() - t0), rows: r.rows.length, error: null };
     } catch (e) {
@@ -86,7 +92,7 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
     }
     setTook(item.ms);
     setHistory(addHistory(item));
-  }, [tab.sql, tab.namespace]);
+  }, [tab.sql, tab.namespace, tab.asOf]);
 
   const cancel = () => {
     const c = current.current;
@@ -95,12 +101,39 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
     void api.cancelQuery(c.id).catch(() => {}); // ... and stop the work on the server
   };
 
+  const [saved, setSaved] = useState<SavedQuery[]>([]);
+  const [showSaved, setShowSaved] = useState(false);
+  const [saveName, setSaveName] = useState("");
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [exists, setExists] = useState(false);
+  const [showChart, setShowChart] = useState(false);
+  const loadSaved = () => api.savedQueries().then(setSaved).catch(() => {});
+  useEffect(() => void loadSaved(), []);
+  const save = async (overwrite = false) => {
+    setSaveError(null);
+    try {
+      await api.saveQuery(saveName, (editor.current?.runText() ?? tab.sql).trim() || tab.sql, tab.namespace, overwrite);
+      setExists(false);
+      patch({ title: saveName.trim() });
+      setSaveName("");
+      await loadSaved();
+    } catch (e) {
+      setSaveError((e as Error).message);
+      setExists(/exists already/.test((e as Error).message));
+    }
+  };
+  const openSaved = (q: SavedQuery) => {
+    const t = newTab(tabs.length + 1, q.sql, q.namespace, q.name);
+    setState({ tabs: [...tabs, t], active: t.id });
+    setResult(null);
+    setError(null);
+  };
   const [csvError, setCsvError] = useState<string | null>(null);
   const csv = async () => {
     setCsvError(null);
     try {
       const text = (editor.current?.runText() ?? tab.sql).trim();
-      const { blob } = await api.queryCsv(text, tab.namespace || undefined);
+      const { blob } = await api.queryCsv(text, tab.namespace || undefined, tab.asOf);
       download(blob, "result.csv");
     } catch (e) {
       setCsvError((e as Error).message);
@@ -191,6 +224,9 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
           <button onClick={() => void csv()} disabled={running || !tab.sql.trim()}>
             Download CSV
           </button>
+          <button className="ghost" onClick={() => setShowSaved(!showSaved)} aria-expanded={showSaved}>
+            Saved ({saved.length})
+          </button>
           <button className="ghost" onClick={() => setShowHistory(!showHistory)} aria-expanded={showHistory}>
             History ({history.length})
           </button>
@@ -203,7 +239,40 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
             </span>
           )}
         </div>
+        {tab.asOf && (
+          <p role="note" className="asof">
+            Reading {Object.entries(tab.asOf).map(([t, id]) => `${t} as of snapshot ${id}`).join(", ")}, not the current data.{" "}
+            <button className="ghost small" onClick={() => patch({ asOf: undefined, title: tab.title.replace(/ @ \d+$/, "") })}>
+              Use current data
+            </button>
+          </p>
+        )}
         <ErrorNote error={error ?? csvError} />
+        {showSaved && (
+          <section aria-label="Saved queries" className="history">
+            <form className="row" onSubmit={(e) => { e.preventDefault(); void save(false); }}>
+              <label htmlFor="save-name">Save this query as</label>
+              <input id="save-name" value={saveName} onChange={(e) => { setSaveName(e.target.value); setExists(false); }} />
+              <button type="submit" disabled={!saveName.trim() || !tab.sql.trim()}>Save</button>
+              {exists && <button type="button" className="danger" onClick={() => void save(true)}>Replace the saved one</button>}
+            </form>
+            <ErrorNote error={saveError} />
+            {saved.length === 0 && <p className="muted small">Nothing saved yet.</p>}
+            <ul>
+              {saved.map((q) => (
+                <li key={q.id}>
+                  <button className="ghost" onClick={() => openSaved(q)} aria-label={`Open saved query ${q.name}`}>
+                    {q.name}
+                  </button>
+                  <code className="muted small"> {q.sql.replace(/\s+/g, " ").slice(0, 80)}</code>
+                  <button className="ghost small" aria-label={`Delete saved query ${q.name}`} onClick={() => void api.deleteQuery(q.id).then(loadSaved).catch((e) => setSaveError(e.message))}>
+                    Delete
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
         {showHistory && (
           <section aria-label="Query history" className="history">
             <div className="row between">
@@ -228,6 +297,12 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
             </ul>
           </section>
         )}
+        {result && result.rows.length > 0 && (
+          <button className="ghost" onClick={() => setShowChart(!showChart)} aria-expanded={showChart}>
+            {showChart ? "Hide chart" : "Chart this result"}
+          </button>
+        )}
+        {result && showChart && result.rows.length > 0 && <Chart result={result} />}
         {result && <DataTable caption="Query result" columns={result.columns} rows={result.rows} />}
       </div>
     </div>

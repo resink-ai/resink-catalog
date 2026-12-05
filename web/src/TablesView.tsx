@@ -2,10 +2,12 @@ import { useEffect, useState } from "react";
 import { api, type Author, type Details, type Explore, type Note, type Sample, type TableInfo } from "./api";
 import { Badge, DataTable, ErrorNote } from "./components";
 import { bytes } from "./format";
+import { ProfilePanel } from "./ProfilePanel";
 import { PushPanel } from "./PushPanel";
+import { Versions } from "./Versions";
 import { Tree } from "./Tree";
 
-type Tab = "schema" | "sample" | "details" | "snapshots" | "push" | "notes";
+type Tab = "schema" | "sample" | "details" | "profile" | "snapshots" | "push" | "notes";
 
 export function TablesView({ selected, go }: { selected: string | null; go: (to: string) => void }) {
   const [data, setData] = useState<Explore | null>(null);
@@ -129,9 +131,9 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
       <TableActions name={info.name} go={go} />
       {info.tags.length > 0 && <TagList tags={info.tags} />}
       <div role="tablist" aria-label="Table views" className="tabs">
-        {(["schema", "sample", "details", "snapshots", "push", "notes"] as Tab[]).map((t) => (
+        {(["schema", "sample", "details", "profile", "snapshots", "push", "notes"] as Tab[]).map((t) => (
           <button key={t} role="tab" aria-selected={tab === t} onClick={() => setTab(t)}>
-            {t === "schema" ? "Schema" : t === "sample" ? "Sample rows" : t === "details" ? "Details" : t === "push" ? "Push" : t === "snapshots" ? "Snapshot history" : `Notes and tags (${info.notes_total + info.tags.length})`}
+            {t === "schema" ? "Schema" : t === "sample" ? "Sample rows" : t === "details" ? "Details" : t === "profile" ? "Data profile" : t === "push" ? "Push" : t === "snapshots" ? "Snapshot history" : `Notes and tags (${info.notes_total + info.tags.length})`}
           </button>
         ))}
       </div>
@@ -146,15 +148,8 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
         {tab === "sample" && (sample ? <DataTable caption="Sample rows" columns={sample.columns} rows={sample.rows} /> : <p className="muted">Loading…</p>)}
         {tab === "details" && <DetailsPanel d={info.details} go={go} />}
         {tab === "push" && <PushPanel name={info.name} blockers={info.push_blockers} />}
-        {tab === "snapshots" && (
-          <DataTable
-            caption="Snapshot history"
-            columns={["when", "operation", "added", "deleted", "total rows", "snapshot id"]}
-            rows={[...info.snapshots]
-              .reverse()
-              .map((s) => [new Date(s.timestamp_ms).toLocaleString(), s.operation, s.added_records, s.deleted_records, s.total_records, String(s.snapshot_id)])}
-          />
-        )}
+        {tab === "profile" && <ProfilePanel name={info.name} />}
+        {tab === "snapshots" && <Versions name={info.name} snapshots={info.snapshots} go={go} />}
         {tab === "notes" && <Annotations info={info} onChange={() => void reload()} />}
       </div>
     </div>
