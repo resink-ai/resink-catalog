@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, changedTypes, TYPE_NAMES, type ImportResult, type Preview, type Root, type Source } from "./api";
 import { Badge, DataTable, ErrorNote, statusTone } from "./components";
+import { fileName } from "./format";
 
 /** `?source=ID` (from a link on Home) marks that file and scrolls to it. */
 export function FoldersView({ go, search = "" }: { go: (to: string) => void; search?: string }) {
@@ -30,7 +31,7 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
     const failed = results.filter((r) => r.outcome === "error");
     const changed = results.flatMap((r) => (r.notes ?? []).map((n) => `${r.table}: ${n}`));
     setNotice(`${results.length - failed.length} imported, ${failed.length} failed.` + (changed.length ? `\n${changed.join("\n")}` : ""));
-    setError(failed.length ? failed.map((f) => `${f.path.split("/").pop()}: ${f.error}`).join("\n") : null);
+    setError(failed.length ? failed.map((f) => `${fileName(f.path)}: ${f.error}`).join("\n") : null);
   };
 
   const guard = async (fn: () => Promise<void>) => {
@@ -129,7 +130,7 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
                           <button
                             disabled={busy}
                             onClick={() => void guard(async () => summarize(await api.importSource(s.id)))}
-                            aria-label={`Import ${s.path.split("/").pop()} again`}
+                            aria-label={`Import ${fileName(s.path)} again`}
                           >
                             Import again
                           </button>
@@ -145,8 +146,8 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
                             </button>{" "}
                             <button
                               disabled={busy}
-                              onClick={() => void guard(async () => { await api.forgetSource(s.id); setNotice(`Stopped tracking ${s.member ? s.member + " of " : ""}${s.path.split("/").pop()}.`); })}
-                              aria-label={`Forget ${s.member ? s.member + " of " : ""}${s.path.split("/").pop()}`}
+                              onClick={() => void guard(async () => { await api.forgetSource(s.id); setNotice(`Stopped tracking ${s.member ? s.member + " of " : ""}${fileName(s.path)}.`); })}
+                              aria-label={`Forget ${s.member ? s.member + " of " : ""}${fileName(s.path)}`}
                             >
                               Forget
                             </button>
@@ -185,7 +186,7 @@ export function ChooseName({ source, onDone }: { source: Source; onDone: () => v
         api.setTable(source.id, name.trim()).then(onDone, (err) => setError((err as Error).message));
       }}
     >
-      <label className="sr-only" htmlFor={`table-${source.id}`}>Table name for {source.path.split("/").pop()}{source.member ? ` ${source.member}` : ""}</label>
+      <label className="sr-only" htmlFor={`table-${source.id}`}>Table name for {fileName(source.path)}{source.member ? ` ${source.member}` : ""}</label>
       <input id={`table-${source.id}`} value={name} onChange={(e) => setName(e.target.value)} />
       <button type="submit" disabled={!name.trim() || name.trim() === source.target_table}>
         Use this name
@@ -231,7 +232,7 @@ export function SourceReview({ source, onDone }: { source: Source; onDone: (r: I
   };
 
   return (
-    <div className="review" role="region" aria-label={`Review ${source.path.split("/").pop()}${source.member ? ` ${source.member}` : ""}`}>
+    <div className="review" role="region" aria-label={`Review ${fileName(source.path)}${source.member ? ` ${source.member}` : ""}`}>
       <h3>Column types</h3>
       <p className="muted">{preview.total_rows ?? "?"} rows. The importer guessed these types; change any that are wrong.</p>
       <ErrorNote error={preview.error} />

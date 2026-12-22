@@ -2,6 +2,7 @@
 snapshot, forget names the table, CTE scope, comments before USE, and a folder stays in one namespace."""
 
 import sqlite3
+from pathlib import Path
 
 import pandas as pd
 import pyarrow as pa
@@ -151,7 +152,7 @@ def test_a_new_file_in_a_folder_goes_where_the_folders_tables_are(tmp_path, cata
     (root / "music" / "artists.csv").write_text("id,n\n1,a\n")
     (root / "extra.csv").write_text("k\n2\n")
     catalog.add_folder(root)
-    got = {s["path"].rsplit("/", 1)[1]: s["target_table"] for s in catalog.sources()}
+    got = {Path(s["path"]).name: s["target_table"] for s in catalog.sources()}
     assert got["artists.csv"] == "data.artists"  # with its neighbours
     assert got["albums.csv"] == "data.albums"
     assert got["extra.csv"].split(".")[0] == got["top.csv"].split(".")[0]  # top level: the usual rule
@@ -167,7 +168,7 @@ def test_folders_with_files_in_several_namespaces_use_the_usual_rule(tmp_path, c
     catalog.rename_table("db.a", "other.a")
     (root / "c.csv").write_text("x\n1\n")
     catalog.add_folder(root)
-    assert {s["path"].rsplit("/", 1)[1]: s["target_table"] for s in catalog.sources()}["c.csv"] == "db.c"
+    assert {Path(s["path"]).name: s["target_table"] for s in catalog.sources()}["c.csv"] == "db.c"
 
 
 # ---- "" in a CSV

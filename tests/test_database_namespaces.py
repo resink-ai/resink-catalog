@@ -1,5 +1,7 @@
 """One namespace per database: a folder of databases is not flattened, and a name clash is shown, never renamed away."""
 
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -37,7 +39,7 @@ def test_files_directly_in_the_folder_use_the_folders_name_and_subfolders_their_
     root = tmp_path / "Shop Data"
     csv(root / "orders.csv")
     csv(root / "archive" / "orders.csv")
-    proposal = {s["path"].split("Shop Data/")[1]: s["target_table"] for s in catalog.add_folder(root)}
+    proposal = {Path(s["path"]).relative_to(root).as_posix(): s["target_table"] for s in catalog.add_folder(root)}
     assert proposal == {"orders.csv": "shop_data.orders", "archive/orders.csv": "archive.orders"}
 
 
@@ -60,7 +62,7 @@ def test_a_clash_inside_one_namespace_is_shown_and_nothing_is_renamed(tmp_path, 
     csv(root / "db" / "orders.csv", ["1,top"])
     csv(root / "db" / "old" / "orders.csv", ["1,old"])
     csv(root / "db" / "other.csv")
-    proposal = {s["path"].split("exports/")[1]: s for s in catalog.add_folder(root)}
+    proposal = {Path(s["path"]).relative_to(root).as_posix(): s for s in catalog.add_folder(root)}
     for p in ("db/orders.csv", "db/old/orders.csv"):
         assert proposal[p]["status"] == "clash" and proposal[p]["target_table"] == "db.orders"
         assert "wanted by more than one file" in proposal[p]["error"]
