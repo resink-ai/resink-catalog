@@ -3,6 +3,7 @@
 import os
 import time
 
+import duckdb
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
@@ -98,10 +99,85 @@ def test_profile_of_an_empty_table_and_a_missing_one(api, cat):
     assert api.get("/api/v1/tables/no.such/profile").status_code == 404
 
 
-def test_profile_time_is_bounded(cat, monkeypatch):
-    cat.write_table("big.t", pd.DataFrame({"x": range(2000)}))
-    out = insight.profile(cat, "big.t", seconds=0.0001)
-    assert out["seconds_limit"] == 0.0001 and isinstance(out["timed_out"], bool)
+class _Never:
+    """A profile timer that never fires: each test below decides itself when time is up."""
+
+    def __init__(self, seconds, fn):
+        self.fn = fn
+
+    def start(self):
+        pass
+
+    def cancel(self):
+        pass
+
+
+class _InterruptAt:
+    """A DuckDB connection whose `register` or n-th `execute` is interrupted, as the timer does when time runs out."""
+
+    def __init__(self, con, where):
+        self.con, self.where, self.calls = con, where, 0
+
+    def register(self, *a):
+        if self.where == "register":
+            raise duckdb.InterruptException("INTERRUPT Error: Interrupted!")
+        return self.con.register(*a)
+
+    def execute(self, *a):
+        self.calls += 1
+        if self.where == self.calls:
+            raise duckdb.InterruptException("INTERRUPT Error: Interrupted!")
+        return self.con.execute(*a)
+
+    def interrupt(self):
+        self.con.interrupt()
+
+    def close(self):
+        self.con.close()
+
+
+@pytest.fixture
+def three_columns(cat, monkeypatch):
+    monkeypatch.setattr(insight, "_Timer", _Never)
+    monkeypatch.setattr(insight, "_clock", lambda: 0.0)  # time stands still unless a test moves it
+    cat.write_table("big.t", pd.DataFrame({"a": range(2000), "b": range(2000), "c": range(2000)}))
+    return cat
+
+
+def _interrupt_at(monkeypatch, where):
+    connect = duckdb.connect
+    monkeypatch.setattr(insight.duckdb, "connect", lambda **kw: _InterruptAt(connect(**kw), where))
+
+
+def test_profile_within_its_time_covers_every_column(three_columns):
+    out = insight.profile(three_columns, "big.t", seconds=7)
+    assert out["seconds_limit"] == 7 and out["timed_out"] is False
+    assert [c["name"] for c in out["columns"]] == ["a", "b", "c"] and not any(
+        c.get("unfinished") for c in out["columns"]
+    )
+
+
+def test_profile_stops_at_the_deadline_between_two_columns(three_columns, monkeypatch):
+    now = iter([0.0, 0.0, 5.0])  # the start, column a (in time), column b (after the 1 s deadline)
+    monkeypatch.setattr(insight, "_clock", lambda: next(now))
+    out = insight.profile(three_columns, "big.t", seconds=1)
+    assert out["timed_out"] is True and [c["name"] for c in out["columns"]] == ["a"]
+
+
+def test_profile_interrupted_in_a_query_marks_that_column_unfinished(three_columns, monkeypatch):
+    _interrupt_at(monkeypatch, 3)  # column a runs two queries (nulls/distinct, min/max); b is interrupted in its first
+    out = insight.profile(three_columns, "big.t")
+    assert out["timed_out"] is True and [(c["name"], c.get("unfinished")) for c in out["columns"]] == [
+        ("a", None),
+        ("b", True),
+    ]
+
+
+def test_profile_interrupted_before_the_first_column_answers_with_no_columns(three_columns, monkeypatch):
+    """The timer can fire while the sample is registered; that is a timed-out profile, not an error (CI on macOS)."""
+    _interrupt_at(monkeypatch, "register")
+    out = insight.profile(three_columns, "big.t")
+    assert out["timed_out"] is True and out["columns"] == [] and out["rows_profiled"] == 2000
 
 
 # ---- versions
