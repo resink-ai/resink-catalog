@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, changedTypes, TYPE_NAMES, type ImportResult, type Preview, type Root, type Source } from "./api";
 import { Badge, DataTable, ErrorNote, statusTone } from "./components";
-import { fileName } from "./format";
+import { fileName, plural } from "./format";
 
 /** `?source=ID` (from a link on Home) marks that file and scrolls to it. */
 export function FoldersView({ go, search = "" }: { go: (to: string) => void; search?: string }) {
@@ -55,7 +55,7 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
         className="row"
         onSubmit={(e) => {
           e.preventDefault();
-          if (path.trim()) void guard(async () => { const found = await api.addFolder(path.trim()); setNotice(`${found.length} files proposed. Nothing is imported until you confirm.`); setPath(""); });
+          if (path.trim()) void guard(async () => { const found = await api.addFolder(path.trim()); const skipped = found.filter((s) => s.status === "skipped").length; setNotice(`${plural(found.length - skipped, "file")} proposed${skipped ? `, ${skipped} skipped` : ""}. Nothing is imported until you confirm.`); setPath(""); });
         }}
       >
         <label htmlFor="folder-path">Folder on this computer</label>
