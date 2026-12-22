@@ -32,10 +32,6 @@ EXCEPTIONS = {
         "file-level copyleft: applies only to modified copies of certifi's own files; we ship it unmodified",
     ),
 }
-DOCKER_NOTE = (
-    "The Docker image contains exactly the Python packages above (installed from `uv.lock` with hashes) plus the "
-    "`python:3.12-slim` base image, whose Debian packages carry their own licences under `/usr/share/doc/*/copyright`."
-)
 
 
 def _norm(name: str) -> str:
@@ -168,10 +164,6 @@ def markdown() -> str:
         *[f"| {n} | {v} | {lic} |" for n, (v, lic) in web_runtime().items()],
         "",
         "Development tools (Vite, Vitest, Playwright, TypeScript, pytest, ruff) are not shipped.",
-        "",
-        "## Docker image",
-        "",
-        DOCKER_NOTE,
         "",
     ]
     return "\n".join(out)

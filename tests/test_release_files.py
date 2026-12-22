@@ -1,5 +1,5 @@
 """The release machinery says what the plan requires (L4): extensions pre-installed and required, three operating
-systems, a Docker image that is private by default. The workflows themselves run on GitHub; this checks their shape."""
+systems. The workflows themselves run on GitHub; this checks their shape."""
 
 from pathlib import Path
 
@@ -35,18 +35,11 @@ def test_linux_macos_and_windows_are_tested(name, job):
 
 def test_release_publishes_only_after_verification_and_without_a_stored_token():
     jobs = workflow("release")["jobs"]
-    assert (
-        jobs["build"]["needs"] == "verify" and jobs["pypi"]["needs"] == "build" and jobs["docker"]["needs"] == "verify"
-    )
+    assert jobs["build"]["needs"] == "verify" and jobs["pypi"]["needs"] == "build"
+    assert set(jobs) == {"verify", "build", "pypi"}  # no Docker image (dropped by the owner)
     assert jobs["pypi"]["permissions"] == {"id-token": "write"}  # trusted publishing
     text = (ROOT / ".github" / "workflows" / "release.yml").read_text()
     assert "PYPI_API_TOKEN" not in text and "password: ${{ secrets.PYPI" not in text
-
-
-def test_the_dockerfile_runs_unprivileged_and_is_private_by_default():
-    d = (ROOT / "Dockerfile").read_text()
-    assert "USER catalog" in d and "RESINK_CATALOG_IN_CONTAINER=1" in d and "VOLUME /data" in d
-    assert "127.0.0.1:8765:8765" in d  # the documented run command publishes on the host's loopback only
 
 
 def test_extension_script_installs_what_the_duckdb_tests_load():
@@ -85,14 +78,3 @@ def test_workflows_have_least_privilege_permissions_and_do_not_keep_checkout_cre
                     assert step["with"]["persist-credentials"] is False
     jobs = workflow("release")["jobs"]
     assert jobs["pypi"]["permissions"] == {"id-token": "write"}  # only the publishing job can mint the identity
-    assert jobs["docker"]["permissions"] == {"contents": "read", "packages": "write"}
-
-
-def test_the_docker_image_is_reproducible_and_runs_with_the_documented_user_flag():
-    text = (ROOT / "Dockerfile").read_text()
-    import re
-
-    froms = re.findall(r"^FROM (\S+)", text, re.M)
-    assert froms and all(re.search(r"@sha256:[0-9a-f]{64}$", f) for f in froms), froms
-    assert "uv export --frozen --no-dev" in text and "--require-hashes" in text
-    assert '--user "$(id -u):$(id -g)"' in text and '--user "$(id -u):$(id -g)"' in (ROOT / "README.md").read_text()

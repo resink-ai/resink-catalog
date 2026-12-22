@@ -53,19 +53,3 @@ jobs:
         if: runner.os == 'Linux' && matrix.python == '3.12'
         working-directory: web
         run: npx playwright install --with-deps chromium && E2E_CHANNEL=chromium npx playwright test
-
-  docker:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - run: docker build -t resink-catalog:ci .
-      - name: The container serves on its own interface and answers /healthz
-        run: |
-          mkdir "$RUNNER_TEMP/data"   # owned by the runner user, like a user's own directory: the README's command
-          docker run -d --name rc --user "$(id -u):$(id -g)" -p 127.0.0.1:8765:8765 -v "$RUNNER_TEMP/data:/data" resink-catalog:ci
-          for i in $(seq 1 30); do curl -fs http://127.0.0.1:8765/healthz && break; sleep 1; done
-          curl -fs http://127.0.0.1:8765/healthz
-          docker logs rc | head -1 | grep -q '#token='
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8765/api/v1/tables)" = 401

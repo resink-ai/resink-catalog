@@ -61,12 +61,11 @@ def test_old_releases_with_classifiers_only_are_checked_against_the_table_withou
     assert not c("BSD-3-Clause", "UNKNOWN")
 
 
-def test_the_inventory_is_complete_for_every_platform_and_covers_the_docker_image():
+def test_the_inventory_is_complete_for_every_platform():
     mod = load()
     names = set(mod.lock_runtime_closure())
     assert {"keyring", "pywin32-ctypes", "importlib-metadata", "greenlet"} <= names  # present on some platform only
     assert {"react", "react-dom"} <= set(mod.web_runtime()) and "vitest" not in mod.web_runtime()
-    assert "--require-hashes" in (ROOT / "Dockerfile").read_text()  # the image installs exactly the locked set
 
 
 def test_a_forbidden_web_licence_in_the_lock_file_fails(tmp_path):

@@ -106,7 +106,3 @@ Anything else (GPL, AGPL, SSPL, source-available, unknown) fails the test.
 | w3c-keyname | 2.2.8 | MIT |
 
 Development tools (Vite, Vitest, Playwright, TypeScript, pytest, ruff) are not shipped.
-
-## Docker image
-
-The Docker image contains exactly the Python packages above (installed from `uv.lock` with hashes) plus the `python:3.12-slim` base image, whose Debian packages carry their own licences under `/usr/share/doc/*/copyright`.
