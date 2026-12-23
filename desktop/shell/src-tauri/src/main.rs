@@ -1,13 +1,19 @@
-// Resink Catalog desktop app. One window, one engine process:
-// start the packaged engine with `serve --port 0 --no-browser`, read the URL it prints, wait for /healthz, show the
-// existing web UI in the system webview, stop the engine on quit. A second launch focuses the first window.
+// Resink Catalog desktop app: one window, one engine process.
 //
-// Security: the engine listens on 127.0.0.1 only and needs its token (unchanged product behaviour). The shell reads
+// At launch the app starts the packaged engine first (`serve --port 0 --no-browser --exit-with-parent`), then opens
+// a plain start window, so the webview's set-up and the engine's start overlap. When the engine prints its address
+// and answers /healthz, a UI window on the engine's page replaces the start window. If the engine cannot start, or
+// stops while the app is open, the window shows the start page again, with a plain message, a "Restart engine"
+// button and the engine's own output behind "Details". Quitting stops the engine. A second launch focuses the window.
+//
+// Security: the engine listens on 127.0.0.1 only and needs its token (unchanged product behaviour). The app reads
 // the token from the engine's first stdout line and never writes it anywhere: the first line is not logged. It does
 // NOT pass the token in the URL fragment as a browser link does: WebKitGTK's disk cache stores a page's original URL,
 // fragment included, so the token would land on disk. Instead the UI window gets an initialization script (held in
 // memory only) that puts the token in sessionStorage for exactly http://127.0.0.1:<port>, where the web UI already
 // looks for it (web/src/token.ts), and the window opens http://127.0.0.1:<port>/ with no token in it.
+// The start page's two commands (engine_status, restart_engine) are allowed for the app's own pages only, never for
+// the engine's page (capabilities/default.json, build.rs).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::fs::{File, OpenOptions};
@@ -15,22 +21,25 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::Serialize;
 use tauri::path::BaseDirectory;
 use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder};
 
 const START_TIMEOUT: Duration = Duration::from_secs(90); // first start on a cold disk, antivirus scanning, ...
 const STOP_GRACE: Duration = Duration::from_secs(6);
+const TAIL_LINES: usize = 40; // the engine's last stderr lines, shown behind "Details"
 
 static T0: OnceLock<Instant> = OnceLock::new();
 static LOG: OnceLock<Mutex<File>> = OnceLock::new();
 static ENGINE_LOG: OnceLock<Mutex<File>> = OnceLock::new();
+static LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 fn ms() -> u128 {
     T0.get().map(|t| t.elapsed().as_millis()).unwrap_or(0)
@@ -52,25 +61,40 @@ fn engine_log(line: &str) {
     }
 }
 
+/// What the start page shows. `phase`: "starting", "running" or "failed".
+#[derive(Clone, Serialize)]
+struct Status {
+    phase: &'static str,
+    message: String,
+    detail: String,
+}
+
 #[derive(Default)]
 struct Engine {
     child: Option<Child>,
     stdin: Option<ChildStdin>, // held open for the engine's life; closing it tells the engine to stop
-    stderr_tail: Arc<Mutex<Vec<String>>>,
 }
 
 struct State {
     engine: Mutex<Engine>,
     port: AtomicU16,
     quitting: AtomicBool,
+    starting: AtomicBool,
+    generation: AtomicU64, // one per engine start: a watcher of an older engine stays quiet
+    windows: AtomicU64,    // UI windows get fresh labels: ui-1, ui-2, ...
+    current: Mutex<String>, // label of the window the user sees
     start_page: Mutex<Option<Url>>,
+    status: Mutex<Status>,
 }
 
 /// The engine is a PyInstaller folder shipped inside the app (`engine/resink-catalog-engine`).
-fn engine_command(engine_dir: &Path) -> Result<Command, String> {
+fn engine_command(engine_dir: &Path) -> Result<Command, Failure> {
     let exe = engine_dir.join(if cfg!(windows) { "resink-catalog-engine.exe" } else { "resink-catalog-engine" });
     if !exe.is_file() {
-        return Err(format!("The catalog engine is missing from {}. Reinstall Resink Catalog.", engine_dir.display()));
+        return Err(Failure::new(
+            "Resink Catalog is incomplete: its engine is missing. Install the app again.",
+            format!("not found: {}", exe.display()),
+        ));
     }
     let mut cmd = Command::new(exe);
     // --exit-with-parent: the engine stops when its stdin closes, which happens however the app ends (quit, crash,
@@ -88,12 +112,37 @@ fn engine_command(engine_dir: &Path) -> Result<Command, String> {
     Ok(cmd)
 }
 
+/// A plain message for the window, and what is behind "Details".
+struct Failure {
+    message: String,
+    detail: String,
+}
+
+impl Failure {
+    fn new(message: impl Into<String>, detail: impl Into<String>) -> Self {
+        Failure { message: message.into(), detail: detail.into() }
+    }
+}
+
 /// `resink-catalog <version> listening on http://127.0.0.1:<port>/#token=<token>`
 fn parse_listen_line(line: &str) -> Option<(u16, String)> {
     let rest = &line[line.find("http://127.0.0.1:")? + "http://127.0.0.1:".len()..];
     let (port, rest) = rest.split_once('/')?;
     let token = rest.strip_prefix("#token=")?.split_whitespace().next()?;
     Some((port.parse().ok()?, token.to_string()))
+}
+
+/// The engine says why it stopped on its last `error: ...` line (the CLI's own messages, e.g. "the catalog is being
+/// restored"). That sentence is plain enough to show; a traceback is not, and stays behind "Details".
+fn plain_reason(tail: &str) -> Option<String> {
+    let line = tail.lines().rev().find(|l| l.starts_with("error: "))?;
+    let reason = line.trim_start_matches("error: ").trim().trim_end_matches('.');
+    if reason.is_empty() {
+        return None;
+    }
+    let mut c = reason.chars();
+    let first = c.next()?.to_uppercase().collect::<String>();
+    Some(format!("{first}{}.", c.as_str()))
 }
 
 fn healthy(port: u16) -> bool {
@@ -108,22 +157,87 @@ fn healthy(port: u16) -> bool {
     matches!(s.read(&mut buf), Ok(n) if n >= 12 && &buf[..12] == b"HTTP/1.1 200")
 }
 
-fn show_error(app: &AppHandle, msg: &str) {
-    log(&format!("error shown: {}", msg.lines().next().unwrap_or("")));
+fn set_status(app: &AppHandle, phase: &'static str, message: &str, detail: &str) {
+    *app.state::<State>().status.lock().unwrap() =
+        Status { phase, message: message.to_string(), detail: detail.to_string() };
+}
+
+fn current_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    let label = app.state::<State>().current.lock().unwrap().clone();
+    app.get_webview_window(&label)
+}
+
+/// The start page with the error; a UI window is sent back to it.
+fn show_failure(app: &AppHandle, f: &Failure) {
+    log(&format!("error shown: {}", f.message));
+    let mut detail = f.detail.clone();
+    if let Some(dir) = LOG_DIR.get() {
+        detail.push_str(&format!("\n\nLogs: {}", dir.display()));
+    }
+    set_status(app, "failed", &f.message, detail.trim_start());
     let state = app.state::<State>();
-    let Some(mut url) = state.start_page.lock().unwrap().clone() else { return };
-    url.query_pairs_mut().clear().append_pair("error", msg);
-    if let Some(w) = app.get_webview_window("ui").or_else(|| app.get_webview_window("main")) {
-        let _ = w.navigate(url);
+    state.starting.store(false, Ordering::SeqCst);
+    let Some(url) = state.start_page.lock().unwrap().clone() else { return };
+    if let Some(w) = current_window(app) {
+        if w.url().map(|u| u.host_str() == Some("127.0.0.1")).unwrap_or(false) {
+            let _ = w.navigate(url);
+        }
         let _ = w.show();
     }
 }
 
-fn start_engine(app: AppHandle) -> Result<(), String> {
+/// Stop the running engine, if any: close its stdin (it then stops gracefully), kill it after STOP_GRACE.
+fn stop_child(state: &State) {
+    let (stdin, child) = {
+        let mut e = state.engine.lock().unwrap();
+        (e.stdin.take(), e.child.take())
+    };
+    drop(stdin);
+    let Some(mut child) = child else { return };
+    let t = Instant::now();
+    while t.elapsed() < STOP_GRACE {
+        if let Ok(Some(s)) = child.try_wait() {
+            log(&format!("engine stopped ({s}) {} ms after the stop request", t.elapsed().as_millis()));
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    log("engine did not stop in time: killed");
+}
+
+/// Start (or restart) the engine in the background; the start page follows through `engine_status`.
+fn begin_start(app: &AppHandle) {
     let state = app.state::<State>();
-    let engine_dir = app.path().resolve("engine", BaseDirectory::Resource).map_err(|e| e.to_string())?;
+    if state.quitting.load(Ordering::SeqCst) || state.starting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    set_status(app, "starting", "", "");
+    let app = app.clone();
+    thread::spawn(move || {
+        stop_child(&app.state::<State>()); // a restart: the old engine, if it still runs, goes first
+        match start_engine(&app, generation) {
+            Ok(()) => {
+                let st = app.state::<State>();
+                st.starting.store(false, Ordering::SeqCst);
+                set_status(&app, "running", "", "");
+            }
+            Err(f) => show_failure(&app, &f),
+        }
+    });
+}
+
+fn start_engine(app: &AppHandle, generation: u64) -> Result<(), Failure> {
+    let state = app.state::<State>();
+    let engine_dir = app
+        .path()
+        .resolve("engine", BaseDirectory::Resource)
+        .map_err(|e| Failure::new("Resink Catalog could not find its engine.", e.to_string()))?;
     let mut cmd = engine_command(&engine_dir)?;
-    let mut child = cmd.spawn().map_err(|e| format!("Could not start the catalog engine: {e}"))?;
+    let mut child =
+        cmd.spawn().map_err(|e| Failure::new("The catalog engine could not be started.", e.to_string()))?;
     log(&format!("engine spawned pid {}", child.id()));
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
@@ -136,8 +250,8 @@ fn start_engine(app: AppHandle) -> Result<(), String> {
                 let mut t = tail.lock().unwrap();
                 t.push(line);
                 let n = t.len();
-                if n > 20 {
-                    t.drain(..n - 20);
+                if n > TAIL_LINES {
+                    t.drain(..n - TAIL_LINES);
                 }
             }
         });
@@ -155,12 +269,18 @@ fn start_engine(app: AppHandle) -> Result<(), String> {
     {
         let mut e = state.engine.lock().unwrap();
         e.stdin = child.stdin.take();
-        e.stderr_tail = tail.clone();
         e.child = Some(child);
     }
-    let why = |prefix: &str| {
-        let t = tail.lock().unwrap().join("\n");
-        if t.is_empty() { prefix.to_string() } else { format!("{prefix}\n\n{t}") }
+    let tail_text = {
+        let tail = tail.clone();
+        move || tail.lock().unwrap().join("\n")
+    };
+    let exit_status = |state: &State| -> String {
+        let mut e = state.engine.lock().unwrap();
+        match e.child.as_mut().map(|c| c.try_wait()) {
+            Some(Ok(Some(s))) => format!("The engine exited ({s})."),
+            _ => String::new(),
+        }
     };
     let deadline = Instant::now() + START_TIMEOUT;
     let first = loop {
@@ -168,22 +288,30 @@ fn start_engine(app: AppHandle) -> Result<(), String> {
             Ok(line) => break line,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 thread::sleep(Duration::from_millis(300)); // let stderr arrive
-                return Err(why("The catalog engine stopped while starting."));
+                let t = tail_text();
+                let message = match plain_reason(&t) {
+                    Some(r) => format!("The catalog engine could not start: {r}"),
+                    None => "The catalog engine could not start.".to_string(),
+                };
+                return Err(Failure::new(message, format!("{}\n\n{t}", exit_status(&state))));
             }
             Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() > deadline => {
-                return Err(why("The catalog engine did not start in time."));
+                return Err(Failure::new(
+                    format!("The catalog engine did not start within {} seconds.", START_TIMEOUT.as_secs()),
+                    tail_text(),
+                ));
             }
             Err(_) => {}
         }
     };
     let Some((port, token)) = parse_listen_line(&first) else {
-        return Err(why("The catalog engine printed something unexpected while starting."));
+        return Err(Failure::new("The catalog engine started, but not as this app expects.", tail_text()));
     };
     state.port.store(port, Ordering::SeqCst);
     log(&format!("engine listening on port {port}"));
     while !healthy(port) {
         if Instant::now() > deadline {
-            return Err(why("The catalog engine does not answer."));
+            return Err(Failure::new("The catalog engine started, but does not answer.", tail_text()));
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -191,13 +319,13 @@ fn start_engine(app: AppHandle) -> Result<(), String> {
     if state.quitting.load(Ordering::SeqCst) {
         return Ok(());
     }
-    open_ui_window(&app, port, &token)?;
+    open_ui_window(app, port, &token)?;
     // watch for the engine dying under us
     let app2 = app.clone();
     thread::spawn(move || loop {
         thread::sleep(Duration::from_millis(500));
         let st = app2.state::<State>();
-        if st.quitting.load(Ordering::SeqCst) {
+        if st.quitting.load(Ordering::SeqCst) || st.generation.load(Ordering::SeqCst) != generation {
             return;
         }
         let status = {
@@ -209,11 +337,12 @@ fn start_engine(app: AppHandle) -> Result<(), String> {
         };
         if let Some(s) = status {
             log(&format!("engine exited unexpectedly: {s}"));
-            show_error(
+            thread::sleep(Duration::from_millis(300)); // let stderr arrive
+            show_failure(
                 &app2,
-                &format!(
-                    "The catalog engine stopped unexpectedly ({s}). Your data stays on disk; \
-                     close this window and open Resink Catalog again."
+                &Failure::new(
+                    "The catalog engine stopped unexpectedly. Your data is safe on disk.",
+                    format!("The engine exited ({s}).\n\n{}", tail_text()),
                 ),
             );
             return;
@@ -235,23 +364,27 @@ fn allowed_navigation(app: &AppHandle, url: &Url) -> bool {
     own || engine
 }
 
-/// The UI window replaces the start window once the engine answers. Its initialization script runs before the page's
-/// own scripts on every load, and only hands the token to the engine's origin.
-fn open_ui_window(app: &AppHandle, port: u16, token: &str) -> Result<(), String> {
+/// A UI window replaces the current one (the start window, or the UI window of an engine that was restarted). Its
+/// initialization script runs before the page's own scripts on every load, and only hands the token to the engine's
+/// origin.
+fn open_ui_window(app: &AppHandle, port: u16, token: &str) -> Result<(), Failure> {
     if token.is_empty() || !token.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-        return Err("The catalog engine printed an access token this app does not understand.".into());
+        return Err(Failure::new("The catalog engine started, but not as this app expects.", "unexpected token"));
     }
     let origin = format!("http://127.0.0.1:{port}");
     let script = format!(
         "if (location.origin === '{origin}') {{ try {{ sessionStorage.setItem('rc_token', '{token}'); }} catch (e) {{}} }}"
     );
-    let start = app.get_webview_window("main");
-    let (pos, size) = match &start {
+    let prev = current_window(app);
+    let (pos, size) = match &prev {
         Some(w) => (w.outer_position().ok(), w.inner_size().ok().zip(w.scale_factor().ok())),
         None => (None, None),
     };
+    let state = app.state::<State>();
+    let label = format!("ui-{}", state.windows.fetch_add(1, Ordering::SeqCst) + 1);
     let nav = app.clone();
-    let mut b = WebviewWindowBuilder::new(app, "ui", WebviewUrl::External(Url::parse(&format!("{origin}/")).unwrap()))
+    let url = Url::parse(&format!("{origin}/")).unwrap();
+    let mut b = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
         .title("Resink Catalog")
         .min_inner_size(720.0, 480.0)
         .initialization_script(&script)
@@ -268,32 +401,25 @@ fn open_ui_window(app: &AppHandle, port: u16, token: &str) -> Result<(), String>
     if let Some(p) = pos {
         b = b.position(p.x as f64, p.y as f64);
     }
-    b.build().map_err(|e| e.to_string())?;
-    if let Some(w) = start {
-        let _ = w.destroy(); // the start window is not needed any more; an error later reopens the start page in "ui"
+    b.build().map_err(|e| Failure::new("Resink Catalog could not open its window.", e.to_string()))?;
+    *state.current.lock().unwrap() = label;
+    if let Some(w) = prev {
+        let _ = w.destroy();
     }
     Ok(())
 }
 
-fn stop_engine(app: &AppHandle) {
-    let state = app.state::<State>();
-    if state.quitting.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let mut e = state.engine.lock().unwrap();
-    drop(e.stdin.take()); // end of file on the engine's stdin: it shuts down gracefully
-    let Some(mut child) = e.child.take() else { return };
-    let t = Instant::now();
-    while t.elapsed() < STOP_GRACE {
-        if let Ok(Some(s)) = child.try_wait() {
-            log(&format!("engine stopped ({s}) {} ms after quit", t.elapsed().as_millis()));
-            return;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    log("engine did not stop in time: killed");
+/// The start page asks what to show.
+#[tauri::command]
+fn engine_status(state: tauri::State<'_, State>) -> Status {
+    state.status.lock().unwrap().clone()
+}
+
+/// "Restart engine" on the start page.
+#[tauri::command]
+fn restart_engine(app: AppHandle) {
+    log("restart requested");
+    begin_start(&app);
 }
 
 fn open_logs(app: &AppHandle) -> Result<PathBuf, String> {
@@ -302,6 +428,7 @@ fn open_logs(app: &AppHandle) -> Result<PathBuf, String> {
     let open = |n: &str| OpenOptions::new().create(true).append(true).open(dir.join(n));
     let _ = LOG.set(Mutex::new(open("desktop.log").map_err(|e| e.to_string())?));
     let _ = ENGINE_LOG.set(Mutex::new(open("engine.log").map_err(|e| e.to_string())?));
+    let _ = LOG_DIR.set(dir.clone());
     Ok(dir)
 }
 
@@ -311,7 +438,7 @@ fn main() {
         // first plugin, so a second instance is detected before anything else starts (plugin docs)
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             log("second instance started: focusing the existing window");
-            if let Some(w) = app.get_webview_window("ui").or_else(|| app.get_webview_window("main")) {
+            if let Some(w) = current_window(app) {
                 let _ = w.unminimize();
                 let _ = w.show();
                 let _ = w.set_focus();
@@ -321,28 +448,32 @@ fn main() {
             engine: Mutex::new(Engine::default()),
             port: AtomicU16::new(0),
             quitting: AtomicBool::new(false),
+            starting: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            windows: AtomicU64::new(0),
+            current: Mutex::new("start".into()),
             start_page: Mutex::new(None),
+            status: Mutex::new(Status { phase: "starting", message: String::new(), detail: String::new() }),
         })
+        .invoke_handler(tauri::generate_handler![engine_status, restart_engine])
         .setup(|app| {
             let dir = open_logs(app.handle())?;
             log(&format!("shell {} starting, logs in {}", app.package_info().version, dir.display()));
-            let handle = app.handle().clone();
+            // the engine first: its start (about 1.5 s) overlaps the webview's set-up
+            begin_start(app.handle());
             let nav = app.handle().clone();
-            // the start window: "Starting…", or a readable error; only our own page and the engine are allowed
-            let w = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+            // the start window: "Starting…", or a plain error; only our own page and the engine are allowed
+            let w = WebviewWindowBuilder::new(app, "start", WebviewUrl::App("index.html".into()))
                 .title("Resink Catalog")
                 .inner_size(1280.0, 860.0)
                 .min_inner_size(720.0, 480.0)
                 .on_navigation(move |url| allowed_navigation(&nav, url))
                 .build()?;
-            *handle.state::<State>().start_page.lock().unwrap() = w.url().ok().map(|mut u| {
+            log("start window created");
+            *app.state::<State>().start_page.lock().unwrap() = w.url().ok().map(|mut u| {
+                u.set_query(None);
                 u.set_fragment(None);
                 u
-            });
-            thread::spawn(move || {
-                if let Err(msg) = start_engine(handle.clone()) {
-                    show_error(&handle, &msg);
-                }
             });
             Ok(())
         })
@@ -350,7 +481,10 @@ fn main() {
         .expect("error while building the application");
     app.run(|handle, event| {
         if let RunEvent::Exit = event {
-            stop_engine(handle);
+            let state = handle.state::<State>();
+            if !state.quitting.swap(true, Ordering::SeqCst) {
+                stop_child(&state);
+            }
             log("shell exit");
         }
     });
@@ -358,11 +492,19 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_listen_line;
+    use super::{parse_listen_line, plain_reason};
+
     #[test]
     fn parses_the_listen_line() {
         let l = "resink-catalog 0.0.3 listening on http://127.0.0.1:41234/#token=abc_DEF-123";
         assert_eq!(parse_listen_line(l), Some((41234, "abc_DEF-123".to_string())));
         assert_eq!(parse_listen_line("warning: something"), None);
+    }
+
+    #[test]
+    fn a_cli_error_line_is_the_plain_reason() {
+        let t = "Traceback (most recent call last):\n  ...\nerror: the catalog is being restored; try again when it is done";
+        assert_eq!(plain_reason(t).as_deref(), Some("The catalog is being restored; try again when it is done."));
+        assert_eq!(plain_reason("Traceback ...\nValueError: x"), None);
     }
 }
