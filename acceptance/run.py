@@ -484,8 +484,12 @@ def grade_files(stage: str, exports: Path, snap: dict, notes: dict, repro_of: di
             cols = {c: s for c, s in stats[kind].items()}
             if not cols:
                 continue
-            # a note that a Total row was left out names the columns it checked; it is no warning about them
-            noted = [x for x in tnotes if any(c in x for c in cols) and not x.startswith("the last row, labelled")]
+            # notes that a Total row or title lines were left out name the columns they checked; no warning about them
+            noted = [
+                x
+                for x in tnotes
+                if any(c in x for c in cols) and not x.startswith(("the last row, labelled", "the header is line"))
+            ]
             wrong = {c: s for c, s in cols.items() if s["wrong"] or s["missing"]}
             text = {c: s for c, s in cols.items() if s["text"] and c not in wrong}
             if wrong:

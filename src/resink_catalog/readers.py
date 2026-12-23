@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+import csv
 import decimal
 import hashlib
 import re
@@ -217,6 +218,13 @@ def read_csv_notes(
             utf8.write_text(content, encoding="utf-8", newline="")
             return _duck_csv(utf8, sample_size=-1, ignore_errors=False)
 
+        text, header = _title_lines(text, notes, decisions)
+        if header:  # the header row was found below title lines: it is the header, whatever the sniffer thinks
+
+            def parse(content: str) -> pa.Table:
+                utf8.write_text(content, encoding="utf-8", newline="")
+                return duckdb.read_csv(str(utf8), sample_size=-1, ignore_errors=False, header=True).to_arrow_table()
+
         try:
             table = parse(text)
         except duckdb.Error as e:
@@ -291,6 +299,102 @@ def _keep_offsets(table: pa.Table, utf8: Path, notes: list[str]) -> pa.Table:
             "which an Iceberg timestamp cannot keep; stored as text, exactly as in the file"
         )
     return table
+
+
+# ------------------------------------------------------------------ title lines above the table
+
+LOOK_LINES = 30  # the first lines looked at for title lines and the header
+DATE_TEXT = re.compile(r"^\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}([ T].*)?$")
+
+
+def _typed(v: str) -> bool:
+    """A cell that a header never is: a number, number-like text or a date."""
+    return _number(v) is not None or bool(DATE_TEXT.match(v.strip()))
+
+
+def _cells(line: str, sep: str) -> list[str] | None:
+    try:
+        rows = list(csv.reader([line.rstrip("\r\n")], delimiter=sep))
+    except csv.Error:
+        return None
+    return rows[0] if len(rows) == 1 else []
+
+
+def _title_lines(text: str, notes: list[str], decisions) -> tuple[str, bool]:
+    """A report saved from a spreadsheet often has title lines above its table (`Stock count - 31 Oct 2026,,,`).
+    A later row is taken as the header only when every line above it is clearly not data (empty, or a single filled
+    cell, or at most a quarter of the cells filled), it is all distinct text, and the rows below it have its width
+    and, in at least one column, values a header never has (numbers or dates). The skipped lines are quoted in a
+    note. When the rows below are text only, so that the first line could be the header as well, the file asks.
+    A file whose first line is its header is read as before. Returns the text from the header on, and whether a
+    header was found this way."""
+    lines = text.splitlines(keepends=True)[:LOOK_LINES]
+    if len(lines) < 3 or any('"' in line and line.count('"') % 2 for line in lines):  # a value over several lines
+        return text, False
+    best = None
+    for sep in ",;\t|":
+        rows = [_cells(line, sep) for line in lines]
+        if any(r is None for r in rows):
+            continue
+        widths = [len(r) for r in rows if any(c.strip() for c in r)]
+        width = max(set(widths), key=widths.count) if widths else 0
+        if width >= 2 and widths.count(width) * 5 >= len(widths) * 4 and (best is None or width > best[1]):
+            best = sep, width, rows
+    if best is None:
+        return text, False
+    sep, width, rows = best
+
+    def filled(r: list[str]) -> int:
+        return sum(1 for c in r if c.strip())
+
+    top = 0
+    while top < len(rows) and (filled(rows[top]) <= 1 or filled(rows[top]) * 4 <= width):
+        top += 1
+    if top == 0 or top >= len(rows) - 1 or not any(filled(r) for r in rows[:top]):
+        return text, False  # no title line (only empty lines are left to the reader, as before)
+    head = rows[top]
+    names = [c.strip() for c in head]
+    if len(head) != width or not all(names) or len(set(names)) != len(names) or any(_typed(n) for n in names):
+        return text, False
+    below = [r for r in rows[top + 1 :] if filled(r)]
+    if not below or any(len(r) != width for r in below):
+        return text, False
+    data = below[:-1] if TOTAL_LABEL.match(next((c.strip() for c in below[-1] if c.strip()), "")) else below
+    proof = [
+        names[i]
+        for i in range(width)
+        if any(r[i].strip() for r in data) and all(_typed(r[i]) for r in data if r[i].strip())
+    ]
+    skipped = [line.rstrip("\r\n").rstrip(sep).strip() for line in lines[:top]]
+    shown = "; ".join(repr(t) for t in skipped if t)
+    if not proof:
+        answer = decisions.answers.get(("header", ""))
+        if answer is None:
+            if not decisions.ask:
+                return text, False
+            raise NeedsAnswer(
+                {
+                    "kind": "header",
+                    "column": None,
+                    "text": f"The file starts with {top} lines that look like a title ({shown}), then a row that "
+                    f"could be the header (line {top + 1}: {', '.join(names[:6])}). The rows below are text only, so "
+                    "nothing shows which row is the header. Which is it?",
+                    "examples": [line.rstrip("\r\n") for line in lines[: top + 2]],
+                    "choices": [
+                        {"id": "below", "label": f"line {top + 1} is the header: leave out the lines above it"},
+                        {"id": "first", "label": "line 1 is the header: read the file as it is"},
+                    ],
+                    "recommended": None,
+                    "why": "the rows below have no numbers or dates that a header never has",
+                }
+            )
+        if answer != "below":
+            return text, False
+        why = "as you answered"
+    else:
+        why = f"the rows below it fit its {width} columns and hold numbers or dates in {', '.join(proof[:3])}"
+    notes.append(f"the header is line {top + 1} ({why}); the {top} lines above it were left out: {shown}")
+    return "".join(text.splitlines(keepends=True)[top:]), True
 
 
 # ------------------------------------------------------------------ a Total row at the end of a report
