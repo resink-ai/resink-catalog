@@ -51,6 +51,7 @@ class Decisions:
     answers: dict = dc_field(default_factory=dict)
     siblings: Callable[[], list[Path]] = lambda: []
     ask: bool = True
+    used: dict = dc_field(default_factory=dict)  # filled while reading: {column: how its date order was decided}
 
 
 def is_sqlite_file(path: Path) -> bool:
@@ -430,39 +431,44 @@ def _settle_dates(table: pa.Table, utf8: Path, path: Path, notes: list[str], dec
 
     for c, (own, proof, sep, values) in found.items():
         answer = decisions.answers.get(("date_order", c))
-        others = [(f"column {o}", f[0], f[1]) for o, f in every.items() if o != c and f[0] and f[2] == sep]
         proofs: list[tuple[str, str, str]] = []
-        if own:
-            proofs.append(("this column", own, proof))
-            if answer in (DAY_FIRST, MONTH_FIRST):
-                proofs.append(("your earlier answer", answer, f"{values[0]}"))
-            proofs += others
-        elif answer:
-            proofs.append(("your earlier answer", answer, values[0]))
+        if answer == AS_TEXT:  # the user's choice for the export holds, also when this file proves an order
+            decided, basis = AS_TEXT, {"basis": "answer"}
+        elif own:  # a column's own values decide it; other columns and files are evidence only without that
+            decided, basis = own, {"basis": "own", "shown": proof}
+        elif answer in (DAY_FIRST, MONTH_FIRST):
+            decided, basis = answer, {"basis": "answer"}
         else:
             sib = [(name, f[c][0], f[c][1]) for name, f in siblings() if c in f and f[c][0]]
+            others = [(f"column {o}", f[0], f[1]) for o, f in every.items() if o != c and f[0] and f[2] == sep]
             proofs = sib or others
-        orders = {o for _, o, _ in proofs}
-        if answer == AS_TEXT and len(orders) <= 1 and not own:
-            decided = AS_TEXT
-        elif len(orders) == 1:
-            decided = orders.pop()
-        elif not decisions.ask:
-            continue  # reading column names only: leave it as DuckDB read it
-        else:
-            raise NeedsAnswer(_date_question(c, values, sep, proofs if len(orders) > 1 else None))
+            orders = {o for _, o, _ in proofs}
+            if len(orders) == 1:
+                decided = orders.pop()
+                basis = {"basis": "file" if sib else "column", "from": proofs[0][0], "shown": proofs[0][2]}
+            elif not decisions.ask:
+                continue  # reading column names only: leave it as DuckDB read it
+            else:
+                raise NeedsAnswer(_date_question(c, values, sep, proofs if len(orders) > 1 else None))
+        decisions.used[c] = {"order": decided, **basis}
         i = table.schema.get_field_index(c)
         if decided == AS_TEXT:
             table = table.set_column(i, c, raw.column(c))
-            notes.append(f"column {c}: kept as text, as you chose (day first or month first was not known)")
+            notes.append(
+                f"column {c}: kept as text, as you chose for this export"
+                + (
+                    f", although this file's dates show {'day' if own == DAY_FIRST else 'month'} first ({proof})"
+                    if own
+                    else " (day first or month first was not known)"
+                )
+            )
             continue
         column = raw.column(c).to_pylist()
         parsed = [None if v in (None, "") else _parse_date(v, decided) for v in column]
         kind = table.schema.field(c).type
         table = table.set_column(i, pa.field(c, kind), pa.array(parsed, kind))
         if not own:
-            where, _, shown = proofs[0]
-            how = "as you answered" if where == "your earlier answer" else f"as {where} shows ({shown})"
+            how = "as you answered" if basis["basis"] == "answer" else f"as {basis['from']} shows ({basis['shown']})"
             notes.append(
                 f"column {c}: every date could be read day first or month first ({values[0]}); read "
                 f"{'day' if decided == DAY_FIRST else 'month'} first, {how}"

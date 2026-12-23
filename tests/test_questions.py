@@ -224,6 +224,7 @@ def test_upgrade_from_schema_7(tmp_path, folder):
     with db:
         db.execute("DROP TABLE answers")
         db.execute("ALTER TABLE data_sources DROP COLUMN question")
+        db.execute("ALTER TABLE data_sources DROP COLUMN date_basis")
         db.execute("UPDATE meta SET value = '7' WHERE key = 'schema_version'")
     db.close()
     (folder / "w.csv").write_text(AMBIGUOUS)
@@ -248,3 +249,146 @@ def test_dates_the_text_proves_are_unchanged(catalog, folder):
     assert [(r.outcome, r.notes) for r in results] == [("created", []), ("created", [])]
     assert rows(catalog, "SELECT CAST(min(d) AS VARCHAR) FROM exports.a") == [[str(dt.date(2026, 8, 1))]]
     assert rows(catalog, "SELECT CAST(min(e) AS VARCHAR) FROM exports.b") == [[str(dt.date(2026, 1, 13))]]
+
+
+# ---------------------------------------------------------------- a column's own proof, and answers that change
+
+
+def by_name(results):
+    return {Path(r.path).name: r for r in results}
+
+
+def test_a_column_proving_its_order_next_to_one_proving_the_other_imports(catalog, folder):
+    """Each column's own values decide it; a column that proves nothing itself is never a dead end."""
+    (folder / "two.csv").write_text("A,B\n28/09/2026,09/28/2026\n01/09/2026,09/01/2026\n")
+    catalog.add_folder(folder)
+    [r] = catalog.import_folder(folder)
+    assert (r.outcome, r.question) == ("created", None)
+    assert rows(catalog, 'SELECT CAST("A" AS VARCHAR) FROM exports.two ORDER BY 1') == [
+        ["2026-09-01"],
+        ["2026-09-28"],
+    ]
+
+
+QUESTIONS = {  # files whose import asks; each choice of each question must end the waiting
+    "date ambiguous": {"w.csv": AMBIGUOUS},
+    "date proofs disagree": {
+        "pay_2026-10.csv": "Day,Amount\n05/10/2026,1\n",
+        "pay_2026-08.csv": "Day,Amount\n28/08/2026,1\n",
+        "pay_2026-09.csv": "Day,Amount\n09/15/2026,1\n",
+    },
+    "date columns disagree": {"c.csv": "A,B,C\n05/10/2026,28/09/2026,09/28/2026\n06/10/2026,01/09/2026,09/01/2026\n"},
+}
+
+
+@pytest.mark.parametrize("case", list(QUESTIONS))
+def test_every_choice_of_every_question_ends_the_waiting(tmp_path, case):
+    first = None
+    for n, choice in enumerate(["probe", *range(5)]):
+        home, d = tmp_path / f"h{n}", tmp_path / f"d{n}"
+        d.mkdir()
+        for name, text in QUESTIONS[case].items():
+            (d / name).write_text(text)
+        with Catalog(home) as cat:
+            cat.add_folder(d)
+            waiting = [r for r in cat.import_folder(d) if r.outcome == "waiting"]
+            assert len(waiting) == 1, case
+            q = waiting[0].question
+            if choice == "probe":
+                first = [c["id"] for c in q["choices"]]
+                continue
+            if choice >= len(first):
+                break
+            results = cat.answer(waiting[0].source_id, first[choice])
+            assert [r.outcome for r in results if r.outcome == "waiting"] == [], (case, first[choice])
+            assert cat.questions() == []
+
+
+def test_a_later_file_that_proves_the_other_order_reads_the_earlier_ones_again(catalog, folder):
+    (folder / "pay_2026-09.csv").write_text("Day,Amount\n05/09/2026,1\n")
+    (folder / "pay_2026-10.csv").write_text("Day,Amount\n06/10/2026,2\n")
+    catalog.add_folder(folder)
+    _, oct_ = catalog.import_folder(folder)
+    catalog.answer(oct_.source_id, "month_first")  # wrong: 9 May and 10 June
+    assert rows(catalog, 'SELECT CAST(min("Day") AS VARCHAR) FROM exports.pay') == [["2026-05-09"]]
+    (folder / "pay_2026-11.csv").write_text("Day,Amount\n28/11/2026,3\n")  # proves day first
+    catalog.add_folder(folder)
+    [nov] = catalog.import_folder(folder)
+    assert nov.outcome == "updated"
+    assert any("your earlier answer for this export is replaced" in n for n in nov.notes)
+    assert any("pay_2026-09.csv was read again with column Day day first" in n for n in nov.notes)
+    assert any("pay_2026-10.csv was read again with column Day day first" in n for n in nov.notes)
+    assert rows(catalog, 'SELECT CAST("Day" AS VARCHAR) FROM exports.pay ORDER BY 1') == [
+        ["2026-09-05"],
+        ["2026-10-06"],
+        ["2026-11-28"],
+    ]
+    oct_src = catalog.source(oct_.source_id)
+    assert oct_src["status"] == "imported" and oct_src["date_basis"]["Day"]["basis"] == "file"
+
+
+def test_an_order_taken_from_another_file_and_then_disproved_asks_again(catalog, folder):
+    (folder / "pay_2026-09.csv").write_text("Day,Amount\n28/09/2026,1\n")  # day first
+    (folder / "pay_2026-10.csv").write_text("Day,Amount\n05/10/2026,2\n")  # read day first from September
+    catalog.add_folder(folder)
+    catalog.import_folder(folder)
+    (folder / "pay_2026-11.csv").write_text("Day,Amount\n11/15/2026,3\n")  # month first: the files disagree now
+    catalog.add_folder(folder)
+    catalog.import_folder(folder)
+    [waiting] = catalog.questions()
+    assert Path(waiting["path"]).name == "pay_2026-10.csv"
+    assert "disagrees" in waiting["question"]["text"]
+
+
+def test_changing_an_answer_reads_every_file_that_used_it_again(catalog, folder):
+    (folder / "pay_2026-09.csv").write_text("Day,Amount\n05/09/2026,1\n")
+    (folder / "pay_2026-10.csv").write_text("Day,Amount\n05/10/2026,2\n")
+    catalog.add_folder(folder)
+    first, _ = catalog.import_folder(folder)
+    catalog.answer(first.source_id, "month_first")
+    assert rows(catalog, 'SELECT CAST("Day" AS VARCHAR) FROM exports.pay ORDER BY 1') == [
+        ["2026-05-09"],
+        ["2026-05-10"],
+    ]
+    done = catalog.answer(first.source_id, "day_first")  # the user corrects the answer
+    assert [r.outcome for r in done] == ["updated", "updated"]
+    assert all(any("changed to day first" in n for n in r.notes) for r in done)
+    assert rows(catalog, 'SELECT CAST("Day" AS VARCHAR) FROM exports.pay ORDER BY 1') == [
+        ["2026-09-05"],
+        ["2026-10-05"],
+    ]
+    with pytest.raises(ImportErrorForUser, match="cannot change between text and dates"):
+        catalog.answer(first.source_id, "text")
+
+
+def test_an_answer_the_data_contradicts_is_refused(catalog, folder):
+    (folder / "pay_2026-09.csv").write_text("Day,Amount\n05/09/2026,1\n")
+    (folder / "pay_2026-10.csv").write_text("Day,Amount\n05/10/2026,2\n")
+    catalog.add_folder(folder)
+    _, r = catalog.import_folder(folder)
+    catalog.answer(r.source_id, "month_first")
+    (folder / "pay_2026-11.csv").write_text("Day,Amount\n28/11/2026,3\n")
+    catalog.add_folder(folder)
+    catalog.import_folder(folder)  # October is read day first again, from November
+    with pytest.raises(ImportErrorForUser, match="no date order"):
+        catalog.answer(r.source_id, "month_first")
+
+
+def test_text_chosen_then_a_later_file_proves_an_order_the_column_stays_text(catalog, folder):
+    (folder / "pay_2026-09.csv").write_text("Day,Amount\n05/09/2026,1\n")
+    (folder / "pay_2026-10.csv").write_text("Day,Amount\n05/10/2026,1\n")
+    catalog.add_folder(folder)
+    r, _ = catalog.import_folder(folder)
+    catalog.answer(r.source_id, "text")
+    (folder / "pay_2026-11.csv").write_text("Day,Amount\n28/11/2026,2\n")
+    catalog.add_folder(folder)
+    [nov] = catalog.import_folder(folder)
+    assert nov.outcome == "updated"
+    assert any(
+        "kept as text, as you chose for this export, although this file's dates show day first" in n for n in nov.notes
+    )
+    assert rows(catalog, 'SELECT typeof("Day"), "Day" FROM exports.pay ORDER BY 2') == [
+        ["VARCHAR", "05/09/2026"],
+        ["VARCHAR", "05/10/2026"],
+        ["VARCHAR", "28/11/2026"],
+    ]

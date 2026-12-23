@@ -155,6 +155,9 @@ def build_parser() -> argparse.ArgumentParser:
     an = sub.add_parser("answer", help="answer the question a file waits on; the file is then imported")
     an.add_argument("source", help="the waiting file: its path, or its source id (shown by `questions`)")
     an.add_argument("choice", help="one of the choices the question lists, e.g. day_first")
+    an.add_argument(
+        "--column", help="to change a date order answered earlier for a file that imported: the column (if several)"
+    )
     qs = sub.add_parser("questions", help="list the files that wait for an answer, with their questions")
     rn = sub.add_parser("rename", help="rename a table; the files it came from follow it")
     rn.add_argument("table", help="'name' or 'namespace.name'")
@@ -368,7 +371,7 @@ def run_command(args) -> int:
             if waiting:
                 return WAITING
         elif args.command == "answer":
-            results = cat.answer(_source_id(cat, args.source), args.choice)
+            results = cat.answer(_source_id(cat, args.source), args.choice, args.column)
             lines = _result_lines(results)
             _print(args, [r.as_dict() for r in results], lines)
             if any(r.outcome == "error" for r in results):

@@ -104,6 +104,7 @@ class TableBody(BaseModel):
 
 class AnswerBody(BaseModel):
     choice: str  # one of the question's choice ids
+    column: str | None = None  # to change an earlier date-order answer of an imported file: its column
 
 
 class ScanBody(BaseModel):
@@ -380,7 +381,7 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
     def answer(source_id: int, body: AnswerBody) -> list[dict]:
         """Answer a waiting file's question: the answer is remembered for the file and the later files of its
         export, and the files waiting on it are imported. Returns their import results."""
-        return [r.as_dict() for r in catalog().answer(source_id, body.choice)]
+        return [r.as_dict() for r in catalog().answer(source_id, body.choice, body.column)]
 
     @app.post("/api/v1/roots")
     def add_root(body: RootBody) -> list[dict]:

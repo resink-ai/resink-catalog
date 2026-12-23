@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS data_sources (
     column_types TEXT,
     table_digest TEXT,  -- a SQLite table's data, to tell a changed file from a changed table
     question TEXT,  -- JSON: what the user must answer before this source imports (status 'waiting')
+    date_basis TEXT,  -- JSON: per date column, the order it was read in and what that was based on
     UNIQUE (path, member)
 );
 -- The user's answers to questions about a file. `scope` is the file's folder and name pattern, so an answer also
@@ -175,6 +176,8 @@ def init_db(home: Path) -> Path:
             columns = {r[1] for r in conn.execute("PRAGMA table_info(data_sources)")}
         if "question" not in columns:  # before schema version 8: a source never waited for an answer
             conn.execute("ALTER TABLE data_sources ADD COLUMN question TEXT")
+        if "date_basis" not in columns:
+            conn.execute("ALTER TABLE data_sources ADD COLUMN date_basis TEXT")
         conn.execute(
             "INSERT INTO meta (key, value) VALUES ('schema_version', ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
