@@ -66,6 +66,7 @@ def selfcheck() -> int:
     from pyiceberg.catalog.sql import SqlCatalog
 
     import resink_catalog
+    import resink_catalog.app  # noqa: F401 - the whole server: FastAPI, uvicorn, MCP (and through it cryptography)
 
     t_import = time.perf_counter() - t0
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:  # Windows: SQLite may still hold c.db

@@ -28,11 +28,15 @@ echo "== web UI and wheel"
 wheel=$(ls "$work"/wheel/*.whl)
 mkdir -p "$out/wheel" && rm -f "$out"/wheel/*.whl && cp "$wheel" "$out/wheel/"
 echo "wheel: $(basename "$wheel") $(du -k "$wheel" | cut -f1) KiB"
+# the exact versions of the product's uv.lock, wheels only: an unpinned install picked up a newer cryptography that
+# had to be compiled on the Intel Mac runner, against an OpenSSL that clashed with the one PyInstaller collected
+(cd "$work/src" && uv export -q --frozen --no-dev --no-emit-project --no-hashes -o "$work/requirements.txt")
+pins=(--only-binary :all: -r "$work/requirements.txt")
 
 if [[ " $kinds " == *" pyi "* ]]; then
   echo "== A: PyInstaller onedir"
   uv venv -q -p "$pyver" "$work/pyi-venv"
-  VIRTUAL_ENV="$work/pyi-venv" uv pip install -q "$wheel" "pyinstaller>=6.11"
+  VIRTUAL_ENV="$work/pyi-venv" uv pip install -q "${pins[@]}" "$wheel" "pyinstaller>=6.11"
   t0=$(date +%s)
   # mcp.cli needs the optional typer and is never used by the engine, so it is excluded
   (cd "$work" && "$(venv_bin "$work/pyi-venv")/pyinstaller" --noconfirm --clean --log-level WARN --onedir \
@@ -62,7 +66,7 @@ if [[ " $kinds " == *" pbs "* ]]; then
   if [ $win = 1 ]; then py="$out/engine-pbs/python/python.exe" lib="$out/engine-pbs/python/Lib"
   else py="$out/engine-pbs/python/bin/python3" lib="$out/engine-pbs/python/lib/python${pyver}"; fi
   rm -f "$lib/EXTERNALLY-MANAGED"
-  uv pip install -q --python "$py" "$wheel"
+  uv pip install -q --python "$py" "${pins[@]}" "$wheel"
   cp "$here/desktop_entry.py" "$out/engine-pbs/"
   # trim what a running engine never uses
   rm -rf "$lib"/{test,idlelib,tkinter,turtledemo,ensurepip,lib2to3} "$out"/engine-pbs/python/include \
