@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type Overview } from "./api";
 import { Badge, ErrorNote } from "./components";
-import { bytes, plural } from "./format";
+import { bytes, fileName, plural } from "./format";
 
 const PROBLEM_TONE: Record<string, "bad" | "warn"> = { error: "bad", missing: "bad", clash: "warn", skipped: "warn", dropped: "warn", changed: "warn" };
 
@@ -55,8 +55,8 @@ export function Home({ go }: { go: (to: string) => void }) {
                 <ul>
                   {p.items.map((i) => (
                     <li key={i.id} className="small">
-                      <a href={`/folders?source=${i.id}`} onClick={(e) => { e.preventDefault(); go(`/folders?source=${i.id}`); }} aria-label={`Open ${i.path.split("/").pop()} in Folders`}>
-                        <code>{i.path.split("/").pop()}</code>
+                      <a href={`/folders?source=${i.id}`} onClick={(e) => { e.preventDefault(); go(`/folders?source=${i.id}`); }} aria-label={`Open ${fileName(i.path)} in Folders`}>
+                        <code>{fileName(i.path)}</code>
                       </a>
                       {i.member ? ` (${i.member})` : ""} <span className="muted">{i.why ?? ""}</span>
                     </li>

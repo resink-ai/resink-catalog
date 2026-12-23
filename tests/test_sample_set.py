@@ -116,5 +116,5 @@ def test_hard_cases_import_or_fail_loudly(tmp_path, catalog, capsys):
             print(f"  not imported: {f}: {checked[f]}")
     assert failed == HARD_EXPECTED_ERRORS, checked
     for s in catalog.sources():
-        if s["path"].rsplit("/", 1)[-1] in HARD_EXPECTED_ERRORS:
+        if Path(s["path"]).name in HARD_EXPECTED_ERRORS:
             assert s["status"] == "error" and s["error"], s  # reported with a reason, nothing half-imported

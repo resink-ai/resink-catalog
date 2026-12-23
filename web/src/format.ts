@@ -14,3 +14,8 @@ export function bytes(n: number): string {
 export function plural(n: number, one: string, many = `${one}s`): string {
   return `${n.toLocaleString()} ${n === 1 ? one : many}`;
 }
+
+/** The file's own name from a source path, which is a Windows path (`C:\exports\a.csv`) on Windows. */
+export function fileName(path: string): string {
+  return path.split(/[\\/]/).pop() ?? path;
+}

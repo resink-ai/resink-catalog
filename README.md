@@ -20,13 +20,7 @@ resink-catalog serve                  # http://127.0.0.1:8765, opens the browser
 
 Without Node the git install stops with a message saying so, instead of installing a catalog with no UI. Set `RESINK_CATALOG_NO_UI=1` to install without the UI on purpose (the API, CLI and MCP still work). Once a release is published, `uv tool install resink-catalog` will do.
 
-Python 3.10 or newer; macOS, Windows and Linux. With Docker, publish the port on your own machine only and mount your data:
-
-```bash
-docker run --rm --user "$(id -u):$(id -g)" -p 127.0.0.1:8765:8765 -v "$HOME/.resink-catalog:/data" -v "$HOME/exports:/exports:ro" ghcr.io/resink-ai/resink-catalog
-```
-
-`--user` makes the container run as you, so it can write to the directory you mount (without it the process is uid 10001 and only a Docker named volume works). The access link is on the first line of the log (`docker logs`). Inside the container the process listens on the container's interface (the image sets `RESINK_CATALOG_IN_CONTAINER=1`); the token and the `Host` check still apply, and the `127.0.0.1:` in the command keeps the port off your network. Do not publish it as `-p 8765:8765`.
+Python 3.10 or newer; macOS, Windows and Linux.
 
 ## Run from a source checkout
 

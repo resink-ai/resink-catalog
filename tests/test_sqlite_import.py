@@ -3,6 +3,7 @@ values fit and every change reported, views and skipped files listed with a reas
 
 import sqlite3
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -174,7 +175,7 @@ def test_add_folder_names_a_namespace_for_each_database_and_reports_what_it_skip
     (root / "plain.csv").parent.mkdir(exist_ok=True)
     (root / "plain.csv").write_text("a,b\n1,2\n")
     report = catalog.add_folder_report(root)
-    by = {(s["path"].split("data/")[1], s["member"]): s for s in report["sources"]}
+    by = {(Path(s["path"]).relative_to(root).as_posix(), s["member"]): s for s in report["sources"]}
     assert by[("pagila.sqlite", "actor")]["target_table"] == "pagila.actor"
     assert by[("sub/chinook.db", "actor")]["target_table"] == "chinook.actor"  # not pagila.actor_2
     assert by[("sub/chinook.db", "track")]["target_table"] == "chinook.track"

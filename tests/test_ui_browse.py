@@ -1,5 +1,7 @@
 """The UI's tree (one call: namespaces, tables, columns, tags, notes) and a table's Details."""
 
+from pathlib import Path
+
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
@@ -49,7 +51,7 @@ def test_details_say_where_a_table_lives_and_what_it_came_from(home, tmp_path):
     det = api.get("/api/v1/tables/exports.sales").json()["details"]
     assert det["namespace"] == "exports" and det["table"] == "sales"
     assert det["data_files"] == 1 and det["size_bytes"] > 0
-    assert det["location"].startswith("file:") or det["location"].startswith("/")
+    assert det["location"].startswith("file:") or Path(det["location"]).is_absolute()  # a drive path on Windows
     assert "PARQUET" in det["format"] and det["format"].startswith("Iceberg v")
     assert det["created_ms"] > 0 and det["last_import"]
     (src,) = det["sources"]

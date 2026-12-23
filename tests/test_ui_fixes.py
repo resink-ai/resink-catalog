@@ -6,6 +6,7 @@ import sqlite3
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import httpx2
@@ -151,7 +152,7 @@ def test_sources_say_which_files_changed_since_the_import(home, tmp_path):
     later = time.time() + 3600
     os.utime(d / "b.csv", (later, later))
     api = TestClient(create_app("t0k", home), base_url="http://127.0.0.1:8765", headers=H)
-    by = {s["path"].rsplit("/", 1)[1]: s for s in api.get("/api/v1/sources").json()}
+    by = {Path(s["path"]).name: s for s in api.get("/api/v1/sources").json()}
     assert by["a.csv"]["changed_since_import"] is False and by["b.csv"]["changed_since_import"] is True
     ov = api.get("/api/v1/overview").json()
     item = next(p for p in ov["problems"] if p["kind"] == "changed")["items"][0]

@@ -1,8 +1,17 @@
 import { execFileSync } from "node:child_process";
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 const LINK = "/#token=e2e-token"; // what `serve` prints
 const EXPORTS = "/tmp/resink-e2e/exports";
+
+/** On the Tables page: expand the namespace in the tree (if it is not already) and open the table. */
+async function openTable(page: Page, namespace: string, table: string) {
+  const tree = page.getByRole("tree", { name: "Namespaces" });
+  const ns = tree.getByRole("button", { name: new RegExp(`^${namespace}, `) });
+  if ((await ns.getAttribute("aria-expanded")) !== "true") await ns.click();
+  await tree.getByRole("link", { name: table, exact: true }).click();
+  await expect(page.getByRole("heading", { name: new RegExp(`${namespace}\\.${table}`) })).toBeVisible();
+}
 
 test("a folder of exports becomes tables you can inspect and query, in both themes", async ({ page }) => {
   // the API needs the token; it travels in the link's fragment, is removed from the address bar, and is never a cookie
@@ -21,8 +30,9 @@ test("a folder of exports becomes tables you can inspect and query, in both them
   await nav.getByRole("link", { name: "Folders" }).click();
   await page.getByLabel("Folder on this computer").fill(EXPORTS);
   await page.getByRole("button", { name: "Propose" }).click();
-  await expect(page.getByRole("status")).toContainText("50 files proposed");
-  await expect(page.getByRole("row")).toHaveCount(51); // header + 50 files
+  await expect(page.getByRole("status")).toContainText("50 files proposed, 1 skipped");
+  await expect(page.getByRole("row")).toHaveCount(52); // header + 50 files + the sample set's _expected.json
+  await expect(page.getByRole("row", { name: /_expected\.json/ })).toContainText("skipped");
   await nav.getByRole("link", { name: "Tables" }).click();
   await expect(page.getByText("No tables yet")).toBeVisible();
 
@@ -45,7 +55,7 @@ test("a folder of exports becomes tables you can inspect and query, in both them
 
   // L2.1 schema, sample rows, snapshot history
   await nav.getByRole("link", { name: "Tables" }).click();
-  await page.getByRole("link", { name: /exports\.thousands_a/ }).click();
+  await openTable(page, "exports", "thousands_a");
   await expect(page.getByRole("cell", { name: "string" }).first()).toBeVisible();
   await expect(page.getByText("ready to push")).toBeVisible();
   await page.getByRole("tab", { name: "Sample rows" }).click();
@@ -66,7 +76,7 @@ test("a folder of exports becomes tables you can inspect and query, in both them
   // L3: an AI writes a tag and a note through the real MCP stdio server; the UI shows them marked ai
   execFileSync("uv", ["run", "python", "tests/mcp_seed.py", "/tmp/resink-e2e/home", "exports.thousands_a"], { cwd: ".." });
   await nav.getByRole("link", { name: "Tables" }).click();
-  await page.getByRole("link", { name: /exports\.thousands_a/ }).click();
+  await openTable(page, "exports", "thousands_a");
   await expect(page.getByRole("list", { name: "Tags" }).locator(".tag.ai").first()).toContainText("finance");
   await page.getByRole("tab", { name: /Notes and tags/ }).click();
   const aiNote = page.locator("li.note.ai", { hasText: "one row per invoice line" });

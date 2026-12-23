@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
+import time
 from contextlib import closing
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
@@ -20,6 +21,8 @@ if TYPE_CHECKING:
 PROFILE_SAMPLE_ROWS = 200_000  # a profile reads at most this many rows of a table
 PROFILE_SECONDS = 20  # and runs at most this long
 PROFILE_MEMORY = "1GB"
+_clock = time.monotonic  # the profile's deadline; tests replace these two to decide when time is up
+_Timer = threading.Timer  # interrupts the query that is running when time is up
 DIFF_MAX_ROWS = 1_000_000  # a row-level comparison of two snapshots reads at most this many rows of each
 DIFF_SAMPLE = 20
 NAME_MAX = 120
@@ -154,7 +157,10 @@ def profile(cat: Catalog, name: str, sample_rows: int = PROFILE_SAMPLE_ROWS, sec
     if data.num_rows > sample_rows:
         data = data.slice(0, sample_rows)
     con = duckdb.connect(config={"enable_external_access": False, "memory_limit": PROFILE_MEMORY, "threads": "2"})
-    timer = threading.Timer(seconds, con.interrupt)
+    deadline = _clock() + seconds
+    # The timer interrupts a running query; an interrupt that lands between two queries is lost, so the deadline is
+    # also checked before each column.
+    timer = _Timer(seconds, con.interrupt)
     timer.start()
     out = {
         "table": f"{ns}.{tbl}",
@@ -167,9 +173,16 @@ def profile(cat: Catalog, name: str, sample_rows: int = PROFILE_SAMPLE_ROWS, sec
         "columns": [],
     }
     try:
-        con.register("t", data)
+        try:
+            con.register("t", data)
+        except duckdb.InterruptException:  # time ran out before the first column
+            out["timed_out"] = True
+            return out
         n = data.num_rows
         for field in data.schema:
+            if _clock() >= deadline:
+                out["timed_out"] = True
+                break
             c = _q(field.name)
             kind = str(field.type)
             entry: dict[str, Any] = {

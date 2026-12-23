@@ -71,7 +71,7 @@ def test_a_drop_shows_on_the_source_and_scan_offers_a_way_out(folder, catalog):
     orders = next(s for s in catalog.sources() if s["target_table"] == "shop.orders")
     assert orders["status"] == "dropped" and "dropped" in orders["error"] and orders["rows"] is None
     report = catalog.scan()
-    assert report["dropped"] == [f"{folder}/orders.csv -> shop.orders"]
+    assert report["dropped"] == [f"{folder / 'orders.csv'} -> shop.orders"]
     assert not any("orders" in p for p in report["unchanged"])  # it is not "unchanged": the table is gone
     assert catalog.import_folder(folder) == []  # nor is it quietly imported again
 
@@ -83,7 +83,7 @@ def test_scan_can_import_the_dropped_files_again_or_forget_them(folder, catalog)
     assert status(catalog)["shop.orders"] == "imported" and catalog.read_table("shop.orders")["id"].tolist() == [10]
     catalog.drop_table("shop.orders")
     report = catalog.scan(dropped="forget")
-    assert report["forgotten"] == [f"{folder}/orders.csv"]
+    assert report["forgotten"] == [str(folder / "orders.csv")]
     assert status(catalog)["shop.orders"] == "forgotten"
     catalog.scan()  # not proposed again, not dropped again
     assert catalog.add_folder(folder) and status(catalog)["shop.orders"] == "forgotten"
@@ -98,7 +98,7 @@ def test_scan_can_import_the_dropped_files_again_or_forget_them(folder, catalog)
 def test_a_table_dropped_behind_our_back_is_found_by_scan(folder, catalog):
     catalog.iceberg.drop_table(("shop", "customers"))  # the Python API, not the catalog's own drop
     report = catalog.scan()
-    assert report["dropped"] == [f"{folder}/customers.csv -> shop.customers"]
+    assert report["dropped"] == [f"{folder / 'customers.csv'} -> shop.customers"]
     assert status(catalog)["shop.customers"] == "dropped"
 
 
@@ -128,7 +128,7 @@ def test_rename_and_drop_through_the_iceberg_rest_catalog_update_the_same_state(
     }
     assert api.delete("/iceberg/v1/namespaces/shop/tables/orders").status_code == 204
     assert {s["target_table"]: s["status"] for s in api.get("/api/v1/sources").json()}["shop.orders"] == "dropped"
-    assert api.post("/api/v1/sources/scan", json={}).json()["dropped"] == [f"{folder}/orders.csv -> shop.orders"]
+    assert api.post("/api/v1/sources/scan", json={}).json()["dropped"] == [f"{folder / 'orders.csv'} -> shop.orders"]
     again = api.post("/api/v1/sources/scan", json={"apply": True, "dropped": "reimport"}).json()
     assert [x["outcome"] for x in again["imported"]] == ["created"]
 
