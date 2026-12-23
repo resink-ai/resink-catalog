@@ -169,6 +169,27 @@ def csv_columns(path: Path) -> list[str]:
     return read_csv_notes(path, decisions=Decisions(ask=False))[0].schema.names
 
 
+# DuckDB errors that are about the file's content; any other (a busy connection, memory) is not the file's fault
+DATA_ERRORS = (
+    duckdb.InvalidInputException,
+    duckdb.ConversionException,
+    duckdb.ParserException,
+    duckdb.OutOfRangeException,
+    duckdb.InvalidTypeException,
+    duckdb.TypeMismatchException,
+)
+
+
+def _duck_csv(path: Path, **options) -> pa.Table:
+    """Read a CSV with a connection of its own: DuckDB's module-level functions share one default connection, and
+    two reads at the same time (two requests of the web UI) would fail with "connection is busy"."""
+    con = duckdb.connect()
+    try:
+        return con.read_csv(str(path), **options).to_arrow_table()
+    finally:
+        con.close()
+
+
 ZERO_OFFSET = re.compile(r"(\+00(:?00)?|Z)\s*$")
 
 
@@ -194,7 +215,7 @@ def read_csv_notes(
 
         def parse(content: str) -> pa.Table:
             utf8.write_text(content, encoding="utf-8", newline="")
-            return duckdb.read_csv(str(utf8), sample_size=-1, ignore_errors=False).to_arrow_table()
+            return _duck_csv(utf8, sample_size=-1, ignore_errors=False)
 
         try:
             table = parse(text)
@@ -204,6 +225,11 @@ def read_csv_notes(
             # with no quote character, where every such sequence is a record separator. With quotes it could be
             # inside a value, so the file is refused rather than imported with altered data.
             msg = str(e).splitlines()[0].replace(str(utf8), path.name)
+            if not isinstance(e, DATA_ERRORS):  # not about the file: never reported as an unreadable CSV
+                raise ReadError(
+                    f"the file could not be read because of an internal error, not a fault in the file ({msg}); "
+                    "import it again"
+                ) from e
             if "\r\r" not in text:
                 raise ReadError(f"not a readable CSV: {msg}") from e
             if '"' in text:
@@ -253,7 +279,7 @@ def _keep_offsets(table: pa.Table, utf8: Path, notes: list[str]) -> pa.Table:
     cols = [f.name for f in table.schema if pa.types.is_timestamp(f.type) and f.type.tz]
     if not cols:
         return table
-    raw = duckdb.read_csv(str(utf8), sample_size=-1, dtype=dict.fromkeys(cols, "VARCHAR")).to_arrow_table()
+    raw = _duck_csv(utf8, sample_size=-1, dtype=dict.fromkeys(cols, "VARCHAR"))
     for name in cols:
         values = [v for v in raw.column(name).to_pylist() if v not in (None, "")]
         if all(ZERO_OFFSET.search(v) for v in values):
@@ -448,11 +474,7 @@ def _slash_columns(table: pa.Table, utf8: Path) -> tuple[dict, set[str], pa.Tabl
     text = [f.name for f in table.schema if pa.types.is_string(f.type) or pa.types.is_large_string(f.type)]
     if not typed and not text:
         return {}, set(), table
-    raw = (
-        duckdb.read_csv(str(utf8), sample_size=-1, dtype=dict.fromkeys(typed, "VARCHAR")).to_arrow_table()
-        if typed
-        else table
-    )
+    raw = _duck_csv(utf8, sample_size=-1, dtype=dict.fromkeys(typed, "VARCHAR")) if typed else table
     found = {}
     for c in [f.name for f in table.schema if f.name in typed or f.name in text]:
         values = [v for v in raw.column(c).to_pylist() if v not in (None, "")]
@@ -475,7 +497,7 @@ def raw_date_columns(path: Path) -> dict[str, tuple[str | None, str | None, str 
         utf8 = Path(tmp) / "data.csv"
         utf8.write_text(text, encoding="utf-8", newline="")
         try:
-            found, _, _ = _slash_columns(duckdb.read_csv(str(utf8), sample_size=-1).to_arrow_table(), utf8)
+            found, _, _ = _slash_columns(_duck_csv(utf8, sample_size=-1), utf8)
         except duckdb.Error:
             return {}
     return {c: f[:3] for c, f in found.items()}
