@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import io
 import json
@@ -1178,12 +1179,15 @@ class Catalog:
             if answer == "none":
                 return _unchecked(name, aligned, f"you answered that {suggested} does not identify a record")
             key = suggested
+        by_day = False
+        if key is None and not suggested:  # no key (bank rows): the unit is a day both files cover
+            key, by_day = _day_column(aligned.schema), True
         if key is None:
             return None
         is_int = pa.types.is_integer(aligned.schema.field(key).type)
 
         def nat(k: str):  # a record key (kept as text in the catalog) as the column's value
-            return int(k) if is_int else k
+            return dt.date.fromisoformat(k) if by_day else int(k) if is_int else k
 
         mine_rec = rp.records(mine, key)
         table_rec: dict = defaultdict(dict)  # key -> {file: rows in the table}
@@ -1202,8 +1206,32 @@ class Catalog:
             if all(states[by_name[f]["id"]]["left_out"][k] == name for f in files) and k not in mine_rec
         ]
         shared = [k for k in mine_rec if k in table_rec or k in left_out_of]
+        covers: dict[str, tuple] = {}  # by day: the first and last day of each file
+        if by_day:
+            mine_rec.pop("None", None)
+            days_of: dict[str, set] = defaultdict(set)
+            for k, files in table_rec.items():
+                for f in files:
+                    days_of[f].add(k)
+            for k, files in left_out_of.items():
+                for f in files:
+                    days_of[f].add(k)
+            days_of.pop(name, None)
+            covers = {f: (min(ds), max(ds)) for f, ds in days_of.items() if ds and f in by_name and ds != {"None"}}
+            shared = []
+            if mine_rec:
+                first, last = min(mine_rec), max(mine_rec)
+                for lo, hi in covers.values():
+                    a, b = max(first, lo), min(last, hi)
+                    day = dt.date.fromisoformat(a) if a <= b else None
+                    while day is not None and day.isoformat() <= b:
+                        shared.append(day.isoformat())
+                        day += dt.timedelta(days=1)
+                shared = sorted(set(shared))
         if not shared and not released:
             return None
+        if by_day and decisions.answers.get(("repeat", key)) == "accounts":
+            return _unchecked(name, aligned, "you answered that the files are different accounts")
         read_cache: dict[str, dict | None] = {}
 
         def copy_in_file(fname: str, k):
@@ -1213,6 +1241,7 @@ class Catalog:
             return None if rows is None else rows.get(k)
 
         winners, why_of, conflicts, lost = {}, {}, [], []
+        equal_days = 0  # by day: overlapping days with rows that are the same in every file
         for k in [*shared, *released]:
             copies: dict[str, list] = {}
             if k in mine_rec:
@@ -1224,6 +1253,14 @@ class Catalog:
                     found = copy_in_file(f, k)
                     if found:
                         copies[f] = found
+            if by_day:  # a file covering the day with no rows on it holds an empty copy: that is a difference too
+                if mine_rec and min(mine_rec) <= k <= max(mine_rec):
+                    copies.setdefault(name, mine_rec.get(k, []))
+                for f, (lo, hi) in covers.items():
+                    if lo <= k <= hi:
+                        copies.setdefault(f, [])
+                if not any(copies.values()):
+                    continue
             if not copies:
                 lost.append(k)
                 continue
@@ -1231,6 +1268,17 @@ class Catalog:
                 winners[k], why_of[k] = next(iter(copies)), "the only copy left"
                 continue
             winner, why = rp.choose(copies, ignore)
+            if winner is None and by_day:
+                last_day = {name: max(mine_rec, default=None)} | {f: c[1] for f, c in covers.items()}
+                if (newer := _halfway(k, copies, last_day)) is not None:
+                    winner, why = newer, HALFWAY
+            if (
+                by_day
+                and winner is not None
+                and why == "identical copies"
+                and sum(bool(v) for v in copies.values()) > 1
+            ):
+                equal_days += 1
             if winner is None:
                 conflicts.append((k, copies, why))
             else:
@@ -1245,7 +1293,7 @@ class Catalog:
                     answer["choice"] = answer["choice"] or "both"
             open_ = [c for c in conflicts if c[0] not in answer["records"]]
             if open_:  # an answer holds only for the records it was asked about
-                raise NeedsAnswer(_repeat_question(name, key, open_))
+                raise NeedsAnswer(_repeat_question(name, key, open_, by_day, accounts=by_day and not equal_days))
             for k, copies, _why in conflicts:
                 if answer["choice"] == "both" or k in settled:
                     both.append(k)
@@ -1295,8 +1343,9 @@ class Catalog:
             shown = ", ".join(str(k) for k in sorted(ks, key=str)[:4]) + (
                 f" and {len(ks) - 4} more" if len(ks) > 4 else ""
             )
+            unit = ("day" if len(ks) == 1 else "days") if by_day else ("record" if len(ks) == 1 else "records")
             plan.notes.append(
-                f"{len(ks)} {'record' if len(ks) == 1 else 'records'} ({key} {shown}) "
+                f"{len(ks)} {unit} ({key} {shown}) "
                 "in more than one file of this export: kept once, "
                 f"the copy in {w} ({why})"
             )
@@ -1304,8 +1353,9 @@ class Catalog:
             shown = ", ".join(str(k) for k in sorted(both)[:4]) + (
                 f" and {len(both) - 4} more" if len(both) > 4 else ""
             )
+            unit = ("day" if len(both) == 1 else "days") if by_day else ("record" if len(both) == 1 else "records")
             plan.notes.append(
-                f"{len(both)} {'record' if len(both) == 1 else 'records'} ({key} {shown}) differ from their copies in "
+                f"{len(both)} {unit} ({key} {shown}) differ from their copies in "
                 "other files of this export: every copy is kept, as you answered"
             )
         if lost:
@@ -1779,25 +1829,74 @@ def _key_question(name: str, col: str, rows, shared: set) -> dict:
     }
 
 
-def _repeat_question(name: str, key: str, conflicts) -> dict:
+def _day_column(schema: pa.Schema) -> str | None:
+    """The date column that tells which days a file covers (a bank statement's booking date)."""
+    dates = [f.name for f in schema if pa.types.is_date(f.type)]
+    named = [c for c in dates if re.search(r"book|date|day", c, re.IGNORECASE)]
+    return (named or dates or [None])[0]
+
+
+HALFWAY = "an older file ends on this day, and all its rows of the day are in this later one"
+
+
+def _halfway(day: str, copies: dict, last_day: dict) -> str | None:
+    """The newer file, when an older one was exported partway through a day: the day is the older file's last, the
+    file names state periods that show which file is newer, the older file has rows on that day, and every one of
+    them (with its count) is in the newer file. So the newer copy is kept and no row is lost. Otherwise None."""
+    periods = {f: rp.period(f) for f in copies}
+    if not all(periods.values()):
+        return None
+    newest = max(copies, key=lambda f: periods[f])
+    newer = rp.multiset(copies[newest], {SOURCE_COLUMN})
+    for f, rows in copies.items():
+        if f == newest:
+            continue
+        if periods[f] >= periods[newest] or last_day.get(f) != day or not rows:
+            return None
+        if any(n > newer.get(r, 0) for r, n in rp.multiset(rows, {SOURCE_COLUMN}).items()):
+            return None
+    return newest
+
+
+def _repeat_question(name: str, key: str, conflicts, by_day: bool = False, accounts: bool = False) -> dict:
     k, copies, why = conflicts[0]
-    examples = [f"{f}: " + " | ".join(_show(rows)) for f, rows in sorted(copies.items())][:3]
+    examples = [f"{f}: " + (" | ".join(_show(rows)) or "no rows") for f, rows in sorted(copies.items())][:3]
+    what = (
+        f"{len(conflicts)} days that {name} and other files of this export both cover have different rows"
+        if by_day
+        else f"{len(conflicts)} records of {name} are also in other files of this export, and the copies differ"
+    )
+    choices = [
+        {"id": "mine", "label": f"the rows in {name}" if by_day else f"the copy in {name}"},
+        {"id": "theirs", "label": "the copy already in the table"},
+        {
+            "id": "both",
+            "label": "keep the rows of every file, for these days only"
+            if by_day
+            else "they are different records: keep both",
+        },
+    ]
     return {
         "kind": "repeat",
         "column": key,
-        "text": f"{len(conflicts)} records of {name} are also in other files of this export, and the copies differ "
-        f"({why}); first: {key} {k}. Which copy is right?",
+        "text": f"{what} ({why}); first: {key} {k}. Which copy is right?",
         "examples": examples,
-        "choices": [
-            {"id": "mine", "label": f"the copy in {name}"},
-            {"id": "theirs", "label": "the copy already in the table"},
-            {"id": "both", "label": "they are different records: keep both"},
-        ],
+        "choices": choices,
         "recommended": None,
         "why": "nothing shows which copy is right, and keeping both counts a record twice when the copies are "
         "versions of it",
         "records": [str(c[0]) for c in conflicts],
-    }
+    } | (
+        {
+            "choices": [
+                *choices,
+                {"id": "accounts", "label": "these are different accounts: keep every row, from now on"},
+            ],
+            "for_export": ["accounts"],
+        }
+        if accounts
+        else {}
+    )
 
 
 def _lost_question(name: str, key: str, lost: list) -> dict:
