@@ -83,8 +83,17 @@ def webview_data_dirs() -> list[Path]:
 
 
 def desktop_log() -> list[str]:
+    """desktop.log; the shell also prints every line of it to stderr, which App captures per launch, so those
+    captures are read too (they are what is left if the log directory is not where log_dir() expects it)."""
+    lines = []
     p = log_dir() / "desktop.log"
-    return p.read_text(errors="replace").splitlines() if p.exists() else []
+    if p.exists():
+        lines += p.read_text(errors="replace").splitlines()
+    caps = Path(ARGS.scratch) / "shell-logs"
+    if caps.exists():
+        for f in caps.glob("*.log"):
+            lines += f.read_text(errors="replace").splitlines()
+    return lines
 
 
 def log_since(t_ms: float, pattern: str) -> tuple[int, str] | None:
@@ -358,7 +367,7 @@ class App:
         self.engine_pid = None
         self.port = None
 
-    def wait_ready(self, timeout: float = 120) -> float | None:
+    def wait_ready(self, timeout: float = 90) -> float | None:
         hit = wait_log(self.t_ms, r"ui page loaded|error shown", timeout)
         sp = log_since(self.t_ms, r"engine spawned pid (\d+)")
         if sp:
@@ -406,7 +415,10 @@ class App:
         try:
             self.p.wait(timeout=timeout)
             return True
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired:  # a later launch would only focus this one: kill it, and say so
+            self.quit_method += "; did not exit, killed"
+            self.kill()
+            time.sleep(1)
             return False
 
     def kill(self) -> None:
@@ -467,7 +479,7 @@ def import_via_api(app: App) -> dict:
 def check_sizes():
     sizes = {}
     for f in ARGS.installers:
-        sizes[Path(f).name] = os.path.getsize(f)
+        sizes[f"{Path(f).parent.name}/{Path(f).name}"] = os.path.getsize(f)
     inst = Path(ARGS.install_dir)
     total = sum(f.stat().st_size for f in inst.rglob("*") if f.is_file() and not f.is_symlink())
     eng = Path(ARGS.engine_dir)
@@ -555,6 +567,10 @@ def check_start_times():
         app = App(fresh_home(f"first-{i}"), f"first-{i}")
         first.append(app.wait_ready())
         app.quit()
+        if first[-1] is None:  # no point in repeating a launch that does not work
+            app.kill() if app.p.poll() is None else None
+            record("launch to UI loaded", False, f"the app did not load the UI (run {i}); see shell-logs/first-{i}.log")
+            return
     home = fresh_home("later")
     app = App(home, "later-seed")
     app.wait_ready()

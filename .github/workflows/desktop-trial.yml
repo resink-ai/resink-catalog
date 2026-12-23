@@ -24,7 +24,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-latest # arm64
+            bundles: app,dmg
+          - os: macos-15-intel # x86_64, in case arm64 runners are short (they were on the first runs)
             bundles: app,dmg
           - os: windows-latest
             bundles: nsis
@@ -76,6 +78,7 @@ jobs:
               echo "INSTALLER_A=$a"; echo "INSTALLER_B=$(ls "$OUT"/app-pyi-0.2.0/*-setup.exe)"; echo "INSTALL_CMD={} /S"; } >> "$GITHUB_ENV"
           fi
       - name: Checks
+        timeout-minutes: 40
         run: |
           uv run --no-project python desktop-trial/tests/checks.py \
             --app "$APP" --engine-dir "$ENGINE_DIR" --install-dir "$INSTALL_DIR" \

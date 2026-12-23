@@ -230,7 +230,9 @@ fn start_engine(app: AppHandle) -> Result<(), String> {
 
 fn allowed_navigation(app: &AppHandle, url: &Url) -> bool {
     let port = app.state::<State>().port.load(Ordering::SeqCst);
-    let own = url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost");
+    // our start page (tauri://localhost, or http://tauri.localhost on Windows), and about:blank, which WebView2
+    // loads on its own
+    let own = url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost") || url.as_str() == "about:blank";
     let engine =
         url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && port != 0 && url.port() == Some(port);
     if !(own || engine) {

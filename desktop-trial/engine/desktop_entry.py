@@ -19,20 +19,39 @@ import sys
 import threading
 
 
-def _watch_stdin() -> None:
+def _wait_for_stdin_eof() -> None:
+    if os.name == "nt":
+        # A thread blocked in ReadFile on a synchronous pipe stalls every other call on that handle (isatty,
+        # GetFileType), and the server then never finishes starting. Poll the pipe instead: PeekNamedPipe fails
+        # with ERROR_BROKEN_PIPE once the shell's end is closed.
+        import ctypes
+        import msvcrt
+        import time
+        from ctypes import wintypes
+
+        handle = wintypes.HANDLE(msvcrt.get_osfhandle(sys.stdin.fileno()))
+        avail = wintypes.DWORD()
+        peek = ctypes.windll.kernel32.PeekNamedPipe
+        while peek(handle, None, 0, None, ctypes.byref(avail), None):
+            time.sleep(0.25)
+        return
     try:
         while sys.stdin.buffer.read(65536):
             pass
     except Exception:
         pass
-    # the shell is gone: stop gracefully, then for sure
-    threading.Timer(5.0, lambda: os._exit(0)).start()
-    if os.name == "posix":
-        import signal
 
+
+def _watch_stdin() -> None:
+    _wait_for_stdin_eof()
+    # the shell is gone: stop gracefully (uvicorn handles the signal, `serve` releases the lock), then for sure
+    threading.Timer(5.0, lambda: os._exit(0)).start()
+    import signal
+
+    if os.name == "posix":
         os.kill(os.getpid(), signal.SIGTERM)
-    else:  # Windows: no SIGTERM to self; the OS releases the catalog lock when the process ends
-        os._exit(0)
+    else:
+        signal.raise_signal(signal.SIGINT)
 
 
 def selfcheck() -> int:
@@ -49,7 +68,7 @@ def selfcheck() -> int:
     import resink_catalog
 
     t_import = time.perf_counter() - t0
-    with tempfile.TemporaryDirectory() as d:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:  # Windows: SQLite may still hold c.db
         tbl = pa.table({"id": pa.array([1, 2, 3], pa.int64()), "name": ["a", "b", "c"]})
         pq.write_table(tbl, os.path.join(d, "x.parquet"))
         back = pq.read_table(os.path.join(d, "x.parquet"))
@@ -64,6 +83,8 @@ def selfcheck() -> int:
         con.register("t", back)
         s = con.execute("select sum(id) from t").fetchone()[0]
         assert s == 6, s
+        con.close()
+        cat.engine.dispose()
     print(
         f"ok resink_catalog {resink_catalog.__version__}, duckdb {duckdb.__version__}, pyarrow {pa.__version__}, "
         f"pyiceberg {pyiceberg.__version__}; imports took {t_import:.2f}s",
@@ -76,11 +97,25 @@ def main() -> int:
     argv = sys.argv[1:]
     if argv[:1] == ["desktop-selfcheck"]:
         return selfcheck()
-    if argv[:1] == ["serve"] and os.environ.get("RESINK_DESKTOP_STDIN_WATCH") == "1":
-        threading.Thread(target=_watch_stdin, name="stdin-watch", daemon=True).start()
     from resink_catalog.cli import main as cli_main
 
-    return cli_main(argv)
+    if not (argv[:1] == ["serve"] and os.environ.get("RESINK_DESKTOP_STDIN_WATCH") == "1"):
+        return cli_main(argv)
+    threading.Thread(target=_watch_stdin, name="stdin-watch", daemon=True).start()
+    # The watcher sits in a blocking read of stdin; a normal interpreter shutdown would then die with "could not
+    # acquire lock for <stdin>". Leave with os._exit after the server returned (its `finally` has run by then).
+    try:
+        code = cli_main(argv)
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else (0 if e.code is None else (print(e.code, file=sys.stderr) or 1))
+    except BaseException:
+        import traceback
+
+        traceback.print_exc()
+        code = 1
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
 
 
 if __name__ == "__main__":
