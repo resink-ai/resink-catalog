@@ -40,7 +40,8 @@ build is published: CI keeps them 3 days as workflow artifacts, for testing.
 Other things the app does:
 
 - **A plain error page.** When the engine cannot start, or stops while the app is open, the window shows a plain
-  message ("The catalog engine stopped unexpectedly. Your data is safe on disk."), a **Restart engine** button, and
+  message ("The catalog engine stopped unexpectedly. Your tables keep their last finished version. If an import was
+  running, it did not finish: import that file again."), a **Restart engine** button, and
   the engine's own output (a traceback, say) and the log folder behind **Details**. When the engine says why it
   stopped (`error: the catalog is being restored; ...`), that sentence is the message.
 

@@ -888,7 +888,7 @@ def check_restart_webdriver():
         )
         steps.append("Home visible again")
         ok = (
-            "stopped unexpectedly" in msg
+            "stopped unexpectedly" in msg and "last finished version" in msg
             and "exited" in detail
             and bool(again)
             and bool(sp2)
@@ -1078,6 +1078,154 @@ def check_one_window():
             app.kill()
 
 
+def write_big_csv(path: Path, rows: int, version: int) -> None:
+    """A CSV big enough that importing it takes a few seconds, so the engine can be killed in the middle."""
+    with open(path, "w", newline="") as f:
+        f.write("id,customer,amount,day\n")
+        for i in range(rows):
+            f.write(f"{i},c{(i * 7 + version) % 997:03d},{(i % 5000) * 0.25 + version:.2f},2026-11-{1 + i % 28:02d}\n")
+
+
+def check_kill_during_import():
+    """The engine dies in the middle of an import (killed), and is started again: with "Restart engine" on Linux
+    (WebDriver), by opening the app again elsewhere. The table must then be either the old or the new version, the
+    catalog intact, and the same file must import again."""
+    name = "engine killed during an import: the table is the old or the new version; the file imports again"
+    home = fresh_home("kill-import")
+    data = Path(ARGS.scratch) / "kill-import-data"
+    shutil.rmtree(data, ignore_errors=True)
+    data.mkdir(parents=True)
+    big = data / "big.csv"
+    n_old, n_new = 1_500_000, 1_800_000
+    write_big_csv(big, n_old, 1)
+    use_button = IS_LINUX and bool(ARGS.tauri_driver)
+    d = drv = app = None
+    steps = []
+    try:
+        if use_button:
+            from selenium import webdriver
+            from selenium.webdriver.common.by import By
+            from selenium.webdriver.common.options import ArgOptions
+            from selenium.webdriver.support.ui import WebDriverWait
+
+            env = dict(os.environ, RESINK_CATALOG_HOME=str(home))
+            drv = subprocess.Popen(
+                [ARGS.tauri_driver, "--port", "4444"],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=open(Path(ARGS.scratch) / "tauri-driver-kill-import.log", "w"),
+            )
+            time.sleep(1.5)
+            opts = ArgOptions()
+            opts.set_capability("browserName", "wry")
+            opts.set_capability("tauri:options", {"application": ARGS.app_cmd[0]})
+            t0 = time.time() * 1000
+            d = webdriver.Remote(command_executor="http://127.0.0.1:4444", options=opts)
+        else:
+            app = App(home, "kill-import")
+            t0 = app.t_ms
+
+        def engine_now(since):
+            assert wait_log(since, r"ui page loaded", 90), "the UI did not load"
+            sp = log_since(since, r"engine spawned pid (\d+)")
+            pt = log_since(since, r"engine listening on port (\d+)")
+            return int(re.search(r"pid (\d+)", sp[1]).group(1)), int(re.search(r"port (\d+)", pt[1]).group(1))
+
+        pid, port = engine_now(t0)
+        tok = (home / "token").read_text().strip()
+        t = time.time()
+        res = api(port, tok, "/api/v1/sources/import", {"file": str(big)}, timeout=300)
+        took = time.time() - t
+        table = res[0].get("table") or res[0].get("target_table")
+        count = lambda p: api(p, tok, "/api/v1/query", {"sql": f"select count(*) as n from {table}"})["rows"][0][0]  # noqa: E731
+        steps.append(f"first import of {n_old} rows into {table} took {took:.1f}s")
+        assert count(port) == n_old
+
+        before, target, killed_during = n_old, None, False
+        import threading
+
+        for k, frac in enumerate((0.5, 0.3, 0.15)):
+            target = n_new + k
+            write_big_csv(big, target, 2 + k)  # the file changes: the next import replaces the table
+            result: dict = {}
+
+            def run(result=result):
+                try:
+                    result["r"] = api(port, tok, "/api/v1/sources/import", {"file": str(big)}, timeout=300)
+                except Exception as e:  # the connection drops when the engine dies
+                    result["e"] = type(e).__name__
+
+            th = threading.Thread(target=run)
+            t_kill = time.time() * 1000
+            th.start()
+            time.sleep(took * frac)
+            if th.is_alive():
+                if IS_WIN:
+                    subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+                else:
+                    os.kill(pid, signal.SIGKILL)
+                th.join(30)
+                killed_during = "e" in result
+                steps.append(f"engine killed {took * frac:.1f}s into the import of {target} rows ({result.get('e')})")
+                break
+            th.join()
+            before = target
+            steps.append(f"the import finished within {took * frac:.1f}s; trying earlier")
+        assert killed_during, "could not kill the engine during the import"
+        assert wait_log(t_kill, r"error shown", 15), "no error shown"
+        t_restart = time.time() * 1000
+        if use_button:
+
+            def on_start_page():
+                for h in d.window_handles:
+                    d.switch_to.window(h)
+                    if not d.current_url.startswith("http://127.0.0.1:"):
+                        els = d.find_elements(By.ID, "restart")
+                        if els and els[0].is_displayed():
+                            return True
+                return False
+
+            WebDriverWait(d, 20, ignored_exceptions=(Exception,)).until(lambda _: on_start_page())
+            steps.append(f"message {d.find_element(By.ID, 'message').text!r}")
+            d.find_element(By.ID, "restart").click()
+            steps.append("Restart engine clicked")
+        else:
+            app.quit()
+            app = App(home, "kill-import-again")
+            t_restart = app.t_ms
+            steps.append("app opened again (no WebDriver here to click Restart engine)")
+        pid, port = engine_now(t_restart)
+        rows_after = count(port)
+        srcs = api(port, tok, "/api/v1/sources")
+        st = [x.get("status") for x in srcs if str(x.get("path", "")).endswith("big.csv")]
+        steps.append(f"after the restart: {rows_after} rows, source status {st}")
+        cleaned = ""
+        elog = log_dir() / "engine.log"
+        if elog.exists():
+            m = re.findall(r"removed (\d+) leftover file", elog.read_text(errors="replace"))
+            cleaned = f"; startup cleanup removed {m[-1]} leftover file(s)" if m else "; no leftover files reported"
+        res2 = api(port, tok, "/api/v1/sources/import", {"file": str(big)}, timeout=300)
+        rows_final = count(port)
+        steps.append(f"imported again: {res2[0].get('outcome')}, {rows_final} rows{cleaned}")
+        ok = rows_after in (before, target) and rows_final == target and sqlite_ok(home)
+        record(name, ok, "; ".join(steps))
+    except Exception as e:
+        record(name, False, "; ".join(steps) + f"; FAILED: {type(e).__name__}: {str(e)[:400]}")
+    finally:
+        if d:
+            try:
+                d.quit()
+            except Exception:
+                pass
+        if drv:
+            drv.terminate()
+            drv.wait(timeout=10)
+        if app is not None and app.p.poll() is None:
+            app.quit()
+        time.sleep(1)
+        kill_all()
+
+
 def check_single_instance():
     home = fresh_home("single")
     app = App(home, "single-1")
@@ -1239,6 +1387,7 @@ def main():
         "memory": check_idle_memory,
         "single": check_single_instance,
         "window": check_one_window,
+        "killimport": check_kill_during_import,
         "error": check_start_error,
         "lifecycle": check_lifecycle,
         "upgrade": check_upgrade,

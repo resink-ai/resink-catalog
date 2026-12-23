@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -85,6 +85,22 @@ struct State {
     current: Mutex<String>, // label of the window the user sees
     start_page: Mutex<Option<Url>>,
     status: Mutex<Status>,
+    // set once the start window exists: the engine may be ready before it (it starts first, and the first WebView2
+    // start on Windows takes 5-7 s), and the UI window must replace the start window, not open beside it
+    start_window_ready: (Mutex<bool>, Condvar),
+}
+
+impl State {
+    fn mark_start_window_ready(&self) {
+        *self.start_window_ready.0.lock().unwrap() = true;
+        self.start_window_ready.1.notify_all();
+    }
+
+    fn wait_for_start_window(&self) {
+        let (lock, cv) = &self.start_window_ready;
+        let ready = lock.lock().unwrap();
+        let _ = cv.wait_timeout_while(ready, START_TIMEOUT, |ready| !*ready).unwrap();
+    }
 }
 
 /// The engine is a PyInstaller folder shipped inside the app (`engine/resink-catalog-engine`).
@@ -341,7 +357,8 @@ fn start_engine(app: &AppHandle, generation: u64) -> Result<(), Failure> {
             show_failure(
                 &app2,
                 &Failure::new(
-                    "The catalog engine stopped unexpectedly. Your data is safe on disk.",
+                    "The catalog engine stopped unexpectedly. Your tables keep their last finished version. \
+                     If an import was running, it did not finish: import that file again.",
                     format!("The engine exited ({s}).\n\n{}", tail_text()),
                 ),
             );
@@ -375,6 +392,7 @@ fn open_ui_window(app: &AppHandle, port: u16, token: &str) -> Result<(), Failure
     let script = format!(
         "if (location.origin === '{origin}') {{ try {{ sessionStorage.setItem('rc_token', '{token}'); }} catch (e) {{}} }}"
     );
+    app.state::<State>().wait_for_start_window();
     let prev = current_window(app);
     let (pos, size) = match &prev {
         Some(w) => (w.outer_position().ok(), w.inner_size().ok().zip(w.scale_factor().ok())),
@@ -461,6 +479,7 @@ fn main() {
             current: Mutex::new("start".into()),
             start_page: Mutex::new(None),
             status: Mutex::new(Status { phase: "starting", message: String::new(), detail: String::new() }),
+            start_window_ready: (Mutex::new(false), Condvar::new()),
         })
         .invoke_handler(tauri::generate_handler![engine_status, restart_engine])
         .setup(|app| {
@@ -475,18 +494,23 @@ fn main() {
             }
             let nav = app.handle().clone();
             // the start window: "Starting…", or a plain error; only our own page and the engine are allowed
-            let w = WebviewWindowBuilder::new(app, "start", WebviewUrl::App("index.html".into()))
+            let built = WebviewWindowBuilder::new(app, "start", WebviewUrl::App("index.html".into()))
                 .title("Resink Catalog")
                 .inner_size(1280.0, 860.0)
                 .min_inner_size(720.0, 480.0)
                 .on_navigation(move |url| allowed_navigation(&nav, url))
-                .build()?;
-            log("start window created");
-            *app.state::<State>().start_page.lock().unwrap() = w.url().ok().map(|mut u| {
-                u.set_query(None);
-                u.set_fragment(None);
-                u
-            });
+                .build();
+            let state = app.state::<State>();
+            if let Ok(w) = &built {
+                log("start window created");
+                *state.start_page.lock().unwrap() = w.url().ok().map(|mut u| {
+                    u.set_query(None);
+                    u.set_fragment(None);
+                    u
+                });
+            }
+            state.mark_start_window_ready(); // also when it failed: the UI window then opens on its own
+            built?;
             Ok(())
         })
         .build(tauri::generate_context!())
