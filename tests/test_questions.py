@@ -5,6 +5,7 @@ The first question: dates like 08/01/2026 when every day and month in the column
 import datetime as dt
 import json
 import sqlite3
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -33,7 +34,7 @@ def test_an_ambiguous_date_column_waits_and_the_other_files_import(catalog, fold
     (folder / "sales_2026-08.csv").write_text(AMBIGUOUS)
     (folder / "orders.csv").write_text("id,day\n1,2026-08-01\n")
     catalog.add_folder(folder)
-    results = {r.path.rsplit("/", 1)[-1]: r for r in catalog.import_folder(folder)}
+    results = {Path(r.path).name: r for r in catalog.import_folder(folder)}
     assert results["orders.csv"].outcome == "created"
     waiting = results["sales_2026-08.csv"]
     assert waiting.outcome == "waiting"
@@ -77,7 +78,7 @@ def test_another_file_of_the_export_proves_the_order(catalog, folder):
     (folder / "bank_2026-10.csv").write_text("Booking date;Amount\n05/10/2026;531\n")  # ambiguous alone
     (folder / "bank_2026-09.csv").write_text("Booking date;Amount\n28/09/2026;12\n")  # 28: day first
     catalog.add_folder(folder)
-    results = {r.path.rsplit("/", 1)[-1]: r for r in catalog.import_folder(folder)}
+    results = {Path(r.path).name: r for r in catalog.import_folder(folder)}
     assert {r.outcome for r in results.values()} <= {"created", "updated"}
     [note] = [n for n in results["bank_2026-10.csv"].notes if "Booking date" in n]
     assert "read day first, as bank_2026-09.csv shows (28/09/2026)" in note
@@ -104,7 +105,7 @@ def test_proofs_that_disagree_ask(catalog, folder):
     (folder / "pay_2026-08.csv").write_text("Day,Amount\n28/08/2026,1\n")  # day first
     (folder / "pay_2026-09.csv").write_text("Day,Amount\n09/15/2026,1\n")  # month first
     catalog.add_folder(folder)
-    results = {r.path.rsplit("/", 1)[-1]: r for r in catalog.import_folder(folder)}
+    results = {Path(r.path).name: r for r in catalog.import_folder(folder)}
     q = results["pay_2026-10.csv"].question
     assert results["pay_2026-10.csv"].outcome == "waiting"
     assert "disagrees" in q["text"] and "28/08/2026" in q["text"] and "09/15/2026" in q["text"]
