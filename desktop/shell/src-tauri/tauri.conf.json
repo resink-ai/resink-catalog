@@ -16,14 +16,22 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["deb", "app", "dmg", "nsis"],
+    "targets": [
+      "deb",
+      "app",
+      "dmg",
+      "nsis"
+    ],
     "category": "DeveloperTool",
     "shortDescription": "Local Catalog: your data files as Iceberg tables",
     "license": "Apache-2.0",
-    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
-    "resources": {
-      "engine/": "engine/"
-    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
     "macOS": {
       "minimumSystemVersion": "11.0"
     },

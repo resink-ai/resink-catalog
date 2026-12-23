@@ -508,13 +508,13 @@ def check_sizes():
     inst = Path(ARGS.install_dir)
     total = sum(f.stat().st_size for f in inst.rglob("*") if f.is_file() and not f.is_symlink())
     eng = Path(ARGS.engine_dir)
+    if eng.name == "MacOS":  # macOS: the nested engine bundle, Contents/{MacOS,Frameworks,Resources}
+        eng = eng.parent
     parts = {}
     for f in eng.rglob("*"):
         if f.is_file() and not f.is_symlink():
             rel = f.relative_to(eng).parts
-            key = "/".join(rel[:2]) if rel[0] in ("_internal", "python") and len(rel) > 1 else rel[0]
-            if rel[0] == "_internal" and len(rel) > 2:
-                key = "/".join(rel[:2])
+            key = "/".join(rel[:2]) if rel[0] in ("_internal", "Frameworks", "Resources") and len(rel) > 1 else rel[0]
             parts[key] = parts.get(key, 0) + f.stat().st_size
     top = sorted(parts.items(), key=lambda kv: -kv[1])[:12]
     app_bin = os.path.getsize(ARGS.app_cmd[0]) if os.path.exists(ARGS.app_cmd[0]) else None
@@ -523,12 +523,14 @@ def check_sizes():
         None,
         "installers "
         + ", ".join(f"{k} {v / 2**20:.1f} MiB" for k, v in sizes.items())
-        + f"; installed {total / 2**20:.0f} MiB; shell binary {app_bin and app_bin / 2**20:.1f} MiB",
+        + f"; installed {total / 2**20:.0f} MiB ({sum(1 for f in inst.rglob('*') if f.is_symlink())} symbolic links)"
+        + f"; shell binary {app_bin and app_bin / 2**20:.1f} MiB",
         installers=sizes,
         installed_bytes=total,
         shell_bytes=app_bin,
         largest=[{"part": k, "mib": round(v / 2**20, 1)} for k, v in top],
         files=sum(1 for f in inst.rglob("*") if f.is_file()),
+        links=sum(1 for f in inst.rglob("*") if f.is_symlink()),
     )
 
 

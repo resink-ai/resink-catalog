@@ -134,10 +134,14 @@ jobs:
             a=$(ls "$APP_A"/*.dmg)
             bash desktop/ci/install-mac.sh "$a"
             app="/Applications/Resink Catalog.app"
-            { echo "APP=$app/Contents/MacOS/resink-catalog-desktop"; echo "ENGINE_DIR=$app/Contents/Resources/engine"
+            { echo "APP=$app/Contents/MacOS/resink-catalog-desktop"; echo "ENGINE_DIR=$app/Contents/Helpers/resink-catalog-engine.app/Contents/MacOS"
               echo "INSTALL_DIR=$app"; echo "INSTALLER_A=$a"; echo "INSTALLER_B=$(ls "$APP_B"/*.dmg)"
               echo "INSTALL_CMD=bash desktop/ci/install-mac.sh {}"; } >> "$GITHUB_ENV"
             codesign -dv "$app" 2>&1 | head -5 || true
+            # the layout: the engine nested in Contents/Helpers with its links, no code in the app's Resources
+            ls "$app/Contents" "$app/Contents/Helpers" "$app/Contents/Resources"
+            echo "links kept: $(find "$app" -type l | wc -l)"
+            echo "Mach-O files in the app's Resources: $(find "$app/Contents/Resources" -type f -exec file -b {} + | grep -c Mach-O || true)"
           else
             a=$(ls "$APP_A"/*-setup.exe)
             "$a" /S

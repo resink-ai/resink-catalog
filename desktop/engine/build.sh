@@ -2,7 +2,8 @@
 # Builds the engine folder of the desktop app: the product wheel (with the web UI) and the exact libraries of the
 # repository's uv.lock, wheels only, packaged by PyInstaller as one folder (an executable plus _internal/).
 #
-# Usage: desktop/engine/build.sh OUT     OUT/engine is the folder, OUT/wheel the product wheel.
+# Usage: desktop/engine/build.sh OUT     OUT/engine is the folder (Linux, Windows), OUT/engine.app the engine as a
+#                                       macOS bundle, OUT/wheel the product wheel.
 # Runs on Linux, macOS and Windows (Git Bash). Reads the repository; writes only OUT and $ENGINE_WORK.
 set -euo pipefail
 # Git Bash on Windows: RUNNER_TEMP is D:\a\_temp, which tar reads as a remote host; use the /d/a/_temp form
@@ -38,9 +39,14 @@ if [ $win = 1 ]; then bin="$work/venv/Scripts"; else bin="$work/venv/bin"; fi
 
 echo "== PyInstaller folder"
 t0=$(date +%s)
+# macOS: also a bundle (resink-catalog-engine.app), PyInstaller's layout for code signing: the executable in
+# Contents/MacOS, every library in Contents/Frameworks, every data file in Contents/Resources, linked both ways.
+# The app nests it in Contents/Helpers. It is still a command-line program: --windowed only asks for the bundle.
+mac=()
+if [ "$(uname -s)" = Darwin ]; then mac=(--windowed --osx-bundle-identifier ai.resink.catalog.engine); fi
 # mcp.cli needs the optional typer and is never used by the engine
 (cd "$work" && "$bin/pyinstaller" --noconfirm --clean --log-level WARN --onedir \
-    --name resink-catalog-engine --console \
+    --name resink-catalog-engine --console ${mac[@]+"${mac[@]}"} \
     --collect-all resink_catalog --collect-all pyiceberg --collect-all duckdb --collect-submodules uvicorn \
     --copy-metadata pyiceberg --copy-metadata mcp --copy-metadata fastapi \
     --copy-metadata resink-catalog --copy-metadata pydantic --exclude-module tkinter --exclude-module mcp.cli \
@@ -57,4 +63,13 @@ if [ "$(uname -s)" = Linux ]; then
   find "$out/engine" -type l -delete
 fi
 echo "engine: $(du -sm "$out/engine" | cut -f1) MiB, $(find "$out/engine" -type f | wc -l) files"
-"$out/engine/resink-catalog-engine" desktop-selfcheck
+if [ "$(uname -s)" = Darwin ]; then
+  rm -rf "$out/engine.app" && ditto "$work/dist/resink-catalog-engine.app" "$out/engine.app"   # links kept
+  # never a Dock icon or a menu bar of its own, should anything launch it as an app
+  plutil -replace LSBackgroundOnly -bool YES "$out/engine.app/Contents/Info.plist"
+  echo "engine.app: $(du -sm "$out/engine.app" | cut -f1) MiB, $(find "$out/engine.app" -type f | wc -l) files," \
+       "$(find "$out/engine.app" -type l | wc -l) links"
+  "$out/engine.app/Contents/MacOS/resink-catalog-engine" desktop-selfcheck
+else
+  "$out/engine/resink-catalog-engine" desktop-selfcheck
+fi
