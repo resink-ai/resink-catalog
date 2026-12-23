@@ -27,6 +27,11 @@ on:
       - src/resink_catalog/lock.py
       - .github/workflows/desktop.yml
   workflow_dispatch:
+    inputs:
+      only:
+        description: "Run only these checks (comma-separated names from desktop/tests/checks.py), e.g. window,error"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -38,6 +43,7 @@ concurrency:  # one run per pull request (also when a stacked pull request's bas
 env:
   RUNS: "3"
   IDLE: "20"
+  ONLY: ${{ inputs.only }}
 
 jobs:
   linux:
@@ -146,7 +152,7 @@ jobs:
             --app "$APP" --engine-dir "$ENGINE_DIR" --install-dir "$INSTALL_DIR" \
             --installers "$INSTALLER_A" --fixtures "$OUT/fixtures" --out "$OUT/results" \
             --scratch "$RUNNER_TEMP/scratch" --runs "$RUNS" --idle "$IDLE" \
-            --upgrade-to "$INSTALLER_B" --install-cmd "$INSTALL_CMD"
+            --upgrade-to "$INSTALLER_B" --install-cmd "$INSTALL_CMD" ${ONLY:+--only "$ONLY"}
       - name: Upload results and the unsigned installer (3 days)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

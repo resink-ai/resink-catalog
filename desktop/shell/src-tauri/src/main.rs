@@ -406,6 +406,13 @@ fn open_ui_window(app: &AppHandle, port: u16, token: &str) -> Result<(), Failure
     if let Some(w) = prev {
         let _ = w.destroy();
     }
+    let app2 = app.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(1500)); // destroying a window takes effect on the event loop
+        let mut labels: Vec<String> = app2.webview_windows().keys().cloned().collect();
+        labels.sort();
+        log(&format!("windows open: {} ({})", labels.len(), labels.join(", ")));
+    });
     Ok(())
 }
 
@@ -461,6 +468,11 @@ fn main() {
             log(&format!("shell {} starting, logs in {}", app.package_info().version, dir.display()));
             // the engine first: its start (about 1.5 s) overlaps the webview's set-up
             begin_start(app.handle());
+            // test hook: a slow webview set-up (the first WebView2 start on Windows takes 5-7 s), see checks.py
+            if let Some(ms) = std::env::var("RESINK_DESKTOP_TEST_WINDOW_DELAY_MS").ok().and_then(|v| v.parse().ok()) {
+                log(&format!("test: start window delayed by {ms} ms"));
+                thread::sleep(Duration::from_millis(ms));
+            }
             let nav = app.handle().clone();
             // the start window: "Starting…", or a plain error; only our own page and the engine are allowed
             let w = WebviewWindowBuilder::new(app, "start", WebviewUrl::App("index.html".into()))

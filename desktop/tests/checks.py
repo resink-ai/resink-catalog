@@ -354,7 +354,7 @@ def api(port: int, token: str, path: str, body: dict | None = None, timeout: flo
 
 
 class App:
-    def __init__(self, home: Path, tag: str):
+    def __init__(self, home: Path, tag: str, env_extra: dict | None = None):
         # a previous app still exiting (Windows takes a moment after a kill) would take this launch as its second
         # instance and only focus itself: start from a clean slate, before the clock starts
         end = time.time() + 15
@@ -366,7 +366,7 @@ class App:
         logs = Path(ARGS.scratch) / "shell-logs"
         logs.mkdir(parents=True, exist_ok=True)
         self.out = open(logs / f"{tag}.log", "w")
-        env = dict(os.environ, RESINK_CATALOG_HOME=str(home))
+        env = dict(os.environ, RESINK_CATALOG_HOME=str(home), **(env_extra or {}))
         self.p = subprocess.Popen(ARGS.app_cmd, env=env, stdout=self.out, stderr=subprocess.STDOUT)
         self.ready = None
         self.quit_method = "window close" if not IS_MAC else ""
@@ -1054,6 +1054,30 @@ def check_start_error():
         app.kill()
 
 
+def check_one_window():
+    """Exactly one window after the UI has loaded, after a normal start and after a slow one (the start window is
+    created 4 s late, as the first WebView2 start on Windows does, while the engine is ready after about 1.5 s)."""
+    for label, delay in (("normal start", None), ("slow window start", "4000")):
+        home = fresh_home("one-window")
+        env_extra = {"RESINK_DESKTOP_TEST_WINDOW_DELAY_MS": delay} if delay else {}
+        app = App(home, f"one-window-{'slow' if delay else 'normal'}", env_extra)
+        ready = app.wait_ready()
+        hit = wait_log(app.t_ms, r"windows open: \d+", 20)
+        n = int(re.search(r"windows open: (\d+)", hit[1]).group(1)) if hit else None
+        wm = ""
+        if IS_LINUX:
+            r = subprocess.run(["wmctrl", "-l"], capture_output=True, text=True)
+            wm = f"; window manager lists {sum('Resink Catalog' in x for x in r.stdout.splitlines())}"
+        record(
+            f"exactly one window after a {label}",
+            ready is not None and n == 1,
+            f"UI loaded after {ready}s; {hit[1] if hit else 'no window count logged'}{wm}",
+        )
+        app.quit()
+        if app.p.poll() is None:
+            app.kill()
+
+
 def check_single_instance():
     home = fresh_home("single")
     app = App(home, "single-1")
@@ -1214,6 +1238,7 @@ def main():
         "times": check_start_times,
         "memory": check_idle_memory,
         "single": check_single_instance,
+        "window": check_one_window,
         "error": check_start_error,
         "lifecycle": check_lifecycle,
         "upgrade": check_upgrade,
