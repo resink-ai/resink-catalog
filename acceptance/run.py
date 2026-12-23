@@ -454,7 +454,8 @@ def grade_files(stage: str, exports: Path, snap: dict, notes: dict, repro_of: di
             cols = {c: s for c, s in stats[kind].items()}
             if not cols:
                 continue
-            noted = [x for x in tnotes if any(c in x for c in cols)]
+            # a note that a Total row was left out names the columns it checked; it is no warning about them
+            noted = [x for x in tnotes if any(c in x for c in cols) and not x.startswith("the last row, labelled")]
             wrong = {c: s for c, s in cols.items() if s["wrong"] or s["missing"]}
             text = {c: s for c, s in cols.items() if s["text"] and c not in wrong}
             if wrong:
@@ -1104,6 +1105,13 @@ def owner_answer(path: str, q: dict) -> str | None:
         for frag, order in REPRO_DATE_ORDER.items():
             if frag in p:
                 return order
+    if q.get("kind") == "total_row":
+        for key, (*_rest, has_total) in FILE_KINDS.items():
+            if f"/{key}" in p:
+                return "drop" if has_total else "keep"
+        if "/total/" in p:
+            return "drop"
+        return "keep"  # no other file of the shop has a Total row
     return None
 
 
