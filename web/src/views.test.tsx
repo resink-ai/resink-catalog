@@ -218,6 +218,43 @@ test("a file in a name clash asks for a table name and saves the one chosen", as
   expect(await screen.findByText("db.orders_old")).toBeInTheDocument();
 });
 
+test("a file waiting for an answer shows its question and choices; answering imports it", async () => {
+  const question = {
+    kind: "date_order", column: "Day", examples: ["08/01/2026"],
+    text: "Column Day: every date can be read day first or month first, so 08/01/2026 is 8 January 2026 or 1 August 2026. Which is it?",
+    choices: [
+      { id: "day_first", label: "day first: 08/01/2026 is 8 January 2026" },
+      { id: "month_first", label: "month first: 08/01/2026 is 1 August 2026" },
+      { id: "text", label: "keep the column as text" },
+    ],
+    recommended: "month_first", why: "read that way, the dates span 4 days instead of 120; not proof",
+  };
+  let sources: Record<string, unknown>[] = [
+    { id: 4, root_id: 1, path: "/d/sales_week.csv", format: "csv", target_table: "d.sales_week", mode: "overwrite", status: "waiting", error: question.text, rows: null, column_types: {}, question },
+    { id: 5, root_id: 1, path: "/d/orders.csv", format: "csv", target_table: "d.orders", mode: "overwrite", status: "imported", error: null, rows: 3, column_types: {}, question: null },
+  ];
+  const f = routes({
+    "GET /api/v1/roots": [{ id: 1, path: "/d", name: "d", last_scan: null, counts: { waiting: 1, imported: 1 } }],
+    "GET /api/v1/sources": () => sources,
+    "POST /api/v1/sources/4/answer": () => {
+      sources = sources.map((s) => (s.id === 4 ? { ...s, status: "imported", error: null, question: null, rows: 2 } : s));
+      return [{ source_id: 4, path: "/d/sales_week.csv", table: "d.sales_week", outcome: "created", rows: 2, error: null, notes: ["column Day: read month first, as you answered"], question: null }];
+    },
+  });
+  render(<FoldersView go={() => {}} />);
+  expect(await screen.findByRole("note")).toHaveTextContent(/1 file waits for your answer/);
+  const group = screen.getByRole("group", { name: "Question about sales_week.csv" });
+  expect(group).toHaveTextContent("08/01/2026 is 8 January 2026 or 1 August 2026");
+  expect(within(group).getAllByRole("button")).toHaveLength(3);
+  expect(within(group).getByRole("button", { name: /month first.*\(recommended\)/ })).toBeInTheDocument();
+  await userEvent.click(within(group).getByRole("button", { name: /^day first/ }));
+  await waitFor(() => expect(f.mock.calls.some((c) => String(c[0]).endsWith("/sources/4/answer"))).toBe(true));
+  const call = f.mock.calls.find((c) => String(c[0]).endsWith("/sources/4/answer"))!;
+  expect(JSON.parse(String(call[1]?.body))).toEqual({ choice: "day_first" });
+  expect(await screen.findByRole("status")).toHaveTextContent(/1 imported, 0 failed\./);
+  expect(screen.queryByRole("group", { name: "Question about sales_week.csv" })).not.toBeInTheDocument();
+});
+
 test("what was changed to make a file importable is shown in the preview and after the import", async () => {
   const source = { id: 3, path: "/d/film.parquet", format: "parquet", target_table: "d.film", mode: "overwrite", status: "proposed", error: null, rows: null, column_types: {} };
   const note = "column x: the file gives it no type (every value is null); stored as a nullable string.";

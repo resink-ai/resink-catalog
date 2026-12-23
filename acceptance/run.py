@@ -48,6 +48,7 @@ from selfcheck import euro, money, rows  # noqa: E402
 CORRECT, FLAGGED, SILENT, UNSUPPORTED = "correct", "flagged", "SILENTLY WRONG", "not supported"
 Z = Decimal("0.00")
 RESULTS: list[dict] = []
+QUESTIONS: list[dict] = []  # every question the product asked, and the answer given (the truth, as the owner knows it)
 
 
 def record(cid, area, check, result, expected, actual, harm="", evidence="", repro=""):
@@ -1011,6 +1012,7 @@ def grade_repros(prod: Product, out: Path) -> None:
             shutil.copy(REPRO / f, folder / f)
     code, proposal, err = prod.cli("add-folder", str(folder))
     code2, imported, err2 = prod.cli("import", str(folder))
+    imported = (imported if isinstance(imported, list) else []) + answer_questions(prod, imported, "repro")
     (out / "repro-import.json").write_text(
         json.dumps({"proposal": proposal, "import": imported, "stderr": err2}, indent=1, default=str)
     )
@@ -1038,6 +1040,8 @@ def grade_repros(prod: Product, out: Path) -> None:
             continue
         q = snap["queries"][name]
         tnotes = [n for t in {s["target_table"] for s in srcs if s} for n in notes.get(t, [])]
+        if name != "mdy":  # how a date column was read is no warning about this check
+            tnotes = [n for n in tnotes if "day first or month first" not in n]
         if name == "type_change":
             st = [s and s["status"] for s in srcs]
             imp = {Path(r["path"]).name: r for r in imported or []}
@@ -1081,6 +1085,64 @@ def grade_repros(prod: Product, out: Path) -> None:
         )
 
 
+# ------------------------------------------------------------------ answering the product's questions
+
+# Repro files whose date order the file oracle (FILE_KINDS) does not cover.
+REPRO_DATE_ORDER = {"/mdy/": "month_first", "/rename/": "day_first"}
+
+
+def owner_answer(path: str, q: dict) -> str | None:
+    """The answer the shop owner would give: what the file really means."""
+    p = Path(path).as_posix()
+    if q.get("kind") == "date_order":
+        for key, (spec, *_rest) in FILE_KINDS.items():
+            if f"/{key}" in p:
+                if q.get("column") in spec.get("date_dmy", []):
+                    return "day_first"
+                if q.get("column") in spec.get("date_mdy", []):
+                    return "month_first"
+        for frag, order in REPRO_DATE_ORDER.items():
+            if frag in p:
+                return order
+    return None
+
+
+def answer_questions(prod: Product, results, label: str) -> list:
+    """A file that waits for an answer is answered the way its owner would (the truth); the product imports it then.
+    Each question is listed in the results, so a product that asks too much shows. Returns the import results of
+    the answers."""
+    done: list = []
+    todo = [r for r in results or [] if isinstance(r, dict) and r.get("outcome") == "waiting" and r.get("question")]
+    seen: set = set()
+    while todo:
+        r = todo.pop(0)
+        q = r["question"]
+        if (r["source_id"], q.get("kind"), q.get("column")) in seen or any(
+            x["source_id"] == r["source_id"] and x.get("outcome") != "waiting" for x in done
+        ):
+            continue  # settled by an earlier answer (the same export), or asked again: do not loop
+        seen.add((r["source_id"], q.get("kind"), q.get("column")))
+        choice = owner_answer(r["path"], q)
+        QUESTIONS.append(
+            {
+                "stage": label,
+                "file": Path(r["path"]).name,
+                "kind": q.get("kind"),
+                "column": q.get("column"),
+                "text": q.get("text"),
+                "recommended": q.get("recommended"),
+                "answer": choice or q.get("recommended"),
+                "answer_from": "the answer key" if choice else "the recommendation (no truth known)",
+            }
+        )
+        code, payload, err = prod.cli("answer", str(r["source_id"]), choice or q.get("recommended") or "")
+        for x in payload if isinstance(payload, list) else []:
+            done.append(x)
+            if x.get("outcome") == "waiting":
+                todo.append(x)
+    return done
+
+
 # ------------------------------------------------------------------ main
 
 
@@ -1093,10 +1155,11 @@ def stage_import(prod: Product, exports: Path, out: Path, label: str, scan: bool
     code, payload, err = prod.cli("add-folder", str(exports))
     log["add-folder"] = {"exit": code, "proposal": payload, "stderr": err[-2000:]}
     code, imported, err = prod.cli("import", str(exports))
-    log["import"] = {"exit": code, "results": imported, "stderr": err[-2000:]}
+    answered = answer_questions(prod, imported, label)
+    log["import"] = {"exit": code, "results": imported, "answers": answered, "stderr": err[-2000:]}
     log["seconds"] = round(time.monotonic() - t, 2)
     (out / f"{label}-cli.json").write_text(json.dumps(log, indent=1, default=str))
-    payloads = [imported]
+    payloads = [imported, answered]
     if scan and isinstance(log["scan --apply"]["report"], dict):
         payloads.append(log["scan --apply"]["report"].get("imported"))
     return payloads, log
@@ -1127,6 +1190,21 @@ def write_md(out: Path, meta: dict) -> str:
             r["repro"],
         ]
         lines.append("| " + " | ".join(c.replace("|", "\\|").replace("\n", " ") for c in cells) + " |")
+    lines += ["", f"## Questions the product asked ({len(QUESTIONS)})", ""]
+    if QUESTIONS:
+        lines += ["| stage | file | column | question | recommended | answered |", "|---|---|---|---|---|---|"]
+        for q in QUESTIONS:
+            cells = [
+                q["stage"],
+                q["file"],
+                str(q["column"]),
+                str(q["text"])[:200],
+                str(q["recommended"]),
+                f"{q['answer']} ({q['answer_from']})",
+            ]
+            lines.append("| " + " | ".join(c.replace("|", "\\|").replace("\n", " ") for c in cells) + " |")
+    else:
+        lines.append("None.")
     text = "\n".join(lines) + "\n"
     (out / "results.md").write_text(text)
     return text
@@ -1134,6 +1212,7 @@ def write_md(out: Path, meta: dict) -> str:
 
 def run_once(product: Path, wheel: Path, rev: str, out: Path, deps: str) -> dict:
     RESULTS.clear()
+    QUESTIONS.clear()
     t0 = time.monotonic()
     out.mkdir(parents=True)
     gen = out / "gen"
@@ -1221,12 +1300,15 @@ def run_once(product: Path, wheel: Path, rev: str, out: Path, deps: str) -> dict
         "build_seconds": install_seconds,
     }
     results = list(RESULTS)
-    (out / "results.json").write_text(json.dumps({"meta": meta, "results": results}, indent=1))
+    (out / "results.json").write_text(
+        json.dumps({"meta": meta, "results": results, "questions": list(QUESTIONS)}, indent=1)
+    )
     write_md(out, meta)
     counts = Counter(r["result"] for r in results)
     print(
         f"[{deps}] {len(results)} checks: "
         + ", ".join(f"{k} {counts.get(k, 0)}" for k in (CORRECT, FLAGGED, SILENT, UNSUPPORTED))
+        + f"; {len(QUESTIONS)} questions answered"
     )
     print(
         f"[{deps}] duckdb {meta_product['duckdb']}, pyiceberg {meta_product['pyiceberg']}, pyarrow "

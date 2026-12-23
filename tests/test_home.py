@@ -2,7 +2,7 @@ import os
 import sqlite3
 import stat
 
-from resink_catalog.home import ensure_home, init_db, load_or_create_token
+from resink_catalog.home import SCHEMA_VERSION, ensure_home, init_db, load_or_create_token
 
 
 def test_token_generated_once_and_persisted(tmp_path):
@@ -26,7 +26,7 @@ def test_init_db_idempotent(tmp_path):
     conn = sqlite3.connect(tmp_path / "catalog.db")
     rows = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchall()
     conn.close()
-    assert rows == [("7",)]
+    assert rows == [(str(SCHEMA_VERSION),)]
 
 
 def test_a_bind_mounted_directory_we_cannot_chmod_is_accepted_if_it_is_private(tmp_path, monkeypatch):

@@ -9,7 +9,7 @@ from contextlib import closing
 from pathlib import Path
 
 HOME_ENV = "RESINK_CATALOG_HOME"
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 # Our own tables (design section 5). Iceberg metadata lives in PyIceberg's SQL catalog tables in the same file.
@@ -35,7 +35,19 @@ CREATE TABLE IF NOT EXISTS data_sources (
     rows INTEGER,
     column_types TEXT,
     table_digest TEXT,  -- a SQLite table's data, to tell a changed file from a changed table
+    question TEXT,  -- JSON: what the user must answer before this source imports (status 'waiting')
     UNIQUE (path, member)
+);
+-- The user's answers to questions about a file. `scope` is the file's folder and name pattern, so an answer also
+-- holds for the later files of the same repeated export.
+CREATE TABLE IF NOT EXISTS answers (
+    scope TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    column_name TEXT NOT NULL DEFAULT '',
+    answer TEXT NOT NULL,
+    source_id INTEGER,
+    created TEXT NOT NULL,
+    PRIMARY KEY (scope, kind, column_name)
 );
 CREATE TABLE IF NOT EXISTS tags (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -160,6 +172,9 @@ def init_db(home: Path) -> Path:
             columns.add("column_types")
         if "member" not in columns:  # before SQLite databases: a source was a file, and `path` was unique by itself
             _rebuild_data_sources(conn)
+            columns = {r[1] for r in conn.execute("PRAGMA table_info(data_sources)")}
+        if "question" not in columns:  # before schema version 8: a source never waited for an answer
+            conn.execute("ALTER TABLE data_sources ADD COLUMN question TEXT")
         conn.execute(
             "INSERT INTO meta (key, value) VALUES ('schema_version', ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",

@@ -133,6 +133,16 @@ export type Diff = {
 export type SavedQuery = { id: number; name: string; sql: string; namespace: string; created_at: string; updated_at: string };
 export type Sample = { columns: string[]; rows: unknown[][] };
 export type Root = { id: number; path: string; name: string; last_scan: string | null; counts: Record<string, number> };
+/** What a waiting file needs the user to decide before it imports (one value read both ways, for dates). */
+export type Question = {
+  kind: string; // date_order, ...
+  column: string | null;
+  text: string;
+  examples: string[];
+  choices: { id: string; label: string }[];
+  recommended: string | null;
+  why: string;
+};
 export type Source = {
   id: number;
   path: string;
@@ -145,6 +155,7 @@ export type Source = {
   rows: number | null;
   column_types: Record<string, string>;
   changed_since_import?: boolean; // the file was modified after it was imported
+  question?: Question | null; // status "waiting": the file is not imported until this is answered
 };
 export type PreviewColumn = { name: string; inferred: string; type: string };
 export type Preview = {
@@ -154,6 +165,7 @@ export type Preview = {
   total_rows?: number;
   error: string | null;
   notes?: string[];
+  question?: Question | null; // the file waits for this answer; the columns and rows are read without it
 };
 export type ImportResult = {
   source_id: number;
@@ -163,6 +175,7 @@ export type ImportResult = {
   rows: number | null;
   error: string | null;
   notes?: string[]; // what was changed to make the file importable
+  question?: Question | null; // outcome "waiting"
 };
 export type QueryResult = { columns: string[]; rows: unknown[][]; truncated: boolean };
 
@@ -235,6 +248,7 @@ export const api = {
     call<{ renamed: string; to: string; sources: number }>("POST", `/api/v1/tables/${enc(name)}/rename`, { to }),
   dropTable: (name: string) => call<{ dropped: string; sources: number }>("DELETE", `/api/v1/tables/${enc(name)}`),
   forgetSource: (id: number) => call<Source>("DELETE", `/api/v1/sources/${id}`),
+  answer: (id: number, choice: string) => call<ImportResult[]>("POST", `/api/v1/sources/${id}/answer`, { choice }),
   setTable: (id: number, table: string) => call<Source>("POST", `/api/v1/sources/${id}/table`, { table }),
   /** `namespace` is the default for table names written without one. */
   query: (sql: string, namespace?: string, opts: { queryId?: string; signal?: AbortSignal; asOf?: Record<string, string> } = {}) =>
