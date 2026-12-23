@@ -6,6 +6,8 @@
 # Usage: build.sh SRC OUT        SRC a checkout of resink-catalog (only read), OUT a writable directory
 # ENGINE_KINDS="pyi pbs" (default) chooses which. Linux (container), macOS and Windows (Git Bash) runners.
 set -euo pipefail
+# Git Bash on Windows: RUNNER_TEMP is D:\a\_temp, which tar reads as a remote host; use the /d/a/_temp form here
+if [ -n "${RUNNER_TEMP:-}" ] && command -v cygpath >/dev/null 2>&1; then RUNNER_TEMP=$(cygpath -u "$RUNNER_TEMP"); fi
 src=$(cd "$1" && pwd) out=$2
 mkdir -p "$out" && out=$(cd "$out" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
@@ -42,6 +44,13 @@ if [[ " $kinds " == *" pyi "* ]]; then
       "$here/desktop_entry.py")
   echo "pyinstaller took $(( $(date +%s) - t0 ))s"
   rm -rf "$out/engine-pyi" && cp -a "$work/pyi-dist/resink-catalog-engine" "$out/engine-pyi"
+  # Tauri copies resources with symbolic links resolved, so each of PyInstaller's links (to the real libraries inside
+  # the package folders, e.g. _internal/libarrow.so.2700 -> pyarrow/libarrow.so.2700) would become a second full copy.
+  # The engine finds those libraries without the links (checked by desktop-selfcheck and the app checks).
+  if [ "${KEEP_SYMLINKS:-0}" != 1 ]; then
+    echo "removing $(find "$out/engine-pyi" -type l | wc -l) symbolic links"
+    find "$out/engine-pyi" -type l -delete
+  fi
 fi
 
 if [[ " $kinds " == *" pbs "* ]]; then

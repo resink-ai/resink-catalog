@@ -632,7 +632,25 @@ def check_ui_webdriver():
         t = time.time()
         d = webdriver.Remote(command_executor="http://127.0.0.1:4444", options=opts)
         w = WebDriverWait(d, 90)
+
+        def ui_window():
+            # the app opens a start window, then the UI in a second window once the engine answers
+            for h in d.window_handles:
+                d.switch_to.window(h)
+                if d.current_url.startswith("http://127.0.0.1:"):
+                    return True
+            return False
+
+        WebDriverWait(d, 90, ignored_exceptions=(Exception,)).until(lambda _: ui_window())
         nav = lambda name: d.find_element(By.XPATH, f"//nav[@aria-label='Main']//a[normalize-space()='{name}']")  # noqa: E731
+
+        def click(el, what):
+            """WebKitWebDriver sometimes calls a visible element not interactable; then click it from the page."""
+            try:
+                el.click()
+            except Exception as e:
+                d.execute_script("arguments[0].click()", el)
+                steps.append(f"{what}: native click refused ({type(e).__name__}), clicked from JS")
 
         def shot(name):
             f = Path(ARGS.out) / "screens" / f"{name}.png"
@@ -661,10 +679,13 @@ def check_ui_webdriver():
         steps.append("Import: " + d.find_element(By.CSS_SELECTOR, "[role=status]").text)
         shot("3-folders-imported")
         nav("Tables").click()
-        w.until(
+        ns = w.until(
             EC.element_to_be_clickable((By.XPATH, "//*[@role='tree']//button[starts-with(@aria-label,'data,')]"))
-        ).click()
-        w.until(EC.element_to_be_clickable((By.XPATH, "//*[@role='tree']//a[normalize-space()='orders']"))).click()
+        )
+        click(ns, "namespace in the tree")
+        click(
+            w.until(EC.element_to_be_clickable((By.XPATH, "//*[@role='tree']//a[normalize-space()='orders']"))), "table"
+        )
         w.until(EC.visibility_of_element_located((By.XPATH, "//*[self::h1 or self::h2][contains(.,'data.orders')]")))
         steps.append("Tables: data.orders opened")
         shot("4-table-orders")

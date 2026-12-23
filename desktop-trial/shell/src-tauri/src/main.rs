@@ -3,8 +3,11 @@
 // existing web UI in the system webview, stop the engine on quit. A second launch focuses the first window.
 //
 // Security: the engine listens on 127.0.0.1 only and needs its token (unchanged product behaviour). The shell reads
-// the token from the engine's first stdout line, passes it to the page in the URL fragment exactly like a browser
-// link, and never writes it anywhere: the first line is not logged, URLs are never logged.
+// the token from the engine's first stdout line and never writes it anywhere: the first line is not logged. It does
+// NOT pass the token in the URL fragment as a browser link does: WebKitGTK's disk cache stores a page's original URL,
+// fragment included, so the token would land on disk. Instead the UI window gets an initialization script (held in
+// memory only) that puts the token in sessionStorage for exactly http://127.0.0.1:<port>, where the web UI already
+// looks for it (web/src/token.ts), and the window opens http://127.0.0.1:<port>/ with no token in it.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::fs::{File, OpenOptions};
@@ -116,7 +119,7 @@ fn show_error(app: &AppHandle, msg: &str) {
     let state = app.state::<State>();
     let Some(mut url) = state.start_page.lock().unwrap().clone() else { return };
     url.query_pairs_mut().clear().append_pair("error", msg);
-    if let Some(w) = app.get_webview_window("main") {
+    if let Some(w) = app.get_webview_window("ui").or_else(|| app.get_webview_window("main")) {
         let _ = w.navigate(url);
         let _ = w.show();
     }
@@ -191,9 +194,10 @@ fn start_engine(app: AppHandle) -> Result<(), String> {
         thread::sleep(Duration::from_millis(50));
     }
     log("engine healthy");
-    let url = Url::parse(&format!("http://127.0.0.1:{port}/#token={token}")).map_err(|e| e.to_string())?;
-    let w = app.get_webview_window("main").ok_or("no window")?;
-    w.navigate(url).map_err(|e| e.to_string())?;
+    if state.quitting.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    open_ui_window(&app, port, &token)?;
     // watch for the engine dying under us
     let app2 = app.clone();
     thread::spawn(move || loop {
@@ -221,6 +225,57 @@ fn start_engine(app: AppHandle) -> Result<(), String> {
             return;
         }
     });
+    Ok(())
+}
+
+fn allowed_navigation(app: &AppHandle, url: &Url) -> bool {
+    let port = app.state::<State>().port.load(Ordering::SeqCst);
+    let own = url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost");
+    let engine =
+        url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && port != 0 && url.port() == Some(port);
+    if !(own || engine) {
+        log(&format!("navigation refused: {}://{}", url.scheme(), url.host_str().unwrap_or("")));
+    }
+    own || engine
+}
+
+/// The UI window replaces the start window once the engine answers. Its initialization script runs before the page's
+/// own scripts on every load, and only hands the token to the engine's origin.
+fn open_ui_window(app: &AppHandle, port: u16, token: &str) -> Result<(), String> {
+    if token.is_empty() || !token.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err("The catalog engine printed an access token this app does not understand.".into());
+    }
+    let origin = format!("http://127.0.0.1:{port}");
+    let script = format!(
+        "if (location.origin === '{origin}') {{ try {{ sessionStorage.setItem('rc_token', '{token}'); }} catch (e) {{}} }}"
+    );
+    let start = app.get_webview_window("main");
+    let (pos, size) = match &start {
+        Some(w) => (w.outer_position().ok(), w.inner_size().ok().zip(w.scale_factor().ok())),
+        None => (None, None),
+    };
+    let nav = app.clone();
+    let mut b = WebviewWindowBuilder::new(app, "ui", WebviewUrl::External(Url::parse(&format!("{origin}/")).unwrap()))
+        .title("Resink Catalog")
+        .min_inner_size(720.0, 480.0)
+        .initialization_script(&script)
+        .on_navigation(move |url| allowed_navigation(&nav, url))
+        .on_page_load(|_w, p| {
+            if p.event() == PageLoadEvent::Finished && p.url().host_str() == Some("127.0.0.1") {
+                log("ui page loaded");
+            }
+        });
+    b = match size {
+        Some((s, f)) => b.inner_size(s.width as f64 / f, s.height as f64 / f),
+        None => b.inner_size(1280.0, 860.0),
+    };
+    if let Some(p) = pos {
+        b = b.position(p.x as f64, p.y as f64);
+    }
+    b.build().map_err(|e| e.to_string())?;
+    if let Some(w) = start {
+        let _ = w.destroy(); // the start window is not needed any more; an error later reopens the start page in "ui"
+    }
     Ok(())
 }
 
@@ -260,7 +315,7 @@ fn main() {
         // first plugin, so a second instance is detected before anything else starts (plugin docs)
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             log("second instance started: focusing the existing window");
-            if let Some(w) = app.get_webview_window("main") {
+            if let Some(w) = app.get_webview_window("ui").or_else(|| app.get_webview_window("main")) {
                 let _ = w.unminimize();
                 let _ = w.show();
                 let _ = w.set_focus();
@@ -277,28 +332,12 @@ fn main() {
             log(&format!("shell {} starting, logs in {}", app.package_info().version, dir.display()));
             let handle = app.handle().clone();
             let nav = app.handle().clone();
+            // the start window: "Starting…", or a readable error; only our own page and the engine are allowed
             let w = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("Resink Catalog")
                 .inner_size(1280.0, 860.0)
                 .min_inner_size(720.0, 480.0)
-                // only our own start page and the engine on its port; anything else is refused
-                .on_navigation(move |url| {
-                    let port = nav.state::<State>().port.load(Ordering::SeqCst);
-                    let own = url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost");
-                    let engine = url.scheme() == "http"
-                        && url.host_str() == Some("127.0.0.1")
-                        && port != 0
-                        && url.port() == Some(port);
-                    if !(own || engine) {
-                        log(&format!("navigation refused: {}://{}", url.scheme(), url.host_str().unwrap_or("")));
-                    }
-                    own || engine
-                })
-                .on_page_load(|_w, p| {
-                    if p.event() == PageLoadEvent::Finished && p.url().host_str() == Some("127.0.0.1") {
-                        log("ui page loaded"); // never the URL: its fragment carries the token
-                    }
-                })
+                .on_navigation(move |url| allowed_navigation(&nav, url))
                 .build()?;
             *handle.state::<State>().start_page.lock().unwrap() = w.url().ok().map(|mut u| {
                 u.set_fragment(None);
