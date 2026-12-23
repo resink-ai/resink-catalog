@@ -23,15 +23,18 @@ build is published: CI keeps them 3 days as workflow artifacts, for testing.
 
 ## How it works
 
-1. The app starts the engine: `<engine> serve --port 0 --no-browser`, with its stdin a pipe that the app holds open.
+1. The app starts the engine: `<engine> serve --port 0 --no-browser --exit-with-parent`, with its stdin a pipe that
+   the app holds open.
 2. The engine prints `resink-catalog <version> listening on http://127.0.0.1:<port>/#token=<token>` as its first line.
    The app reads the port and the access token from it and never writes that line anywhere.
 3. When `/healthz` answers, the app opens the UI window on `http://127.0.0.1:<port>/`. The URL has no token: the
    window's initialization script, held in memory only, puts the token into `sessionStorage` for exactly that origin,
    where the web UI looks for it (`web/src/token.ts`). A token in the URL would end up in the webview's disk cache.
-4. Quitting the app closes the engine's stdin; the engine stops gracefully (and releases the catalog lock), and is
-   killed if it has not stopped after 6 seconds. If the app itself is killed, the pipe closes too and the engine stops
-   on its own.
+4. Quitting the app closes the engine's stdin; with `--exit-with-parent` the engine then stops gracefully (and
+   releases the catalog lock), and the app kills it if it has not stopped after 6 seconds. If the app itself is
+   killed, the operating system closes the pipe and the engine stops on its own. A pipe works the same on Linux,
+   macOS and Windows; on Windows the engine polls it instead of reading it, because a blocked read on a pipe stalls
+   other calls on the same handle and the server never finished starting.
 
 Other things the app does:
 
@@ -58,7 +61,7 @@ Where the engine is installed:
 desktop/
   engine/build.sh          the engine folder: product wheel + uv.lock libraries (wheels only) -> PyInstaller
   engine/build-tools.txt   the PyInstaller version
-  engine/entry.py          the engine's entry point: the CLI, plus "stop when stdin closes" and a self-check
+  engine/entry.py          the engine's entry point: the CLI, plus a self-check of the packaged libraries
   shell/                   the Tauri app (Rust in src-tauri/, the start page in ui/)
   build-app.sh             the app around an engine folder: .deb, .app + .dmg, or NSIS
   linux/                   Docker build and test environment for Linux (also used by CI)

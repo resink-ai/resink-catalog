@@ -73,8 +73,9 @@ fn engine_command(engine_dir: &Path) -> Result<Command, String> {
         return Err(format!("The catalog engine is missing from {}. Reinstall Resink Catalog.", engine_dir.display()));
     }
     let mut cmd = Command::new(exe);
-    cmd.args(["serve", "--port", "0", "--no-browser"])
-        .env("RESINK_DESKTOP_STDIN_WATCH", "1")
+    // --exit-with-parent: the engine stops when its stdin closes, which happens however the app ends (quit, crash,
+    // killed); the app holds the pipe open for the engine's whole life
+    cmd.args(["serve", "--port", "0", "--no-browser", "--exit-with-parent"])
         .env("PYTHONUNBUFFERED", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
