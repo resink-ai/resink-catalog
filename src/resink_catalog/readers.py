@@ -365,7 +365,7 @@ def _title_lines(text: str, notes: list[str], decisions) -> tuple[str, bool]:
         for i in range(width)
         if any(r[i].strip() for r in data) and all(_typed(r[i]) for r in data if r[i].strip())
     ]
-    skipped = [line.rstrip("\r\n").rstrip(sep).strip() for line in lines[:top]]
+    skipped = [", ".join(c.strip() for c in r if c.strip()) for r in rows[:top]]
     shown = "; ".join(repr(t) for t in skipped if t)
     if not proof:
         answer = decisions.answers.get(("header", ""))
