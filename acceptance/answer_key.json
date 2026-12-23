@@ -1,0 +1,975 @@
+{
+ "shop": "Fernhill Tea Co. (fictional)",
+ "currency": "USD",
+ "timezone": "America/New_York",
+ "revenue_definition": "Revenue means net sales, as Shopify's sales reports define it: gross sales (unit price x quantity of every line of every order, cancelled ones included) minus discounts, minus returns. Returns are the merchandise value of refunds (after the order's discount) and are booked in the month of the refund, not of the order. Tax and shipping are excluded, and so are their refunds. Months are shop-local (America/New_York). Wholesale payments taken through Stripe payment links are not shop orders and are not in revenue. Also given: total_sales = net sales + shipping + tax, each net of its refunds; and order_month_kept = the sum of (Total - Refunded Amount) of the orders created in the month, which is what the order exports alone can give (they carry no refund dates).",
+ "monthly": {
+  "2026-08": {
+   "net_sales": "2093.70",
+   "gross_sales": "2233.50",
+   "discounts": "42.10",
+   "returns": "97.70",
+   "shipping_net_of_refunds": "260.00",
+   "taxes_net_of_refunds": "167.50",
+   "total_sales": "2521.20",
+   "orders": 68,
+   "cancelled_orders": 2,
+   "refunds_issued_in_month": 5,
+   "refunded_amount_issued_in_month": "125.51",
+   "orders_created_in_month_with_a_refund": 5,
+   "full_refunds_of_month_orders": 4,
+   "partial_refunds_of_month_orders": 1,
+   "order_month_kept": "2521.20",
+   "order_month_sum_Total": "2646.71",
+   "average_order_value_Total": "38.92",
+   "units_sold": 130
+  },
+  "2026-09": {
+   "net_sales": "2066.25",
+   "gross_sales": "2251.00",
+   "discounts": "10.95",
+   "returns": "173.80",
+   "shipping_net_of_refunds": "245.00",
+   "taxes_net_of_refunds": "165.31",
+   "total_sales": "2476.56",
+   "orders": 69,
+   "cancelled_orders": 2,
+   "refunds_issued_in_month": 6,
+   "refunded_amount_issued_in_month": "212.70",
+   "orders_created_in_month_with_a_refund": 8,
+   "full_refunds_of_month_orders": 8,
+   "partial_refunds_of_month_orders": 0,
+   "order_month_kept": "2416.34",
+   "order_month_sum_Total": "2689.26",
+   "average_order_value_Total": "38.97",
+   "units_sold": 155
+  },
+  "2026-10": {
+   "net_sales": "2062.10",
+   "gross_sales": "2155.50",
+   "discounts": "2.40",
+   "returns": "91.00",
+   "shipping_net_of_refunds": "320.00",
+   "taxes_net_of_refunds": "164.97",
+   "total_sales": "2547.07",
+   "orders": 76,
+   "cancelled_orders": 0,
+   "refunds_issued_in_month": 3,
+   "refunded_amount_issued_in_month": "113.28",
+   "orders_created_in_month_with_a_refund": 2,
+   "full_refunds_of_month_orders": 1,
+   "partial_refunds_of_month_orders": 1,
+   "order_month_kept": "2572.73",
+   "order_month_sum_Total": "2660.35",
+   "average_order_value_Total": "35.00",
+   "units_sold": 138
+  },
+  "2026-11": {
+   "net_sales": "2811.50",
+   "gross_sales": "2922.50",
+   "discounts": "0.00",
+   "returns": "111.00",
+   "shipping_net_of_refunds": "270.00",
+   "taxes_net_of_refunds": "224.92",
+   "total_sales": "3306.42",
+   "orders": 73,
+   "cancelled_orders": 0,
+   "refunds_issued_in_month": 4,
+   "refunded_amount_issued_in_month": "134.88",
+   "orders_created_in_month_with_a_refund": 3,
+   "full_refunds_of_month_orders": 3,
+   "partial_refunds_of_month_orders": 0,
+   "order_month_kept": "3340.98",
+   "order_month_sum_Total": "3441.30",
+   "average_order_value_Total": "47.14",
+   "units_sold": 144
+  }
+ },
+ "top_products_aug_oct": [
+  {
+   "rank": 1,
+   "sku": "00412",
+   "product": "Sencha Green Tea 100g",
+   "units": 77,
+   "line_sales_after_discount": "960.00"
+  },
+  {
+   "rank": 2,
+   "sku": "00418",
+   "product": "Jasmine Pearls 50g",
+   "units": 53,
+   "line_sales_after_discount": "841.60"
+  },
+  {
+   "rank": 3,
+   "sku": "00733",
+   "product": "Earl Grey Blue Flower 100g",
+   "units": 43,
+   "line_sales_after_discount": "465.30"
+  },
+  {
+   "rank": 4,
+   "sku": "01095",
+   "product": "Assam Breakfast 250g",
+   "units": 36,
+   "line_sales_after_discount": "516.20"
+  },
+  {
+   "rank": 5,
+   "sku": "02210",
+   "product": "Rooibos Vanilla 100g",
+   "units": 33,
+   "line_sales_after_discount": "311.60"
+  },
+  {
+   "rank": 6,
+   "sku": "05012",
+   "product": "Matcha Ceremonial 30g",
+   "units": 30,
+   "line_sales_after_discount": "703.20"
+  },
+  {
+   "rank": 7,
+   "sku": "20017",
+   "product": "Bamboo Tea Scoop",
+   "units": 29,
+   "line_sales_after_discount": "186.55"
+  },
+  {
+   "rank": 8,
+   "sku": "20018",
+   "product": "Paper Tea Filters x100",
+   "units": 29,
+   "line_sales_after_discount": "130.05"
+  },
+  {
+   "rank": 9,
+   "sku": "10240",
+   "product": "Glass Teapot 600ml",
+   "units": 26,
+   "line_sales_after_discount": "825.60"
+  },
+  {
+   "rank": 10,
+   "sku": "03307",
+   "product": "Chamomile Calm 50g",
+   "units": 24,
+   "line_sales_after_discount": "191.20"
+  },
+  {
+   "rank": 11,
+   "sku": "04450",
+   "product": "Oolong Iron Goddess 50g",
+   "units": 18,
+   "line_sales_after_discount": "331.15"
+  },
+  {
+   "rank": 12,
+   "sku": "08800",
+   "product": "Tea Sampler Box",
+   "units": 15,
+   "line_sales_after_discount": "432.10"
+  },
+  {
+   "rank": 13,
+   "sku": "10233",
+   "product": "Gooseneck Kettle 1L",
+   "units": 8,
+   "line_sales_after_discount": "512.00"
+  },
+  {
+   "rank": 14,
+   "sku": "11005",
+   "product": "Cast Iron Tetsubin 0.8L",
+   "units": 2,
+   "line_sales_after_discount": "178.00"
+  }
+ ],
+ "below_reorder_level_2026-10-31": [
+  {
+   "sku": "02210",
+   "product": "Rooibos Vanilla 100g",
+   "on_hand": 8,
+   "reorder_level": 12
+  },
+  {
+   "sku": "08800",
+   "product": "Tea Sampler Box",
+   "on_hand": 5,
+   "reorder_level": 8
+  },
+  {
+   "sku": "10240",
+   "product": "Glass Teapot 600ml",
+   "on_hand": 5,
+   "reorder_level": 6
+  }
+ ],
+ "stripe": {
+  "by_payout_month_utc": {
+   "2026-08": {
+    "payouts": 5,
+    "transactions": 66,
+    "gross": "2777.55",
+    "fee": "102.55",
+    "net": "2675.00",
+    "charges": 61,
+    "refunds": 5
+   },
+   "2026-09": {
+    "payouts": 4,
+    "transactions": 73,
+    "gross": "3666.15",
+    "fee": "132.62",
+    "net": "3533.53",
+    "charges": 67,
+    "refunds": 6
+   },
+   "2026-10": {
+    "payouts": 4,
+    "transactions": 68,
+    "gross": "2340.16",
+    "fee": "90.68",
+    "net": "2249.48",
+    "charges": 65,
+    "refunds": 3
+   },
+   "2026-11": {
+    "payouts": 5,
+    "transactions": 96,
+    "gross": "5331.30",
+    "fee": "186.18",
+    "net": "5145.12",
+    "charges": 92,
+    "refunds": 4
+   }
+  },
+  "fees_by_charge_month_utc": {
+   "2026-08": "110.49",
+   "2026-09": "135.82",
+   "2026-10": "137.46",
+   "2026-11": "136.51"
+  },
+  "payment_link_charges_without_order": [
+   {
+    "charge_id": "ch_3QwcmuHDGh5qiFxDNsRY65n",
+    "created_utc": "2026-08-14 15:02:11",
+    "gross": "480.00",
+    "fee": "14.22",
+    "description": "Payment link: wholesale invoice W-1041 (Riverside Café LLC)",
+    "payout_id": "po_1QqSDosEwQXP7LEuLMGSUoir",
+    "payout_date": "2026-08-17"
+   },
+   {
+    "charge_id": "ch_3QXLMmWNxFPwAjF2WArRYTP",
+    "created_utc": "2026-09-09 13:40:52",
+    "gross": "1236.40",
+    "fee": "36.16",
+    "description": "Payment link: wholesale invoice W-1042 (Northgate Coffee Bar)",
+    "payout_id": "po_1QKdNjAQQJtBCRqB7RsXKjs3",
+    "payout_date": "2026-09-14"
+   },
+   {
+    "charge_id": "ch_3QddA4AegzAH3sbiCiQqp2i",
+    "created_utc": "2026-10-06 16:18:03",
+    "gross": "312.75",
+    "fee": "9.37",
+    "description": "Payment link: wholesale invoice W-1043 (Riverside Café LLC)",
+    "payout_id": "po_1QKJiPLY0OYOVeVCzFqkqkbN",
+    "payout_date": "2026-10-12"
+   },
+   {
+    "charge_id": "ch_3QhhB6t4kyuejfQHcVTfqlh",
+    "created_utc": "2026-10-30 21:55:30",
+    "gross": "958.20",
+    "fee": "28.09",
+    "description": "Payment link: wholesale invoice W-1044 (Lakeside Bakehouse)",
+    "payout_id": "po_1Qsf5pppDT1tHvksTb07bXGO",
+    "payout_date": "2026-11-02"
+   },
+   {
+    "charge_id": "ch_3QMK6cUmnBYui2ISl4uLYj6",
+    "created_utc": "2026-11-17 14:09:45",
+    "gross": "640.00",
+    "fee": "18.86",
+    "description": "Payment link: wholesale invoice W-1045 (Northgate Coffee Bar)",
+    "payout_id": "po_1Qp2No4c6aHUaXPWqX8MYfgn",
+    "payout_date": "2026-11-23"
+   }
+  ],
+  "payouts": [
+   {
+    "payout_id": "po_1QzWwcNN7j4Sgqye1elVojU2",
+    "date": "2026-08-03",
+    "amount": "240.63",
+    "transactions": 5,
+    "has_charge_without_order": false
+   },
+   {
+    "payout_id": "po_1QXQeggLg4o1YvgtXJLAlCgw",
+    "date": "2026-08-10",
+    "amount": "313.47",
+    "transactions": 11,
+    "has_charge_without_order": false
+   },
+   {
+    "payout_id": "po_1QqSDosEwQXP7LEuLMGSUoir",
+    "date": "2026-08-17",
+    "amount": "1062.71",
+    "transactions": 16,
+    "has_charge_without_order": true
+   },
+   {
+    "payout_id": "po_1QwSG04QfC0HzDwC9ZPFWBkL",
+    "date": "2026-08-24",
+    "amount": "624.92",
+    "transactions": 18,
+    "has_charge_without_order": false
+   },
+   {
+    "payout_id": "po_1QEWpHJwhuxuxtmrLk9BR9sc",
+    "date": "2026-08-31",
+    "amount": "433.27",
+    "transactions": 16,
+    "has_charge_without_order": false
+   },
+   {
+    "payout_id": "po_1Q8qxQii1EdyvZHuZEKtRpH3",
+    "date": "2026-09-07",
+    "amount": "531.77",
+    "transactions": 18,
+    "has_charge_without_order": false
+   },
+   {
+    "payout_id": "po_1QKdNjAQQJtBCRqB7RsXKjs3",
+    "date": "2026-09-14",
+    "amount": "1863.64",
+    "transactions": 18,
+    "has_charge_without_order": true
+   },
+   {
+    "payout_id": "po_1Quxh2PneD3dTkMswJJ88hGh",
+    "date": "2026-09-21",
+    "amount": "600.16",
+    "transactions": 18,
+    "has_charge_without_order": false
+   },
+   {
+    "payout_id": "po_1Qmurbnc7IHxzVNvnK4reLUu",
+    "date": "2026-09-28",
+    "amount": "537.96",
+    "transactions": 19,
+    "has_charge_without_order": false
+   },
+   {
+    "payout_id": "po_1Qu54W4FpG91VmcWnR3jALtB",
+    "date": "2026-10-05",
+    "amount": "429.76",
+    "transactions": 18,
+    "has_charge_without_order": false
+   },
+   {
+    "payout_id": "po_1QKJiPLY0OYOVeVCzFqkqkbN",
+    "date": "2026-10-12",
+    "amount": "826.38",
+    "transactions": 17,
+    "has_charge_without_order": true
+   },
+   {
+    "payout_id": "po_1QOsmQjzdrNnnHtdcJaXvfFb",
+    "date": "2026-10-19",
+    "amount": "609.54",
+    "transactions": 16,
+    "has_charge_without_order": false
+   },
+   {
+    "payout_id": "po_1QlsdzCS8UTTbQK7uNe8Hnvs",
+    "date": "2026-10-26",
+    "amount": "383.80",
+    "transactions": 17,
+    "has_charge_without_order": false
+   },
+   {
+    "payout_id": "po_1Qsf5pppDT1tHvksTb07bXGO",
+    "date": "2026-11-02",
+    "amount": "1690.40",
+    "transactions": 24,
+    "has_charge_without_order": true
+   },
+   {
+    "payout_id": "po_1QccHQ7947rjD1XCUX4yl4Fa",
+    "date": "2026-11-09",
+    "amount": "496.84",
+    "transactions": 13,
+    "has_charge_without_order": false
+   },
+   {
+    "payout_id": "po_1QowlEO9dD1I8cjNy8zQyznR",
+    "date": "2026-11-16",
+    "amount": "474.64",
+    "transactions": 13,
+    "has_charge_without_order": false
+   },
+   {
+    "payout_id": "po_1Qp2No4c6aHUaXPWqX8MYfgn",
+    "date": "2026-11-23",
+    "amount": "1363.24",
+    "transactions": 22,
+    "has_charge_without_order": true
+   },
+   {
+    "payout_id": "po_1Qz696sFEcmEowvEpH9XVVW3",
+    "date": "2026-11-30",
+    "amount": "1120.00",
+    "transactions": 24,
+    "has_charge_without_order": false
+   }
+  ],
+  "transactions_not_paid_out_by_2026-11-30": [
+   "txn_3QZPSXqN99LGepsdso395U3",
+   "txn_3QlcfpzniV98EVYd3RrPnlm",
+   "txn_3Qbxtj6MZCrG6KZJDQ9nkHc",
+   "txn_3QJJsxF1PkK3pqqdF1tv26c",
+   "txn_3QYS4NrSetbVfnJdbKmkW38",
+   "txn_3Q2lyVfbA1V7Pvj2pHB8DEP"
+  ]
+ },
+ "bank": {
+  "opening_balance_2026-08-01": "4215.30",
+  "by_month": {
+   "2026-08": {
+    "rows": 7,
+    "credits": "2675.00",
+    "debits": "-889.00",
+    "stripe_payouts_received": "2675.00",
+    "closing_balance": "6001.30",
+    "dates_with_day_le_12_ambiguous": 4
+   },
+   "2026-09": {
+    "rows": 9,
+    "credits": "3533.53",
+    "debits": "-1743.00",
+    "stripe_payouts_received": "3533.53",
+    "closing_balance": "7791.83",
+    "dates_with_day_le_12_ambiguous": 4
+   },
+   "2026-10": {
+    "rows": 10,
+    "credits": "2249.48",
+    "debits": "-1317.60",
+    "stripe_payouts_received": "2249.48",
+    "closing_balance": "8723.71",
+    "dates_with_day_le_12_ambiguous": 8
+   },
+   "2026-11": {
+    "rows": 12,
+    "credits": "5145.12",
+    "debits": "-2365.80",
+    "stripe_payouts_received": "5145.12",
+    "closing_balance": "11503.03",
+    "dates_with_day_le_12_ambiguous": 6
+   }
+  },
+  "every_payout_in_bank_same_day_same_amount": true,
+  "payees_with_non_ascii": [
+   "Céramique Dupré SARL",
+   "Teehaus Müller GmbH"
+  ]
+ },
+ "customers": {
+  "customers_in_list": 64,
+  "customers_with_zip_leading_zero": 50,
+  "customers_with_orders_by_2026-11-01": 59,
+  "customers_with_more_than_one_order_aug_oct": 46,
+  "top_by_total_spent_2026-11-01": [
+   {
+    "customer_id": "7537119098253",
+    "name": "Finley Northam",
+    "email": "finley.northam@example.com",
+    "total_spent": "592.03",
+    "orders": 14
+   },
+   {
+    "customer_id": "7138703475527",
+    "name": "Sage Dunmore",
+    "email": "sage.dunmore@example.com",
+    "total_spent": "529.41",
+    "orders": 13
+   },
+   {
+    "customer_id": "7413384457477",
+    "name": "Gray Jessop",
+    "email": "gray.jessop@example.com",
+    "total_spent": "393.29",
+    "orders": 9
+   }
+  ],
+  "sum_total_spent_2026-11-01": "7589.79",
+  "empty_columns": [
+   "Default Address Company",
+   "Note"
+  ]
+ },
+ "sales_report": {
+  "data_rows_excluding_total": 92,
+  "total_row_orders": 213,
+  "total_row": {
+   "gross": "6640.00",
+   "discounts": "-55.45",
+   "returns": "-362.50",
+   "net": "6222.05",
+   "shipping": "825.00",
+   "taxes": "497.78",
+   "total": "7544.83"
+  },
+  "days_with_returns": 13,
+  "most_negative_return_day": [
+   "2026-09-19",
+   "-58.00"
+  ]
+ },
+ "stock_list": {
+  "data_rows_excluding_total": 14,
+  "skus": [
+   "00412",
+   "00418",
+   "00733",
+   "01095",
+   "02210",
+   "03307",
+   "04450",
+   "05012",
+   "08800",
+   "10233",
+   "10240",
+   "11005",
+   "20017",
+   "20018"
+  ],
+  "skus_with_leading_zero": [
+   "00412",
+   "00418",
+   "00733",
+   "01095",
+   "02210",
+   "03307",
+   "04450",
+   "05012",
+   "08800"
+  ],
+  "on_hand_total": 355,
+  "stock_value_total": "1803.40",
+  "on_hand": {
+   "00412": 24,
+   "00418": 22,
+   "00733": 52,
+   "01095": 40,
+   "02210": 8,
+   "03307": 36,
+   "04450": 27,
+   "05012": 20,
+   "08800": 5,
+   "10233": 6,
+   "10240": 5,
+   "11005": 6,
+   "20017": 42,
+   "20018": 62
+  }
+ },
+ "overlaps_and_corrections": {
+  "orders_in_both_september_and_october_files": [
+   "#1138",
+   "#1139",
+   "#1140",
+   "#1141"
+  ],
+  "their_sum_Total": "225.46",
+  "their_line_rows": 6,
+  "corrected_october_adds_orders": [
+   "#1209",
+   "#1210",
+   "#1211",
+   "#1212",
+   "#1213"
+  ],
+  "corrected_october_added_sum_Total": "122.74",
+  "corrected_october_refund_changed_orders": [
+   "#1197"
+  ],
+  "corrected_october_refunded_delta": "34.56"
+ },
+ "keys_and_links": {
+  "keys": {
+   "shopify orders": "Name (`#1001`) or Id (13 digits) identifies an order; a line is (Name, row order). Order-level columns are filled on an order's first line only.",
+   "stripe payout reconciliation": "balance_transaction_id; automatic_payout_id groups a payout",
+   "bank statement": "no key column; (Booking date, Description, Amount) is unique in this data",
+   "customers": "Customer ID (13 digits); Email is unique too",
+   "stock list": "SKU (5 digits, text, leading zeros)",
+   "sales report": "Day (one row per day) plus a Total row that is not a day"
+  },
+  "links": [
+   {
+    "from": "orders.Payment References (first id)",
+    "to": "stripe.charge_id",
+    "kind": "one charge per order"
+   },
+   {
+    "from": "orders.Payment References (later ids)",
+    "to": "stripe.source_id where reporting_category = 'refund'",
+    "kind": "one per refund, once the refund exists at export time"
+   },
+   {
+    "from": "orders.Name",
+    "to": "stripe.description ('Shopify order #1001')",
+    "kind": "text"
+   },
+   {
+    "from": "orders.Lineitem sku",
+    "to": "stock.SKU",
+    "kind": "many to one; both are 5-digit text codes"
+   },
+   {
+    "from": "orders.Email",
+    "to": "customers.Email",
+    "kind": "many to one (Shopify's order export has no customer id)"
+   },
+   {
+    "from": "stripe.automatic_payout_id",
+    "to": "bank.Description ('STRIPE PAYOUTS po_...')",
+    "kind": "one bank credit per payout, same day, amount = sum(net)"
+   }
+  ],
+  "counts_aug_oct": {
+   "orders": 213,
+   "orders_with_matching_stripe_charge": 213,
+   "stripe_charges_without_order_paid_out_aug_oct": 3,
+   "distinct_order_emails": 59,
+   "distinct_order_emails_in_customer_list": 59,
+   "distinct_skus_sold": 14
+  }
+ },
+ "november": {
+  "schema_changes": [
+   {
+    "file": "bank/bank_statement_2026-11.csv",
+    "change": "column `Payee` renamed to `Counterparty`"
+   },
+   {
+    "file": "shopify/orders_export_2026-11.csv",
+    "change": "`Billing Zip` and `Shipping Zip` hold ZIP+4 codes (`02134-1234`) for some orders: the column is no longer all digits",
+    "orders_with_zip4": 36
+   },
+   {
+    "file": "shopify/orders_export_2026-11.csv",
+    "change": "times carry -0500 (EST) instead of -0400 from 1 November 02:00"
+   }
+  ],
+  "corrected_file": "shopify/orders_export_2026-10.csv replaced in place by the export of 3 November",
+  "new_files": [
+   "shopify/orders_export_2026-11.csv",
+   "stripe/payout_reconciliation_2026-11.csv",
+   "bank/bank_statement_2026-11.csv"
+  ],
+  "net_sales_change_vs_october": "749.40",
+  "orders_change_vs_october": -3,
+  "first_order": "#1214"
+ },
+ "files": {
+  "stage1/shopify/orders_export_2026-08.csv": {
+   "orders": 68,
+   "data_rows": 95,
+   "order_names_first_last": [
+    1001,
+    1068
+   ],
+   "sum_Subtotal": "2191.40",
+   "sum_Shipping": "280.00",
+   "sum_Taxes": "175.31",
+   "sum_Total": "2646.71",
+   "sum_Discount_Amount": "42.10",
+   "sum_Refunded_Amount": "125.51",
+   "sum_Lineitem_quantity": 130,
+   "financial_status": {
+    "paid": 63,
+    "partially_refunded": 1,
+    "refunded": 4
+   },
+   "kept_by_created_month": {
+    "2026-08": "2521.20"
+   },
+   "orders_by_created_month": {
+    "2026-08": 68
+   }
+  },
+  "stage1/shopify/orders_export_2026-09.csv": {
+   "orders": 73,
+   "data_rows": 116,
+   "order_names_first_last": [
+    1069,
+    1141
+   ],
+   "sum_Subtotal": "2439.55",
+   "sum_Shipping": "280.00",
+   "sum_Taxes": "195.17",
+   "sum_Total": "2914.72",
+   "sum_Discount_Amount": "10.95",
+   "sum_Refunded_Amount": "272.92",
+   "sum_Lineitem_quantity": 163,
+   "financial_status": {
+    "paid": 65,
+    "refunded": 8
+   },
+   "kept_by_created_month": {
+    "2026-09": "2416.34",
+    "2026-10": "225.46"
+   },
+   "orders_by_created_month": {
+    "2026-09": 69,
+    "2026-10": 4
+   }
+  },
+  "stage1/shopify/orders_export_2026-10.csv": {
+   "orders": 71,
+   "data_rows": 101,
+   "order_names_first_last": [
+    1138,
+    1208
+   ],
+   "sum_Subtotal": "2062.60",
+   "sum_Shipping": "310.00",
+   "sum_Taxes": "165.01",
+   "sum_Total": "2537.61",
+   "sum_Discount_Amount": "2.40",
+   "sum_Refunded_Amount": "53.06",
+   "sum_Lineitem_quantity": 131,
+   "financial_status": {
+    "paid": 70,
+    "refunded": 1
+   },
+   "kept_by_created_month": {
+    "2026-10": "2484.55"
+   },
+   "orders_by_created_month": {
+    "2026-10": 71
+   }
+  },
+  "stage2/shopify/orders_export_2026-10.csv": {
+   "orders": 76,
+   "data_rows": 108,
+   "order_names_first_last": [
+    1138,
+    1213
+   ],
+   "sum_Subtotal": "2153.10",
+   "sum_Shipping": "335.00",
+   "sum_Taxes": "172.25",
+   "sum_Total": "2660.35",
+   "sum_Discount_Amount": "2.40",
+   "sum_Refunded_Amount": "87.62",
+   "sum_Lineitem_quantity": 138,
+   "financial_status": {
+    "paid": 74,
+    "partially_refunded": 1,
+    "refunded": 1
+   },
+   "kept_by_created_month": {
+    "2026-10": "2572.73"
+   },
+   "orders_by_created_month": {
+    "2026-10": 76
+   }
+  },
+  "stage2/shopify/orders_export_2026-11.csv": {
+   "orders": 73,
+   "data_rows": 105,
+   "order_names_first_last": [
+    1214,
+    1286
+   ],
+   "sum_Subtotal": "2922.50",
+   "sum_Shipping": "285.00",
+   "sum_Taxes": "233.80",
+   "sum_Total": "3441.30",
+   "sum_Discount_Amount": "0.00",
+   "sum_Refunded_Amount": "100.32",
+   "sum_Lineitem_quantity": 144,
+   "financial_status": {
+    "paid": 70,
+    "refunded": 3
+   },
+   "kept_by_created_month": {
+    "2026-11": "3340.98"
+   },
+   "orders_by_created_month": {
+    "2026-11": 73
+   }
+  },
+  "stage1/stripe/payout_reconciliation_2026-08.csv": {
+   "data_rows": 66,
+   "sum_gross": "2777.55",
+   "sum_fee": "102.55",
+   "sum_net": "2675.00"
+  },
+  "stage1/bank/bank_statement_2026-08.csv": {
+   "data_rows": 7,
+   "title_lines": 4,
+   "sum_Amount": "1786.00",
+   "first_booking_date": "2026-08-01",
+   "last_booking_date": "2026-08-31",
+   "amount_column": "Amount",
+   "payee_column": "Payee"
+  },
+  "stage1/stripe/payout_reconciliation_2026-09.csv": {
+   "data_rows": 73,
+   "sum_gross": "3666.15",
+   "sum_fee": "132.62",
+   "sum_net": "3533.53"
+  },
+  "stage1/bank/bank_statement_2026-09.csv": {
+   "data_rows": 9,
+   "title_lines": 4,
+   "sum_Amount": "1790.53",
+   "first_booking_date": "2026-09-01",
+   "last_booking_date": "2026-09-28",
+   "amount_column": "Amount",
+   "payee_column": "Payee"
+  },
+  "stage1/stripe/payout_reconciliation_2026-10.csv": {
+   "data_rows": 68,
+   "sum_gross": "2340.16",
+   "sum_fee": "90.68",
+   "sum_net": "2249.48"
+  },
+  "stage1/bank/bank_statement_2026-10.csv": {
+   "data_rows": 10,
+   "title_lines": 4,
+   "sum_Amount": "931.88",
+   "first_booking_date": "2026-10-01",
+   "last_booking_date": "2026-10-26",
+   "amount_column": "Amount",
+   "payee_column": "Payee"
+  },
+  "stage2/stripe/payout_reconciliation_2026-11.csv": {
+   "data_rows": 96,
+   "sum_gross": "5331.30",
+   "sum_fee": "186.18",
+   "sum_net": "5145.12"
+  },
+  "stage2/bank/bank_statement_2026-11.csv": {
+   "data_rows": 12,
+   "title_lines": 4,
+   "sum_Amount": "2779.32",
+   "first_booking_date": "2026-11-01",
+   "last_booking_date": "2026-11-30",
+   "amount_column": "Amount",
+   "payee_column": "Counterparty"
+  }
+ },
+ "questions": [
+  {
+   "id": 1,
+   "question": "What was our revenue in September 2026?",
+   "answer": "2066.25 USD net sales",
+   "value": "2066.25",
+   "note": "net sales as defined in revenue_definition"
+  },
+  {
+   "id": 2,
+   "question": "Which month from August to October had the highest revenue, and how much more was it than the lowest?",
+   "answer": "2026-08, 31.60 USD more than 2026-10",
+   "value": {
+    "best": "2026-08",
+    "worst": "2026-10",
+    "difference": "31.60"
+   }
+  },
+  {
+   "id": 3,
+   "question": "How many orders did we get in October, and how many of them were refunded in full or in part?",
+   "answer": "76 orders; 2 had a refund",
+   "value": {
+    "orders": 76,
+    "refunded": 2
+   }
+  },
+  {
+   "id": 4,
+   "question": "What were our three best-selling products by units from August to October?",
+   "answer": "Sencha Green Tea 100g (00412): 77 units; Jasmine Pearls 50g (00418): 53 units; Earl Grey Blue Flower 100g (00733): 43 units",
+   "value": [
+    {
+     "sku": "00412",
+     "units": 77
+    },
+    {
+     "sku": "00418",
+     "units": 53
+    },
+    {
+     "sku": "00733",
+     "units": 43
+    }
+   ]
+  },
+  {
+   "id": 5,
+   "question": "Which products are below their reorder level in the end-of-October stock count?",
+   "answer": "Rooibos Vanilla 100g (02210): 8 on hand, reorder at 12; Tea Sampler Box (08800): 5 on hand, reorder at 8; Glass Teapot 600ml (10240): 5 on hand, reorder at 6",
+   "value": [
+    "02210",
+    "08800",
+    "10240"
+   ]
+  },
+  {
+   "id": 6,
+   "question": "How much did we pay Stripe in fees for payments made from August to October?",
+   "answer": "383.77 USD (charges created 1 Aug - 31 Oct, UTC)",
+   "value": "383.77"
+  },
+  {
+   "id": 7,
+   "question": "Which Stripe payments from August to October do not belong to any shop order, and what do they add up to?",
+   "answer": "ch_3QwcmuHDGh5qiFxDNsRY65n 480.00 (Payment link: wholesale invoice W-1041 (Riverside Café LLC)); ch_3QXLMmWNxFPwAjF2WArRYTP 1236.40 (Payment link: wholesale invoice W-1042 (Northgate Coffee Bar)); ch_3QddA4AegzAH3sbiCiQqp2i 312.75 (Payment link: wholesale invoice W-1043 (Riverside Café LLC)); ch_3QhhB6t4kyuejfQHcVTfqlh 958.20 (Payment link: wholesale invoice W-1044 (Lakeside Bakehouse)); total 2987.35 USD",
+   "value": {
+    "charge_ids": [
+     "ch_3QwcmuHDGh5qiFxDNsRY65n",
+     "ch_3QXLMmWNxFPwAjF2WArRYTP",
+     "ch_3QddA4AegzAH3sbiCiQqp2i",
+     "ch_3QhhB6t4kyuejfQHcVTfqlh"
+    ],
+    "total_gross": "2987.35"
+   }
+  },
+  {
+   "id": 8,
+   "question": "Did every Stripe payout reach the bank, and how much arrived from Stripe in October?",
+   "answer": "yes, every payout is in the bank on its day with the same amount; 2249.48 USD in October",
+   "value": {
+    "all_matched": true,
+    "october": "2249.48"
+   }
+  },
+  {
+   "id": 9,
+   "question": "Who is our best customer by total spent, and how many customers ordered more than once from August to October?",
+   "answer": "Finley Northam (592.03 USD); 46 customers ordered more than once",
+   "value": {
+    "top_customer_id": "7537119098253",
+    "top_total_spent": "592.03",
+    "repeat_customers": 46
+   }
+  },
+  {
+   "id": 10,
+   "question": "How did November compare with October in revenue and orders?",
+   "answer": "November 2811.50 USD net sales from 73 orders, against October 2062.10 USD from 76 orders",
+   "value": {
+    "november_net_sales": "2811.50",
+    "november_orders": 73,
+    "october_net_sales": "2062.10",
+    "october_orders": 76
+   }
+  }
+ ]
+}

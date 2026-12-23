@@ -49,6 +49,9 @@ jobs:
       - name: sdist and wheel contain the web UI and the agent kit
         if: runner.os != 'Windows'
         run: sh scripts/check_dist.sh
+      - name: Shop acceptance test (known failures may only shrink; also reports the clean-install difference)
+        if: runner.os == 'Linux' && matrix.python == '3.12'
+        run: uv run python acceptance/run.py --deps both --check
       - name: End-to-end browser test
         if: runner.os == 'Linux' && matrix.python == '3.12'
         working-directory: web
