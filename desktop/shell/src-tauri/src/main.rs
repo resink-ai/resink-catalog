@@ -368,17 +368,86 @@ fn start_engine(app: &AppHandle, generation: u64) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Where a navigation in our windows may go. Our own start page, about:blank (WebView2 loads it on its own), the
+/// engine's pages, and the engine's blob: URLs (a CSV download) stay inside. An outside http or https address (a
+/// link the user clicked, the cloud sign-in page) opens in the system browser instead, never in our window.
+/// Everything else (file:, javascript:, other schemes) is refused.
 fn allowed_navigation(app: &AppHandle, url: &Url) -> bool {
-    let port = app.state::<State>().port.load(Ordering::SeqCst);
-    // our start page (tauri://localhost, or http://tauri.localhost on Windows), and about:blank, which WebView2
-    // loads on its own
-    let own = url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost") || url.as_str() == "about:blank";
-    let engine =
-        url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && port != 0 && url.port() == Some(port);
-    if !(own || engine) {
-        log(&format!("navigation refused: {}://{}", url.scheme(), url.host_str().unwrap_or("")));
+    match classify(url, app.state::<State>().port.load(Ordering::SeqCst)) {
+        Target::Inside => true,
+        Target::Browser => {
+            open_in_browser(url);
+            false
+        }
+        Target::Refused => {
+            log(&format!("navigation refused: {}:", url.scheme()));
+            false
+        }
     }
-    own || engine
+}
+
+#[derive(Debug, PartialEq)]
+enum Target {
+    Inside,
+    Browser,
+    Refused,
+}
+
+fn classify(url: &Url, port: u16) -> Target {
+    let engine_origin = |u: &Url| {
+        u.scheme() == "http" && u.host_str() == Some("127.0.0.1") && port != 0 && u.port() == Some(port)
+    };
+    let own = url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost") || url.as_str() == "about:blank";
+    if own || engine_origin(url) {
+        return Target::Inside;
+    }
+    if url.scheme() == "blob" {
+        // blob:http://127.0.0.1:<port>/<uuid>, made by the engine's page
+        return match Url::parse(url.path()) {
+            Ok(inner) if engine_origin(&inner) => Target::Inside,
+            _ => Target::Refused,
+        };
+    }
+    let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    if matches!(url.scheme(), "http" | "https") && url.host_str().is_some() && !loopback {
+        return Target::Browser;
+    }
+    Target::Refused
+}
+
+fn open_in_browser(url: &Url) {
+    // the host only: a sign-in URL carries a one-time state and challenge, which stay out of the log
+    log(&format!("opened in the system browser: {}://{}", url.scheme(), url.host_str().unwrap_or("")));
+    if let Err(e) = tauri_plugin_opener::open_url(url.as_str(), None::<&str>) {
+        log(&format!("could not open the system browser: {e}"));
+    }
+}
+
+/// window.open() and target="_blank" links: never a second webview. Outside addresses go to the system browser.
+fn new_window(app: &AppHandle, url: &Url) {
+    match classify(url, app.state::<State>().port.load(Ordering::SeqCst)) {
+        Target::Browser => open_in_browser(url),
+        Target::Inside => log("new window refused: an own page asked for a second window"),
+        Target::Refused => log(&format!("new window refused: {}:", url.scheme())),
+    }
+}
+
+/// A download (Download CSV): saved to the Downloads folder under its own name, never over an existing file, then
+/// shown in the file manager.
+fn download_destination(dir: &Path, suggested: &Path) -> PathBuf {
+    let name = suggested.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = if name.is_empty() { "download".to_string() } else { name };
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (name.clone(), String::new()),
+    };
+    let mut p = dir.join(&name);
+    let mut i = 1;
+    while p.exists() {
+        p = dir.join(format!("{stem} ({i}){ext}"));
+        i += 1;
+    }
+    p
 }
 
 /// A UI window replaces the current one (the start window, or the UI window of an engine that was restarted). Its
@@ -407,6 +476,40 @@ fn open_ui_window(app: &AppHandle, port: u16, token: &str) -> Result<(), Failure
         .min_inner_size(720.0, 480.0)
         .initialization_script(&script)
         .on_navigation(move |url| allowed_navigation(&nav, url))
+        .on_new_window({
+            let app = app.clone();
+            move |url, _features| {
+                new_window(&app, &url);
+                tauri::webview::NewWindowResponse::Deny
+            }
+        })
+        .on_download({
+            let app = app.clone();
+            move |_webview, event| match event {
+                tauri::webview::DownloadEvent::Requested { url, destination } => {
+                    if classify(&url, app.state::<State>().port.load(Ordering::SeqCst)) != Target::Inside {
+                        log(&format!("download refused: {}:", url.scheme()));
+                        return false;
+                    }
+                    let Ok(dir) = app.path().download_dir() else {
+                        log("download refused: no Downloads folder");
+                        return false;
+                    };
+                    let _ = std::fs::create_dir_all(&dir);
+                    *destination = download_destination(&dir, destination);
+                    true
+                }
+                tauri::webview::DownloadEvent::Finished { path, success, .. } => {
+                    let name = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+                    log(&format!("download finished: {} ({})", name.unwrap_or_default(), if success { "saved" } else { "failed" }));
+                    if let (true, Some(p)) = (success, path) {
+                        let _ = tauri_plugin_opener::reveal_item_in_dir(p);
+                    }
+                    true
+                }
+                _ => true,
+            }
+        })
         .on_page_load(|_w, p| {
             if p.event() == PageLoadEvent::Finished && p.url().host_str() == Some("127.0.0.1") {
                 log("ui page loaded");
@@ -535,6 +638,35 @@ mod tests {
         let l = "resink-catalog 0.0.3 listening on http://127.0.0.1:41234/#token=abc_DEF-123";
         assert_eq!(parse_listen_line(l), Some((41234, "abc_DEF-123".to_string())));
         assert_eq!(parse_listen_line("warning: something"), None);
+    }
+
+    #[test]
+    fn where_navigations_go() {
+        use super::{classify, Target};
+        let u = |s: &str| tauri::Url::parse(s).unwrap();
+        assert_eq!(classify(&u("http://127.0.0.1:4000/tables"), 4000), Target::Inside);
+        assert_eq!(classify(&u("blob:http://127.0.0.1:4000/5d1f"), 4000), Target::Inside);
+        assert_eq!(classify(&u("tauri://localhost/index.html"), 4000), Target::Inside);
+        assert_eq!(classify(&u("https://accounts.resink.ai/v1/device/authorize?x=1"), 4000), Target::Browser);
+        assert_eq!(classify(&u("http://example.com/"), 4000), Target::Browser);
+        assert_eq!(classify(&u("http://127.0.0.1:5000/"), 4000), Target::Refused); // another local service
+        assert_eq!(classify(&u("http://localhost:4000/"), 4000), Target::Refused);
+        assert_eq!(classify(&u("blob:https://example.com/5d1f"), 4000), Target::Refused);
+        assert_eq!(classify(&u("file:///etc/passwd"), 4000), Target::Refused);
+        assert_eq!(classify(&u("javascript:alert(1)"), 4000), Target::Refused);
+        assert_eq!(classify(&u("mailto:someone@example.com"), 4000), Target::Refused);
+    }
+
+    #[test]
+    fn downloads_never_overwrite() {
+        use super::download_destination;
+        let dir = std::env::temp_dir().join(format!("rc-dl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = download_destination(&dir, std::path::Path::new("/x/result.csv"));
+        assert_eq!(p, dir.join("result.csv"));
+        std::fs::write(&p, "a").unwrap();
+        assert_eq!(download_destination(&dir, std::path::Path::new("result.csv")), dir.join("result (1).csv"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

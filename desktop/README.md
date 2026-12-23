@@ -45,6 +45,10 @@ Other things the app does:
   the engine's own output (a traceback, say) and the log folder behind **Details**. When the engine says why it
   stopped (`error: the catalog is being restored; ...`), that sentence is the message.
 
+- **Outside addresses open in the system browser.** A click on an outside `http` or `https` link, a link that opens
+  a new tab, and the cloud sign-in for push open in the default browser, never inside the app's window and never in
+  a second app window. Other schemes (`file:`, `javascript:`, ...) are refused. Download CSV saves to the Downloads
+  folder (never over an existing file) and shows the file in the file manager.
 - **Single instance.** Opening the app a second time focuses the first window; there is only ever one engine.
 - **The same catalog as the command line.** The app uses the default catalog folder (`~/.resink-catalog`, or
   `RESINK_CATALOG_HOME`), so `resink-catalog` commands and MCP clients see the same tables.
