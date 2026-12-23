@@ -102,6 +102,11 @@ class TableBody(BaseModel):
     table: str  # 'namespace.table'
 
 
+class AnswerBody(BaseModel):
+    choice: str  # one of the question's choice ids
+    column: str | None = None  # to change an earlier date-order answer of an imported file: its column
+
+
 class ScanBody(BaseModel):
     apply: bool = False
     dropped: str | None = None  # 'reimport' or 'forget': what to do with sources whose table was dropped
@@ -366,6 +371,17 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
     def source_table(source_id: int, body: TableBody) -> dict:
         """Choose the table a proposed file imports into (the way out of a `clash`)."""
         return catalog().set_table(source_id, body.table)
+
+    @app.get("/api/v1/questions")
+    def questions() -> list[dict]:
+        """The files that wait for an answer before they import, each with its `question`."""
+        return catalog().questions()
+
+    @app.post("/api/v1/sources/{source_id}/answer")
+    def answer(source_id: int, body: AnswerBody) -> list[dict]:
+        """Answer a waiting file's question: the answer is remembered for the file and the later files of its
+        export, and the files waiting on it are imported. Returns their import results."""
+        return [r.as_dict() for r in catalog().answer(source_id, body.choice, body.column)]
 
     @app.post("/api/v1/roots")
     def add_root(body: RootBody) -> list[dict]:

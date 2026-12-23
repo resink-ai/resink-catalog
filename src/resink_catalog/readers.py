@@ -6,6 +6,10 @@ import codecs
 import hashlib
 import re
 import tempfile
+from collections.abc import Callable
+from dataclasses import dataclass
+from dataclasses import field as dc_field
+from datetime import date, datetime
 from pathlib import Path
 
 import duckdb
@@ -23,6 +27,31 @@ GENERATED = re.compile(r"^column\d+$")
 
 class ReadError(Exception):
     """The file could not be turned into a table; the message is shown to the user."""
+
+
+class NeedsAnswer(Exception):
+    """The file can be read, but not without a guess: it waits for the user's answer to `question`.
+
+    `question` is a dict: kind, column, text, examples (values from the file), choices (each an `id` and a
+    `label`), recommended (a choice id) and why (the reason for the recommendation)."""
+
+    def __init__(self, question: dict):
+        super().__init__(question["text"])
+        self.question = question
+
+
+@dataclass
+class Decisions:
+    """What the importer may use to settle a doubt without asking.
+
+    answers: the user's earlier answers for this source and its group, {(kind, column): choice id}.
+    siblings: the other files of the same repeated export (newest name first), read only when needed.
+    ask: False to never raise NeedsAnswer (reading column names only): the file is read as DuckDB reads it."""
+
+    answers: dict = dc_field(default_factory=dict)
+    siblings: Callable[[], list[Path]] = lambda: []
+    ask: bool = True
+    used: dict = dc_field(default_factory=dict)  # filled while reading: {column: how its date order was decided}
 
 
 def is_sqlite_file(path: Path) -> bool:
@@ -133,21 +162,25 @@ def csv_columns(path: Path) -> list[str]:
     if len(raw) > HEAD_BYTES:  # cut at the last whole line (a decoding error in the cut part is ignored)
         raw = raw[: raw.rfind(b"\n") + 1] or raw[:HEAD_BYTES]
         try:
-            return read_csv(path, _raw=raw).schema.names
+            return read_csv_notes(path, _raw=raw, decisions=Decisions(ask=False))[0].schema.names
         except ReadError:
             pass
-    return read_csv(path).schema.names
+    return read_csv_notes(path, decisions=Decisions(ask=False))[0].schema.names
 
 
 ZERO_OFFSET = re.compile(r"(\+00(:?00)?|Z)\s*$")
 
 
-def read_csv(path: Path, _raw: bytes | None = None) -> pa.Table:
-    return read_csv_notes(path, _raw)[0]
+def read_csv(path: Path, _raw: bytes | None = None, decisions: Decisions | None = None) -> pa.Table:
+    return read_csv_notes(path, _raw, decisions)[0]
 
 
-def read_csv_notes(path: Path, _raw: bytes | None = None) -> tuple[pa.Table, list[str]]:
-    """The CSV as an Arrow table, and notes on what was changed to make it importable."""
+def read_csv_notes(
+    path: Path, _raw: bytes | None = None, decisions: Decisions | None = None
+) -> tuple[pa.Table, list[str]]:
+    """The CSV as an Arrow table, and notes on what was changed to make it importable. Raises NeedsAnswer when the
+    file cannot be read without a guess (see `Decisions`)."""
+    decisions = decisions or Decisions()
     notes: list[str] = []
     try:
         text = _decode(path.read_bytes() if _raw is None else _raw)
@@ -182,6 +215,7 @@ def read_csv_notes(path: Path, _raw: bytes | None = None) -> tuple[pa.Table, lis
             except duckdb.Error:
                 raise ReadError(f"not a readable CSV: {msg}") from e
         table = _keep_offsets(table, utf8, notes)
+        table = _settle_dates(table, utf8, path, notes, decisions)
     if table.num_columns == 0:
         raise ReadError("the file is empty")
     if table.num_columns == 1 and re.search(r"[,;\t|]", table.schema.names[0]):
@@ -228,6 +262,217 @@ def _keep_offsets(table: pa.Table, utf8: Path, notes: list[str]) -> pa.Table:
             f"column {name}: the values carry a UTC offset (for example {example!r}), "
             "which an Iceberg timestamp cannot keep; stored as text, exactly as in the file"
         )
+    return table
+
+
+# ------------------------------------------------------------------ dates: day first or month first
+
+# `08/01/2026`, `8.1.26`, `08-01-2026 14:05`: day and month in an order the text does not say. Year-first dates
+# (`2026-08-01`, `2026/08/01`) are not matched: they are read year, month, day.
+SLASH_DATE = re.compile(
+    r"^\s*(\d{1,2})([/.\-])(\d{1,2})\2(\d{4}|\d{2})((?:[ T]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?)\s*$"
+)
+DAY_FIRST, MONTH_FIRST, AS_TEXT = "day_first", "month_first", "text"
+MONTHS = "January February March April May June July August September October November December".split()
+
+
+def _date_order(values: list[str]) -> tuple[str | None, str | None, str | None]:
+    """(order the values prove, a value that proves it, the separator) for a column of day/month dates, or
+    (None, None, sep) when every value can be read both ways. ('', None, None) when the column is not such a
+    column, or mixes both orders (then it is not a date column at all)."""
+    seps, day_first, month_first = set(), None, None
+    for v in values:
+        m = SLASH_DATE.match(v)
+        if not m:
+            return "", None, None
+        a, b = int(m.group(1)), int(m.group(3))
+        seps.add(m.group(2))
+        if a > 12 and day_first is None:
+            day_first = v
+        if b > 12 and month_first is None:
+            month_first = v
+    if len(seps) != 1 or (day_first and month_first):
+        return "", None, None
+    sep = seps.pop()
+    if day_first:
+        return DAY_FIRST, day_first, sep
+    if month_first:
+        return MONTH_FIRST, month_first, sep
+    return None, None, sep
+
+
+def _parse_date(v: str, order: str):
+    m = SLASH_DATE.match(v)
+    a, b, y, rest = int(m.group(1)), int(m.group(3)), m.group(4), m.group(5).strip()
+    day, month = (a, b) if order == DAY_FIRST else (b, a)
+    year = int(y) if len(y) == 4 else 2000 + int(y) if int(y) < 70 else 1900 + int(y)
+    if not rest:
+        return date(year, month, day)
+    parts = [float(x) for x in rest.lstrip("T ").split(":")]
+    sec = parts[2] if len(parts) > 2 else 0.0
+    return datetime(year, month, day, int(parts[0]), int(parts[1]), int(sec), round((sec - int(sec)) * 1e6))
+
+
+def _reading(v: str, order: str) -> str:
+    try:
+        d = _parse_date(v, order)
+    except ValueError:
+        return "not a date"
+    return f"{d.day} {MONTHS[d.month - 1]} {d.year}"
+
+
+def _span_days(values: list[str], order: str) -> int | None:
+    try:
+        days = [_parse_date(v, order) for v in values]
+    except ValueError:
+        return None
+    days = [d.date() if isinstance(d, datetime) else d for d in days]
+    return (max(days) - min(days)).days
+
+
+def _slash_columns(table: pa.Table, utf8: Path) -> tuple[dict, set[str], pa.Table]:
+    """The day/month date columns of a file: {column: (order, proof, separator, values)} (see `_date_order`),
+    which of them DuckDB typed as dates, and the file with those columns read as text. A text column whose every
+    value is such a date is included: DuckDB uses one date format per file, so a month-first column next to a
+    day-first one stays text, and it is evidence too."""
+    typed = {
+        f.name for f in table.schema if pa.types.is_date(f.type) or (pa.types.is_timestamp(f.type) and not f.type.tz)
+    }
+    text = [f.name for f in table.schema if pa.types.is_string(f.type) or pa.types.is_large_string(f.type)]
+    if not typed and not text:
+        return {}, set(), table
+    raw = (
+        duckdb.read_csv(str(utf8), sample_size=-1, dtype=dict.fromkeys(typed, "VARCHAR")).to_arrow_table()
+        if typed
+        else table
+    )
+    found = {}
+    for c in [f.name for f in table.schema if f.name in typed or f.name in text]:
+        values = [v for v in raw.column(c).to_pylist() if v not in (None, "")]
+        if not values:
+            continue
+        order, proof, sep = _date_order(values)
+        if order != "":
+            found[c] = (order, proof, sep, values)
+    return found, typed & set(found), raw
+
+
+def raw_date_columns(path: Path) -> dict[str, tuple[str | None, str | None, str | None]]:
+    """For each day/month date column of a CSV file: what order its values prove (see `_date_order`). Used to look
+    at the other files of a repeated export."""
+    try:
+        text = _decode(path.read_bytes())
+    except OSError:
+        return {}
+    with tempfile.TemporaryDirectory() as tmp:
+        utf8 = Path(tmp) / "data.csv"
+        utf8.write_text(text, encoding="utf-8", newline="")
+        try:
+            found, _, _ = _slash_columns(duckdb.read_csv(str(utf8), sample_size=-1).to_arrow_table(), utf8)
+        except duckdb.Error:
+            return {}
+    return {c: f[:3] for c, f in found.items()}
+
+
+def _date_question(column: str, values: list[str], sep: str, conflict: list[tuple[str, str, str]] | None) -> dict:
+    example = values[0]
+    spans = {o: _span_days(values, o) for o in (DAY_FIRST, MONTH_FIRST)}
+    if conflict:
+        text = (
+            f"Column {column}: the evidence disagrees on whether dates are day first or month first ("
+            + "; ".join(f"{where} shows {'day' if o == DAY_FIRST else 'month'} first: {v}" for where, o, v in conflict)
+            + ")."
+        )
+        recommended, why = conflict[0][1], f"{conflict[0][0]} shows it"
+    else:
+        text = (
+            f"Column {column}: every date can be read day first or month first, so {example} is "
+            f"{_reading(example, DAY_FIRST)} or {_reading(example, MONTH_FIRST)}. Which is it?"
+        )
+        d, m = spans[DAY_FIRST], spans[MONTH_FIRST]
+        if d is not None and m is not None and d != m:
+            recommended = DAY_FIRST if d < m else MONTH_FIRST
+            short, long_ = sorted((d, m))
+            why = f"read that way, the dates span {short} days instead of {long_}; not proof"
+        else:
+            recommended, why = AS_TEXT, "nothing in the file tells the two readings apart"
+    return {
+        "kind": "date_order",
+        "column": column,
+        "text": text,
+        "examples": values[:3],
+        "choices": [
+            {"id": DAY_FIRST, "label": f"day first: {example} is {_reading(example, DAY_FIRST)}"},
+            {"id": MONTH_FIRST, "label": f"month first: {example} is {_reading(example, MONTH_FIRST)}"},
+            {"id": AS_TEXT, "label": "keep the column as text"},
+        ],
+        "recommended": recommended,
+        "why": why,
+    }
+
+
+def _settle_dates(table: pa.Table, utf8: Path, path: Path, notes: list[str], decisions: Decisions) -> pa.Table:
+    """DuckDB picks day first or month first for a column like `08/01/2026` even when every value can be read both
+    ways. Such a column is read the way something proves: the user's earlier answer, the other files of the same
+    export, or another date column of this file. Without proof, or when the proofs disagree, it asks (NeedsAnswer).
+    A column whose own values prove the order is read that way, unless an earlier answer or another column says
+    otherwise (then it asks too)."""
+    every, typed, raw = _slash_columns(table, utf8)
+    if not typed:
+        return table
+    found = {c: every[c] for c in typed}
+    sibling_cache: list | None = None
+
+    def siblings():
+        nonlocal sibling_cache
+        if sibling_cache is None:
+            sibling_cache = [(p.name, raw_date_columns(p)) for p in decisions.siblings()]
+        return sibling_cache
+
+    for c, (own, proof, sep, values) in found.items():
+        answer = decisions.answers.get(("date_order", c))
+        proofs: list[tuple[str, str, str]] = []
+        if answer == AS_TEXT:  # the user's choice for the export holds, also when this file proves an order
+            decided, basis = AS_TEXT, {"basis": "answer"}
+        elif own:  # a column's own values decide it; other columns and files are evidence only without that
+            decided, basis = own, {"basis": "own", "shown": proof}
+        elif answer in (DAY_FIRST, MONTH_FIRST):
+            decided, basis = answer, {"basis": "answer"}
+        else:
+            sib = [(name, f[c][0], f[c][1]) for name, f in siblings() if c in f and f[c][0]]
+            others = [(f"column {o}", f[0], f[1]) for o, f in every.items() if o != c and f[0] and f[2] == sep]
+            proofs = sib or others
+            orders = {o for _, o, _ in proofs}
+            if len(orders) == 1:
+                decided = orders.pop()
+                basis = {"basis": "file" if sib else "column", "from": proofs[0][0], "shown": proofs[0][2]}
+            elif not decisions.ask:
+                continue  # reading column names only: leave it as DuckDB read it
+            else:
+                raise NeedsAnswer(_date_question(c, values, sep, proofs if len(orders) > 1 else None))
+        decisions.used[c] = {"order": decided, **basis}
+        i = table.schema.get_field_index(c)
+        if decided == AS_TEXT:
+            table = table.set_column(i, c, raw.column(c))
+            notes.append(
+                f"column {c}: kept as text, as you chose for this export"
+                + (
+                    f", although this file's dates show {'day' if own == DAY_FIRST else 'month'} first ({proof})"
+                    if own
+                    else " (day first or month first was not known)"
+                )
+            )
+            continue
+        column = raw.column(c).to_pylist()
+        parsed = [None if v in (None, "") else _parse_date(v, decided) for v in column]
+        kind = table.schema.field(c).type
+        table = table.set_column(i, pa.field(c, kind), pa.array(parsed, kind))
+        if not own:
+            how = "as you answered" if basis["basis"] == "answer" else f"as {basis['from']} shows ({basis['shown']})"
+            notes.append(
+                f"column {c}: every date could be read day first or month first ({values[0]}); read "
+                f"{'day' if decided == DAY_FIRST else 'month'} first, {how}"
+            )
     return table
 
 
@@ -301,10 +546,10 @@ def read_file(path: Path, fmt: str) -> pa.Table:
     return read_file_notes(path, fmt)[0]
 
 
-def read_file_notes(path: Path, fmt: str) -> tuple[pa.Table, list[str]]:
+def read_file_notes(path: Path, fmt: str, decisions: Decisions | None = None) -> tuple[pa.Table, list[str]]:
     """The file as an Arrow table, and notes on what was changed to make it importable."""
     if fmt == "csv":
-        return read_csv_notes(path)
+        return read_csv_notes(path, decisions=decisions)
     if fmt == "parquet":
         return read_parquet_notes(path)
     raise ReadError(f"unsupported format {fmt!r}")

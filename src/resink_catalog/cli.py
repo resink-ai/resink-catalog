@@ -152,6 +152,13 @@ def build_parser() -> argparse.ArgumentParser:
             q.add_argument(
                 "--forget-dropped", action="store_true", help="stop tracking the files whose table was dropped"
             )
+    an = sub.add_parser("answer", help="answer the question a file waits on; the file is then imported")
+    an.add_argument("source", help="the waiting file: its path, or its source id (shown by `questions`)")
+    an.add_argument("choice", help="one of the choices the question lists, e.g. day_first")
+    an.add_argument(
+        "--column", help="to change a date order answered earlier for a file that imported: the column (if several)"
+    )
+    qs = sub.add_parser("questions", help="list the files that wait for an answer, with their questions")
     rn = sub.add_parser("rename", help="rename a table; the files it came from follow it")
     rn.add_argument("table", help="'name' or 'namespace.name'")
     rn.add_argument("to", help="the new name, 'namespace.name'")
@@ -160,7 +167,7 @@ def build_parser() -> argparse.ArgumentParser:
     dr.add_argument("--yes", action="store_true", help="do not ask first")
     fg = sub.add_parser("forget", help="stop tracking a file (or the files of a table); no table is touched")
     fg.add_argument("what", help="a table 'namespace.name', or the path of a file")
-    for q in (rn, dr, fg):
+    for q in (an, qs, rn, dr, fg):
         q.add_argument("--home", type=Path, default=None, help="data directory")
         q.add_argument("--json", action="store_true", help="print machine-readable output")
     return parser
@@ -170,12 +177,49 @@ def _where(s: dict) -> str:
     return s["path"] if not s.get("member") else f"{s['path']} [{s['member']}]"
 
 
+# Exit code when nothing failed but some files wait for an answer (see `questions`); 1 is an error, 2 a usage error.
+WAITING = 3
+
+
+def _question_lines(sid: int, q: dict, indent: str = "          ") -> list[str]:
+    """A waiting file's question and the command for each answer."""
+    lines = [f"{indent}question: {q['text']}"]
+    for c in q["choices"]:
+        mark = "  (recommended: " + q["why"] + ")" if c["id"] == q.get("recommended") else ""
+        lines.append(f"{indent}  resink-catalog answer {sid} {c['id']:12} # {c['label']}{mark}")
+    return lines
+
+
+def _files(n: int) -> str:
+    return "1 file waits" if n == 1 else f"{n} files wait"
+
+
+def _result_lines(results) -> list[str]:
+    return [
+        line
+        for r in results
+        for line in [f"{r.outcome:9} {r.table:30} {r.path}" + (f"  ({r.error})" if r.error and not r.question else "")]
+        + [f"          note: {n}" for n in r.notes]
+        + (_question_lines(r.source_id, r.question) if r.question else [])
+    ]
+
+
 def _print(args, payload, lines) -> None:
     if args.json:
         print(json.dumps(payload, indent=2, default=str))
     else:
         for line in lines:
             print(line)
+
+
+def _source_id(cat: Catalog, source: str) -> int:
+    if source.isdigit():
+        return int(source)
+    path = str(Path(source).expanduser().resolve())
+    found = [s for s in cat.sources() if s["path"] == path]
+    if not found:
+        raise ImportErrorForUser(f"{source} is not a known file; run `resink-catalog questions` to list them")
+    return next((s["id"] for s in found if s["status"] == "waiting"), found[0]["id"])
 
 
 def _parse_types(pairs: list[str]) -> dict[str, str]:
@@ -219,8 +263,13 @@ def run_command(args) -> int:
                 lines.append(
                     "not data files, ignored: " + ", ".join(f"{n} {ext}" for ext, n in sorted(ignored.items()))
                 )
+            for s in by.get("waiting", []):
+                if s["question"]:
+                    lines += _question_lines(s["id"], s["question"])
             if todo:
                 lines.append(f"{len(todo)} to import. Nothing imported yet: run `resink-catalog import {args.path}`.")
+            if by.get("waiting"):
+                lines.append(f"{_files(len(by['waiting']))} for your answer before importing (see above).")
             if by.get("clash"):
                 lines.append(
                     f"{len(by['clash'])} files want a table name that another file wants too; they are not imported "
@@ -240,6 +289,8 @@ def run_command(args) -> int:
             _print(args, found, lines)
             if nothing:
                 return 1
+            if by.get("waiting"):
+                return WAITING
         elif args.command == "import":
             types = _parse_types(args.type)
             sqlite = args.path.is_file() and detect_format(args.path.expanduser().resolve()) == "sqlite"
@@ -256,12 +307,14 @@ def run_command(args) -> int:
                 results = cat.import_database(args.path, args.namespace)
             else:
                 results = [cat.import_file(args.path, args.table, types or None)]
-            lines = [
-                line
-                for r in results
-                for line in [f"{r.outcome:9} {r.table:30} {r.path}" + (f"  ({r.error})" if r.error else "")]
-                + [f"          note: {n}" for n in r.notes]
-            ]
+            lines = _result_lines(results)
+            asked = [r for r in results if r.outcome == "waiting"]
+            if asked:
+                lines.append(
+                    f"{_files(len(asked))} for your answer and {'was' if len(asked) == 1 else 'were'} not imported; "
+                    "the others were. "
+                    "Answer with the commands above."
+                )
             waiting = [
                 x for x in cat.sources("clash") if args.path.is_dir() and x["path"].startswith(str(args.path.resolve()))
             ]
@@ -274,11 +327,18 @@ def run_command(args) -> int:
             _print(args, [r.as_dict() for r in results], lines)
             for x in waiting:
                 print(f"not imported (name clash) {x['target_table']:30} {x['path']}", file=sys.stderr)
-            return 1 if waiting or any(r.outcome == "error" for r in results) else 0
+            if waiting or any(r.outcome == "error" for r in results):
+                return 1
+            return WAITING if asked else 0
         elif args.command == "preview":
             p = args.path.expanduser().resolve()
-            view = cat.preview(cat.register_file(p))
-            _print(args, view, _preview_lines(view))
+            sid = cat.register_file(p)
+            view = cat.preview(sid)
+            _print(
+                args,
+                view,
+                _preview_lines(view) + (_question_lines(sid, view["question"], "") if view["question"] else []),
+            )
             return 1 if view["error"] else 0
         elif args.command == "scan":
             if args.reimport_dropped and args.forget_dropped:
@@ -288,6 +348,9 @@ def run_command(args) -> int:
                 dropped="reimport" if args.reimport_dropped else "forget" if args.forget_dropped else None,
             )
             lines = [f"{k}: {len(v)}" for k, v in report.items()]
+            for w in report["waiting"]:
+                lines.append(f"  waiting: {w['source']}")
+                lines += _question_lines(w["id"], w["question"], "    ")
             if report["dropped"] and not (args.reimport_dropped or args.forget_dropped):
                 lines += [f"  dropped: {d}" for d in report["dropped"]]
                 lines.append(
@@ -295,6 +358,26 @@ def run_command(args) -> int:
                     "files again, or `--forget-dropped` to stop tracking them"
                 )
             _print(args, report, lines)
+            if report["waiting"]:
+                return WAITING
+        elif args.command == "questions":
+            waiting = cat.questions()
+            lines = [
+                line
+                for s in waiting
+                for line in [f"waiting   {s['target_table']:30} {_where(s)}"] + _question_lines(s["id"], s["question"])
+            ]
+            _print(args, waiting, lines or ["no file waits for an answer"])
+            if waiting:
+                return WAITING
+        elif args.command == "answer":
+            results = cat.answer(_source_id(cat, args.source), args.choice, args.column)
+            lines = _result_lines(results)
+            _print(args, [r.as_dict() for r in results], lines)
+            if any(r.outcome == "error" for r in results):
+                return 1
+            if any(r.outcome == "waiting" for r in results):
+                return WAITING
         elif args.command == "rename":
             done = cat.rename_table(args.table, args.to)
             _print(args, done, [f"renamed {done['renamed']} to {done['to']} ({done['sources']} source files follow)"])

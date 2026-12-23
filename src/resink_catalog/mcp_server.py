@@ -109,10 +109,14 @@ def build_server(get_catalog: Callable[[], Catalog]) -> MCPServer:
 
     @mcp.tool(annotations=READ_ONLY)
     def list_sources(
-        status: Annotated[str | None, Field(description="proposed, imported, changed, error or missing")] = None,
+        status: Annotated[
+            str | None, Field(description="proposed, imported, changed, waiting, error or missing")
+        ] = None,
     ) -> list[dict]:
-        """The files the catalog knows about: path, format, target table, status, error and row count."""
-        keep = ("id", "path", "format", "target_table", "mode", "status", "error", "rows", "last_import")
+        """The files the catalog knows about: path, format, target table, status, error and row count. A file with
+        status `waiting` is not imported until the user answers its `question` (in the app, or with
+        `resink-catalog answer`); tell the user, do not guess the answer."""
+        keep = ("id", "path", "format", "target_table", "mode", "status", "error", "rows", "last_import", "question")
         return _guard(lambda: [{k: s[k] for k in keep} for s in get_catalog().sources(status)])
 
     @mcp.tool(annotations=READ_ONLY)

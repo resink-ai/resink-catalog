@@ -126,7 +126,18 @@ uv run resink-catalog import sales.csv --table sales.monthly   # one file -> one
 uv run resink-catalog add-folder ~/exports                      # propose: finds files, groups repeated exports, imports nothing
 uv run resink-catalog import ~/exports                          # apply the proposal after you looked at it
 uv run resink-catalog scan [--apply]                            # re-check sources; --apply re-imports changed ones
+uv run resink-catalog questions                                 # the files that wait for your answer
+uv run resink-catalog answer FILE CHOICE                        # answer one; the file (and the files waiting with it) import
 ```
+
+### Files that wait for an answer
+
+The importer imports what is ready; a file it is unsure about **waits** with the status `waiting` and a question, and it never imports a guess silently. The files around it still import. When the data itself proves the answer, it acts and says so in a note on the import.
+
+- **Dates like `08/01/2026`** when every day and month in the column is 12 or less. A column whose own values prove the order (a day over 12) is read that way. Otherwise proof is looked for: your earlier answer, the other files of the same repeated export (one with `28/09/2026` shows day first), then another date column of the same file. Without proof, or when proofs disagree, the file asks, showing one value read both ways: `day_first`, `month_first`, or `text` (keep the column as text).
+- **A date order answer is remembered** for the file and the later files of its export (same folder, same name pattern: `sales_2026-10.csv`, `sales_2026-11.csv`). When a later file proves the other order, the earlier answer is replaced and every file read with it is read again, with a note; the same when an order taken from another file turns out wrong (then the file asks again if the files disagree). To change an answer yourself: `resink-catalog answer FILE day_first` (with `--column` if several); `text` stays `text` for the export, also when a later file proves an order, so the column keeps one type.
+- **Where it shows:** `import`, `add-folder`, `scan` and `questions` print the question and the command for each answer; the JSON output has `status: "waiting"` (or `outcome: "waiting"`) and a `question` object (`kind`, `column`, `text`, `examples`, `choices`, `recommended`, `why`). The web UI shows it in Folders, with a button for each choice. The MCP tool `list_sources` shows it to your AI, which cannot answer it.
+- **Exit codes:** `0` all imported, `1` an error, `2` a usage error, `3` nothing failed but some files wait for an answer.
 
 - Re-importing a file whose content (SHA-256) did not change does nothing. Changed content creates new snapshots (a replace is a delete plus an append, so two snapshots) and old snapshots stay queryable.
 - Files whose names differ only by digits or dates and whose columns match (`daily_2026-10-01.csv`, `daily_2026-10-02.csv`) go into one table with a `_source_file` column; re-importing one file replaces only its rows.
@@ -152,6 +163,7 @@ cat.query("select count(*) from shop.orders")  # read-only SQL over all tables (
 | `GET /api/v1/tables`, `GET /api/v1/tables/{name}` | tables, schema, snapshots |
 | `POST /api/v1/query` `{"sql", "limit"}` | read-only SQL; anything but one `SELECT` is refused with 400 |
 | `GET /api/v1/sources`, `POST /api/v1/roots`, `POST /api/v1/sources/import`, `POST /api/v1/sources/scan` | the same as the CLI |
+| `GET /api/v1/questions`, `POST /api/v1/sources/{id}/answer` `{"choice"}` | the files that wait for an answer; answering imports them |
 
 ## Reproduce the checks
 

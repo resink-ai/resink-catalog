@@ -24,7 +24,17 @@ from pyiceberg.expressions import EqualTo
 from .home import default_home, ensure_home, init_db
 from .lock import CatalogLock
 from .query import cancel_query, query_arrow, run_query
-from .readers import ReadError, apply_types, detect_format, file_hash, read_file_notes, skip_reason, type_name
+from .readers import (
+    Decisions,
+    NeedsAnswer,
+    ReadError,
+    apply_types,
+    detect_format,
+    file_hash,
+    read_file_notes,
+    skip_reason,
+    type_name,
+)
 from .restore_journal import recover as recover_interrupted_restore
 from .sqlite_reader import list_objects, read_table
 from .store import DEFAULT_NAMESPACE, open_iceberg, slug, split_name
@@ -33,10 +43,16 @@ log = logging.getLogger(__name__)
 
 SOURCE_COLUMN = "_source_file"  # present in tables built from several export files of one source
 SOURCE_FIELDS = (
-    "id root_id path member format content_hash target_table mode last_import status error rows column_types".split()
+    *"id root_id path member format content_hash target_table mode last_import status error rows".split(),
+    "column_types",
+    "question",
+    "date_basis",
 )
 DATE_PARTS = re.compile(r"(\d{4}[-_]?\d{2}[-_]?\d{2}|\d{8}|\d{4}[-_]\d{2}|\d+)")
 
+
+# Sources `import` takes up. A waiting source is tried again: another file of its export may now settle its question.
+PENDING = ("proposed", "changed", "error", "waiting")
 
 SOURCES_OF_TEXT = ("user", "ai")  # who wrote a tag or note
 MAX_TAG, MAX_TAGS_PER_CALL, MAX_NOTE = 64, 20, 5000
@@ -58,10 +74,11 @@ class ImportResult:
     source_id: int
     path: str
     table: str
-    outcome: str  # created | updated | unchanged | error
+    outcome: str  # created | updated | unchanged | error | skipped | waiting
     rows: int | None = None
     error: str | None = None
     notes: list[str] = dc_field(default_factory=list)  # what was changed to make the file importable
+    question: dict | None = None  # outcome 'waiting': what the user must answer (see readers.NeedsAnswer)
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -74,6 +91,18 @@ def _now() -> str:
 def _group_key(path: Path) -> str:
     """'sales_2026-10-01.csv' and 'sales_2026-10-02.csv' share the key 'sales_#'."""
     return DATE_PARTS.sub("#", path.stem.lower())
+
+
+def _file_scope(path: str, member: str, digest: str) -> str:
+    """Where an answer about one file's content holds: that file, as it is now."""
+    return f"file:{path}::{member}@{digest}"
+
+
+def _scope(path: str, member: str = "") -> str:
+    """Where an answer holds: the file's folder and name pattern (and table, for a database file), so the answer
+    about 'orders_2026-10.csv' also holds for 'orders_2026-11.csv' next to it."""
+    p = Path(path)
+    return str(p.parent / (_group_key(p) + p.suffix.lower())) + (f"::{member}" if member else "")
 
 
 class Catalog:
@@ -525,8 +554,13 @@ class Catalog:
         """What importing this source would produce: inferred types, the user's overrides and sample rows."""
         src = self.source(source_id)
         out: dict[str, Any] = {"source": src, "columns": [], "rows": [], "error": None, "notes": []}
+        out["question"] = None
         try:
-            inferred, out["notes"] = self._read_source(src)
+            try:
+                inferred, out["notes"] = self._read_source(src)
+            except NeedsAnswer as e:  # show the question, and the data as read before it is answered
+                out["question"] = e.question
+                inferred, out["notes"] = self._read_source(src, ask=False)
         except (ReadError, OSError) as e:
             out["error"] = str(e)
             return out
@@ -751,17 +785,157 @@ class Catalog:
             r = conn.execute("SELECT id FROM data_roots WHERE path = ?", (str(root),)).fetchone()
         if r is None:
             raise ImportErrorForUser(f"{root} was not added yet; run `resink-catalog add-folder {root}` first")
-        todo = [
-            s for s in self.sources() if s["root_id"] == r["id"] and s["status"] in ("proposed", "changed", "error")
-        ]
+        todo = [s for s in self.sources() if s["root_id"] == r["id"] and s["status"] in PENDING]
         return [self.import_source(s["id"]) for s in todo]
 
-    def _read_source(self, src) -> tuple[pa.Table, list[str]]:
+    def _read_source(self, src, ask: bool = True, decisions: Decisions | None = None) -> tuple[pa.Table, list[str]]:
         if src["format"] == "sqlite":
             return read_table(Path(src["path"]), src["member"])
-        return read_file_notes(Path(src["path"]), src["format"])
+        return read_file_notes(Path(src["path"]), src["format"], decisions or self._decisions(src, ask))
 
-    def import_source(self, source_id: int) -> ImportResult:
+    def _decisions(self, src, ask: bool = True) -> Decisions:
+        """The user's answers for the source (its export's, and this file's own), and the other files of its
+        export, to settle a doubt."""
+        scope = _scope(src["path"], src["member"])
+        scopes = [scope]
+        try:
+            scopes.append(_file_scope(src["path"], src["member"], file_hash(Path(src["path"]))))
+        except OSError:
+            pass
+        with closing(self._conn()) as conn:
+            answers = {
+                (r["kind"], r["column_name"]): r["answer"]
+                for r in conn.execute(
+                    f"SELECT kind, column_name, answer FROM answers WHERE scope IN ({', '.join('?' * len(scopes))})",
+                    scopes,
+                )
+            }
+            paths = [
+                r["path"]
+                for r in conn.execute(
+                    "SELECT path, member FROM data_sources WHERE id != ? AND format = ? AND member = ''",
+                    (src["id"], src["format"]),
+                )
+                if _scope(r["path"]) == scope
+            ]
+
+        def siblings() -> list[Path]:
+            return [Path(p) for p in sorted(paths, reverse=True) if Path(p).is_file()]
+
+        return Decisions(answers=answers, siblings=siblings, ask=ask)
+
+    def questions(self) -> list[dict]:
+        """Every source waiting for an answer, with its question."""
+        return self.sources("waiting")
+
+    def _store_answer(self, scope: str, kind: str, column: str, choice: str, source_id: int) -> None:
+        with closing(self._conn()) as conn, conn:
+            conn.execute(
+                "INSERT INTO answers (scope, kind, column_name, answer, source_id, created) VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(scope, kind, column_name) DO UPDATE SET answer = excluded.answer, "
+                "source_id = excluded.source_id, created = excluded.created",
+                (scope, kind, column, choice, source_id, _now()),
+            )
+
+    def _scope_sources(self, src) -> list[dict]:
+        scope = _scope(src["path"], src["member"])
+        return [s for s in self.sources() if s["id"] != src["id"] and _scope(s["path"], s["member"]) == scope]
+
+    def answer(self, source_id: int, choice: str, column: str | None = None) -> list[ImportResult]:
+        """Answer a waiting source's question, or change the date order answered earlier for an imported one.
+
+        A date order holds for the file and the other files of its export: every file of the export waiting on it,
+        or read with the earlier answer, is read (again) with this one. An answer about a Total row holds for that
+        file, as it is now, only."""
+        src = self.source(source_id)
+        q = src["question"]
+        if src["status"] != "waiting" or not q:
+            return self._change_date_answer(src, choice, column)
+        ids = [c["id"] for c in q["choices"]]
+        if choice not in ids:
+            raise ImportErrorForUser(f"choose one of {', '.join(ids)}")
+        if q["kind"] != "date_order":  # about this file's content only
+            digest = file_hash(Path(src["path"]))
+            self._store_answer(
+                _file_scope(src["path"], src["member"], digest), q["kind"], q.get("column") or "", choice, source_id
+            )
+            return [self.import_source(source_id)]
+        self._store_answer(_scope(src["path"], src["member"]), q["kind"], q.get("column") or "", choice, source_id)
+        same = [s["id"] for s in self._scope_sources(src) if s["status"] == "waiting"]
+        return [self.import_source(i) for i in [source_id, *same]]
+
+    def _change_date_answer(self, src, choice: str, column: str | None) -> list[ImportResult]:
+        answered = {c: u for c, u in (src["date_basis"] or {}).items() if u.get("basis") == "answer"}
+        if not answered:
+            raise ImportErrorForUser(
+                f"{_label(src)} is not waiting for an answer, and no date order of it was answered"
+            )
+        if column is None and len(answered) > 1:
+            raise ImportErrorForUser(f"name the column: one of {', '.join(answered)}")
+        column = column or next(iter(answered))
+        if column not in answered:
+            raise ImportErrorForUser(f"no date order was answered for column {column} of {_label(src)}")
+        if choice not in ("day_first", "month_first"):
+            raise ImportErrorForUser(
+                "choose day_first or month_first; a column cannot change between text and dates in a table that "
+                "exists: drop the table and import again to choose differently"
+            )
+        if answered[column]["order"] == "text":
+            raise ImportErrorForUser(
+                f"column {column} is kept as text; a column cannot change between text and dates in a table that "
+                "exists: drop the table and import again to choose differently"
+            )
+        for s in self._scope_sources(src):  # the data outranks an answer
+            u = (s["date_basis"] or {}).get(column) or {}
+            if u.get("basis") == "own" and u.get("order") != choice:
+                raise ImportErrorForUser(f"{Path(s['path']).name} shows {u['order'].replace('_', ' ')} ({u['shown']})")
+        self._store_answer(_scope(src["path"], src["member"]), "date_order", column, choice, src["id"])
+        why = f"column {column}: the date order answered for this export changed to {choice.replace('_', ' ')}"
+        todo = [src] + [
+            s
+            for s in self._scope_sources(src)
+            if s["status"] == "waiting" or ((s["date_basis"] or {}).get(column) or {}).get("basis") == "answer"
+        ]
+        return [self.import_source(s["id"], again=why if s["status"] != "waiting" else None) for s in todo]
+
+    def _after_import(self, src, used: dict) -> list[str]:
+        """A file whose own dates prove an order settles that order for its export: an earlier answer that says
+        otherwise is dropped, and every other file of the export read in the other order (from that answer, another
+        file or another column) is read again. Returns notes for the user."""
+        notes = []
+        scope = _scope(src["path"], src["member"])
+        for c, u in used.items():
+            if u.get("basis") != "own":
+                continue
+            order = u["order"]
+            with closing(self._conn()) as conn, conn:
+                gone = conn.execute(
+                    "DELETE FROM answers WHERE scope = ? AND kind = 'date_order' AND column_name = ? AND answer != ? "
+                    "AND answer != 'text'",
+                    (scope, c, order),
+                ).rowcount
+            if gone:
+                notes.append(
+                    f"column {c}: your earlier answer for this export is replaced: this file shows "
+                    f"{order.replace('_', ' ')} ({u['shown']})"
+                )
+            for s in self._scope_sources(src):
+                b = (s["date_basis"] or {}).get(c) or {}
+                stale = b and b.get("basis") != "own" and b.get("order") not in (order, "text")
+                if s["status"] == "waiting" or (stale and s["status"] in ("imported", "changed", "error")):
+                    why = f"column {c}: read again, because {Path(src['path']).name} shows "
+                    why += f"{order.replace('_', ' ')} ({u['shown']})"
+                    r = self.import_source(s["id"], again=None if s["status"] == "waiting" else why)
+                    if stale:
+                        notes.append(
+                            f"{Path(s['path']).name} was read again with column {c} "
+                            f"{order.replace('_', ' ')}: {r.outcome}"
+                        )
+        return notes
+
+    def import_source(self, source_id: int, again: str | None = None) -> ImportResult:
+        """Import one source. `again` reads it again although its content did not change, and says why in a note
+        (an order its dates were read in turned out wrong)."""
         with closing(self._conn()) as conn:
             src = conn.execute("SELECT * FROM data_sources WHERE id = ?", (source_id,)).fetchone()
         if src is None:
@@ -774,11 +948,17 @@ class Catalog:
             digest = file_hash(path)
         except OSError as e:
             return self._finish(src, "error", error=f"cannot read file: {e}", status="missing")
-        if src["status"] == "imported" and src["content_hash"] == digest and self._exists(target):
+        if not again and src["status"] == "imported" and src["content_hash"] == digest and self._exists(target):
             return ImportResult(source_id, src["path"], target, "unchanged", src["rows"])
         table_digest = None
+        decisions = self._decisions(src)
         try:
-            read, notes = self._read_source(src)
+            try:
+                read, notes = self._read_source(src, decisions=decisions)
+                if again:
+                    notes = [again, *notes]
+            except NeedsAnswer as e:  # the file waits; the files around it still import
+                return self._finish(src, "waiting", error=str(e), status="waiting", question=e.question)
             data = apply_types(read, json.loads(src["column_types"] or "{}"))
             if src["format"] == "sqlite":
                 # the file changed, but perhaps not this table: then there is nothing new to write
@@ -797,9 +977,17 @@ class Catalog:
             if "type" in str(e).lower() and self._exists(target):
                 hint = " (a column type cannot change on a table that already exists: drop the table and import again)"
             return self._finish(src, "error", error=f"{type(e).__name__}: {e}{hint}")
-        return self._finish(
-            src, "created" if created else "updated", rows=rows, digest=digest, notes=notes, table_digest=table_digest
+        result = self._finish(
+            src,
+            "created" if created else "updated",
+            rows=rows,
+            digest=digest,
+            notes=notes,
+            table_digest=table_digest,
+            date_basis=decisions.used,
         )
+        result.notes += self._after_import(src, decisions.used)
+        return result
 
     def _exists(self, name: str) -> bool:
         try:
@@ -809,7 +997,17 @@ class Catalog:
             return False
 
     def _finish(
-        self, src, outcome, rows=None, error=None, digest=None, status=None, notes=None, table_digest=None
+        self,
+        src,
+        outcome,
+        rows=None,
+        error=None,
+        digest=None,
+        status=None,
+        notes=None,
+        table_digest=None,
+        question=None,
+        date_basis=None,
     ) -> ImportResult:
         wrote = outcome in ("created", "updated")
         ok = wrote or outcome == "unchanged"
@@ -817,7 +1015,8 @@ class Catalog:
             conn.execute(
                 "UPDATE data_sources SET status = ?, error = ?, rows = COALESCE(?, rows), "
                 "content_hash = COALESCE(?, content_hash), last_import = COALESCE(?, last_import), "
-                "table_digest = COALESCE(?, table_digest) WHERE id = ?",
+                "table_digest = COALESCE(?, table_digest), question = ?, "
+                "date_basis = CASE WHEN ? THEN ? ELSE date_basis END WHERE id = ?",
                 (
                     status or ("imported" if ok else "error"),
                     error,
@@ -825,10 +1024,13 @@ class Catalog:
                     digest,
                     _now() if wrote else None,
                     table_digest,
+                    json.dumps(question) if question else None,
+                    wrote,
+                    json.dumps(date_basis) if date_basis else None,
                     src["id"],
                 ),
             )
-        return ImportResult(src["id"], src["path"], src["target_table"], outcome, rows, error, notes or [])
+        return ImportResult(src["id"], src["path"], src["target_table"], outcome, rows, error, notes or [], question)
 
     def scan(self, apply: bool = False, dropped: str | None = None) -> dict:
         """Re-check every source and every added folder. Marks changed and missing files, and proposes new ones.
@@ -844,6 +1046,7 @@ class Catalog:
             "dropped": [],
             "imported": [],
             "forgotten": [],
+            "waiting": [],  # files that wait for an answer: {"source", "id", "question"}
         }
         with closing(self._conn()) as conn:
             roots = [r["path"] for r in conn.execute("SELECT path FROM data_roots")]
@@ -865,6 +1068,9 @@ class Catalog:
                 elif dropped == "forget":
                     self.forget_source(s["id"])
                     report["forgotten"].append(_label(s))
+                continue
+            if s["status"] == "waiting":
+                report.setdefault("_waiting", []).append(s)
                 continue
             if s["status"] not in ("imported", "changed"):
                 continue
@@ -890,16 +1096,24 @@ class Catalog:
             else:
                 report["unchanged"].append(_label(s))
         ids = report.pop("_ids", [])
-        if apply:
+        waiting = report.pop("_waiting", [])
+        if apply:  # another file of the export may settle a waiting file's question now
+            ids += [(w["id"], _label(w)) for w in waiting]
+            waiting = []
             for sid, label in ids:
                 result = self.import_source(sid)
-                if result.outcome == "unchanged":
+                if result.outcome == "waiting":
+                    if label in report["changed"]:
+                        report["changed"].remove(label)
+                    waiting.append(self.source(sid))
+                elif result.outcome == "unchanged":
                     # the file changed but this table did not (a SQLite file holds many): no new snapshot, so it is
                     # not counted as changed or imported
                     report["changed"].remove(label)
                     report["unchanged"].append(label)
                 else:
                     report["imported"].append(result.as_dict())
+        report["waiting"] = [{"source": _label(w), "id": w["id"], "question": w["question"]} for w in waiting]
         return report
 
     def set_table(self, source_id: int, table: str) -> dict:
@@ -1052,6 +1266,9 @@ def _counts(snapshot) -> dict:
 def _source_dict(row) -> dict:
     d = dict(row)
     d["column_types"] = json.loads(d["column_types"]) if d.get("column_types") else {}
+    for k in ("question", "date_basis"):
+        if k in d:
+            d[k] = json.loads(d[k]) if d[k] else None
     return d
 
 

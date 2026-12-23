@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, changedTypes, TYPE_NAMES, type ImportResult, type Preview, type Root, type Source } from "./api";
+import { api, changedTypes, TYPE_NAMES, type ImportResult, type Preview, type Question, type Root, type Source } from "./api";
 import { Badge, DataTable, ErrorNote, statusTone } from "./components";
 import { fileName, plural } from "./format";
 
@@ -29,8 +29,14 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
 
   const summarize = (results: ImportResult[]) => {
     const failed = results.filter((r) => r.outcome === "error");
+    const waiting = results.filter((r) => r.outcome === "waiting");
     const changed = results.flatMap((r) => (r.notes ?? []).map((n) => `${r.table}: ${n}`));
-    setNotice(`${results.length - failed.length} imported, ${failed.length} failed.` + (changed.length ? `\n${changed.join("\n")}` : ""));
+    setNotice(
+      `${results.length - failed.length - waiting.length} imported, ${failed.length} failed` +
+        (waiting.length ? `, ${waiting.length} waiting for your answer (below)` : "") +
+        "." +
+        (changed.length ? `\n${changed.join("\n")}` : ""),
+    );
     setError(failed.length ? failed.map((f) => `${fileName(f.path)}: ${f.error}`).join("\n") : null);
   };
 
@@ -70,6 +76,7 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
       {roots.map((root) => {
         const mine = sources.filter((s) => s.path.startsWith(root.path));
         const pending = mine.filter((s) => ["proposed", "changed", "error"].includes(s.status)).length;
+        const waiting = mine.filter((s) => s.status === "waiting" && s.question);
         return (
           <section key={root.id} aria-label={root.path} className="card">
             <header className="row between">
@@ -79,6 +86,12 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
                 {mine.some((s) => s.status === "clash") && (
                   <div role="note" className="warn-note">
                     Some files want the same table name. They are not imported until you choose a name for each.
+                  </div>
+                )}
+                {waiting.length > 0 && (
+                  <div role="note" className="warn-note">
+                    {waiting.length === 1 ? "1 file waits" : `${waiting.length} files wait`} for your answer before
+                    importing; the other files are not held up. Choose an answer in the Status column.
                   </div>
                 )}
               </div>
@@ -123,7 +136,11 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
                       <td>
                         <Badge tone={statusTone(s.status)}>{s.status}</Badge>
                         {s.changed_since_import && <Badge tone="warn">file changed since import</Badge>}
-                        {s.error && <div className="muted small">{s.error}</div>}
+                        {s.status === "waiting" && s.question ? (
+                          <AnswerQuestion source={s} question={s.question} disabled={busy} onAnswer={(choice) => void guard(async () => summarize(await api.answer(s.id, choice)))} />
+                        ) : (
+                          s.error && <div className="muted small">{s.error}</div>
+                        )}
                       </td>
                       <td>
                         {s.status === "imported" && s.changed_since_import && (
@@ -170,6 +187,24 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
           </section>
         );
       })}
+    </div>
+  );
+}
+
+/** A waiting file's question, its choices as buttons, the recommended one marked. Answering imports the file. */
+export function AnswerQuestion({ source, question, disabled, onAnswer }: { source: Source; question: Question; disabled: boolean; onAnswer: (choice: string) => void }) {
+  return (
+    <div role="group" aria-label={`Question about ${fileName(source.path)}`} className="question">
+      <p className="small">{question.text}</p>
+      <div className="row">
+        {question.choices.map((c) => (
+          <button key={c.id} disabled={disabled} className={c.id === question.recommended ? "primary" : undefined} onClick={() => onAnswer(c.id)}>
+            {c.label}
+            {c.id === question.recommended ? " (recommended)" : ""}
+          </button>
+        ))}
+      </div>
+      {question.recommended && <p className="muted small">Recommended because {question.why}.</p>}
     </div>
   );
 }
@@ -236,6 +271,11 @@ export function SourceReview({ source, onDone }: { source: Source; onDone: (r: I
       <h3>Column types</h3>
       <p className="muted">{preview.total_rows ?? "?"} rows. The importer guessed these types; change any that are wrong.</p>
       <ErrorNote error={preview.error} />
+      {preview.question && (
+        <p role="note" className="warn-note">
+          This file waits for your answer (see its Status): {preview.question.text} The preview shows it as read before you answer.
+        </p>
+      )}
       {(preview.notes ?? []).map((n) => (
         <p key={n} role="note" className="muted small">{n}</p>
       ))}
