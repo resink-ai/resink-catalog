@@ -14,10 +14,11 @@ const THEME_ICON: Record<Theme, IconName> = { system: "monitor", light: "sun", d
 
 export type Section = "home" | "tables" | "folders" | "sql" | "settings";
 
+/** The place for a path (already moved to its new address by `usePath`). */
 export function sectionOf(path: string): Section {
-  if (path.startsWith("/folders")) return "folders";
-  if (path.startsWith("/sql")) return "sql";
-  if (path.startsWith("/tables")) return "tables";
+  if (path === "/data/folders") return "folders";
+  if (path === "/data" || path.startsWith("/data/")) return "tables";
+  if (path.startsWith("/queries")) return "sql";
   if (path.startsWith("/settings")) return "settings";
   return "home";
 }
@@ -25,8 +26,8 @@ export function sectionOf(path: string): Section {
 /** The main places, in the order of the sidebar. A place shows only once its screen exists. */
 const NAV: { to: string; label: string; icon: IconName; sections: Section[] }[] = [
   { to: "/", label: "Home", icon: "home", sections: ["home"] },
-  { to: "/tables", label: "Data", icon: "data", sections: ["tables", "folders"] },
-  { to: "/sql", label: "Queries", icon: "query", sections: ["sql"] },
+  { to: "/data", label: "Data", icon: "data", sections: ["tables", "folders"] },
+  { to: "/queries", label: "Queries", icon: "query", sections: ["sql"] },
   { to: "/settings", label: "Settings", icon: "gear", sections: ["settings"] },
 ];
 
@@ -37,7 +38,7 @@ export function App() {
 
   const health = useHealth(path);
   const section = sectionOf(path);
-  const selected = path.startsWith("/tables/") ? decodeURIComponent(path.slice("/tables/".length)) : null;
+  const selected = section === "tables" && path.startsWith("/data/") ? decodeURIComponent(path.slice("/data/".length)) : null;
   const link = (to: string, label: string, current: boolean, extra?: React.ReactNode, icon?: IconName) => (
     <a href={to} aria-current={current ? "page" : undefined} onClick={(e) => { e.preventDefault(); go(to); }}>
       {icon && <Icon name={icon} />}
@@ -83,8 +84,8 @@ export function App() {
       <main id="main" tabIndex={-1}>
         {(section === "tables" || section === "folders") && (
           <nav aria-label="Data" className="subnav">
-            {link("/tables", "Tables", section === "tables")}
-            {link("/folders", "Folders", section === "folders")}
+            {link("/data", "Data sets", section === "tables")}
+            {link("/data/folders", "Folders", section === "folders")}
           </nav>
         )}
         {section === "home" && <Home go={go} />}

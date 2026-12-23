@@ -25,7 +25,7 @@ test("signed out: the push button waits for a sign-in, and Sign in opens the add
   });
   render(<PushPanel name="shop.orders" blockers={[]} />);
   expect(await screen.findByText(/Not signed in/)).toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Push this table" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Push this data set" })).toBeDisabled();
   await userEvent.click(screen.getByRole("button", { name: "Sign in" }));
   expect(open).toHaveBeenCalledWith("https://accounts.test/authorize?x=1", "_blank", "noopener");
   expect(await screen.findByText(/Waiting for you to finish signing in/)).toBeInTheDocument();
@@ -56,19 +56,19 @@ test("signed in: Push starts the job, shows progress and then the pushed state",
   render(<PushPanel name="shop.orders" blockers={[]} />);
   expect(await screen.findByText(/pushes go to workspace/)).toHaveTextContent("Main");
   expect(screen.getByText("Never pushed.")).toBeInTheDocument();
-  await userEvent.click(screen.getByRole("button", { name: "Push this table" }));
-  expect(await screen.findByText("up to date")).toBeInTheDocument();
-  expect(screen.getByText(/Pushed 1 snapshot: 2 files, 2.0 KB uploaded/)).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Push this data set" }));
+  expect(await screen.findByText("Up to date")).toBeInTheDocument();
+  expect(screen.getByText(/Pushed 1 version: 2 files, 2.0 KB uploaded/)).toBeInTheDocument();
   expect(f.mock.calls.some((c) => c[1]?.method === "POST" && String(c[0]).endsWith("/tables/shop.orders/push"))).toBe(true);
 });
 
-test("a table that is behind says by how much", async () => {
+test("a data set that is behind says by how much", async () => {
   routes({
     "GET /api/v1/cloud": signedIn,
     "GET /api/v1/tables/shop.orders/push": { ...idle, targets: [{ workspace_id: "ws_main", target: "shop.orders", last_pushed_snapshot_id: "3", pushed_at: null, behind: 2, up_to_date: false }] },
   });
   render(<PushPanel name="shop.orders" blockers={[]} />);
-  expect(await screen.findByText("2 snapshots behind")).toBeInTheDocument();
+  expect(await screen.findByText("2 versions behind")).toBeInTheDocument();
 });
 
 test("over the included storage: the price is shown and nothing is sent until the user answers", async () => {
@@ -86,7 +86,7 @@ test("over the included storage: the price is shown and nothing is sent until th
   expect(dlg).toHaveTextContent("5,000 bytes");
   expect(dlg).toHaveTextContent("0.02 USD per month");
   expect(dlg).toHaveTextContent("Nothing has been sent yet");
-  expect(screen.getByRole("button", { name: "Push this table" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Push this data set" })).toBeDisabled();
   await userEvent.click(screen.getByRole("button", { name: "Cancel the push" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("push declined");
   const body = JSON.parse(String(f.mock.calls.find((c) => String(c[0]).endsWith("/confirm"))![1]!.body));
@@ -102,7 +102,7 @@ test("accepting the price continues the push", async () => {
   });
   render(<PushPanel name="shop.orders" blockers={[]} />);
   await userEvent.click(await screen.findByRole("button", { name: "Continue and pay" }));
-  await waitFor(() => expect(screen.getByText(/Pushed 1 snapshot/)).toBeInTheDocument());
+  await waitFor(() => expect(screen.getByText(/Pushed 1 version/)).toBeInTheDocument());
 });
 
 test("a failed push shows the cloud's reason, and sign out works", async () => {
@@ -119,9 +119,9 @@ test("a failed push shows the cloud's reason, and sign out works", async () => {
   expect(f.mock.calls.some((c) => String(c[0]).endsWith("/cloud/logout"))).toBe(true);
 });
 
-test("a table the cloud cannot take says why and cannot be pushed", async () => {
+test("a data set the cloud cannot take says why and cannot be pushed", async () => {
   routes({ "GET /api/v1/cloud": signedIn, "GET /api/v1/tables/shop.orders/push": idle });
   render(<PushPanel name="shop.orders" blockers={["delete files"]} />);
   expect(await screen.findByRole("note")).toHaveTextContent("delete files");
-  expect(screen.getByRole("button", { name: "Push this table" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Push this data set" })).toBeDisabled();
 });

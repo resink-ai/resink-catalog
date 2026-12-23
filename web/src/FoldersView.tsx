@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, changedTypes, TYPE_NAMES, type ImportResult, type Preview, type Question, type Root, type Source } from "./api";
-import { Badge, DataTable, ErrorNote, statusTone } from "./components";
+import { Badge, DataTable, ErrorNote, statusTone, statusWords, typeWords } from "./components";
 import { fileName, plural } from "./format";
 import { dataChanged } from "./Health";
 
@@ -63,13 +63,13 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
         className="row"
         onSubmit={(e) => {
           e.preventDefault();
-          if (path.trim()) void guard(async () => { const found = await api.addFolder(path.trim()); const skipped = found.filter((s) => s.status === "skipped").length; setNotice(`${plural(found.length - skipped, "file")} proposed${skipped ? `, ${skipped} skipped` : ""}. Nothing is imported until you confirm.`); setPath(""); });
+          if (path.trim()) void guard(async () => { const found = await api.addFolder(path.trim()); const skipped = found.filter((s) => s.status === "skipped").length; setNotice(`${plural(found.length - skipped, "file")} found${skipped ? `, ${skipped} skipped (not data)` : ""}. Nothing is imported until you confirm.`); setPath(""); });
         }}
       >
         <label htmlFor="folder-path">Folder on this computer</label>
         <input id="folder-path" value={path} onChange={(e) => setPath(e.target.value)} placeholder="/home/me/exports" />
         <button type="submit" disabled={busy || !path.trim()}>
-          Propose
+          Find files
         </button>
       </form>
       {notice && <p role="status" className="notice" style={{ whiteSpace: "pre-line" }}>{notice}</p>}
@@ -84,10 +84,10 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
             <header className="row between">
               <div>
                 <strong>{root.name}</strong> <span className="muted">{root.path}</span>
-                <div className="muted">{Object.entries(root.counts).map(([k, v]) => `${v} ${k}`).join(" · ")}</div>
+                <div className="muted">{Object.entries(root.counts).map(([k, v]) => `${v} ${statusWords(k).toLowerCase()}`).join(" · ")}</div>
                 {mine.some((s) => s.status === "clash") && (
                   <div role="note" className="warn-note">
-                    Some files want the same table name. They are not imported until you choose a name for each.
+                    Some files want the same data set name. They are not imported until you choose a name for each.
                   </div>
                 )}
                 {waiting.length > 0 && (
@@ -97,8 +97,8 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
                   </div>
                 )}
               </div>
-              <button disabled={busy || pending === 0} onClick={() => void guard(async () => summarize(await api.importFolder(root.path)))}>
-                Import {pending} pending
+              <button className={pending > 0 ? "primary" : undefined} disabled={busy || pending === 0} onClick={() => void guard(async () => summarize(await api.importFolder(root.path)))}>
+                Import {plural(pending, "file")}
               </button>
             </header>
             <div className="table-wrap">
@@ -107,8 +107,8 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
                 <thead>
                   <tr>
                     <th scope="col">File</th>
-                    <th scope="col">Table</th>
-                    <th scope="col">Mode</th>
+                    <th scope="col">Data set</th>
+                    <th scope="col">Each new file</th>
                     <th scope="col">Status</th>
                     <th scope="col"><span className="sr-only">Actions</span></th>
                   </tr>
@@ -127,17 +127,17 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
                       </td>
                       <td>
                         {s.status === "imported" ? (
-                          <a href={`/tables/${s.target_table}`} onClick={(e) => { e.preventDefault(); go(`/tables/${s.target_table}`); }}>{s.target_table}</a>
+                          <a href={`/data/${s.target_table}`} onClick={(e) => { e.preventDefault(); go(`/data/${s.target_table}`); }}>{s.target_table}</a>
                         ) : s.status === "clash" ? (
                           <ChooseName source={s} onDone={() => void refresh()} />
                         ) : (
                           s.target_table
                         )}
                       </td>
-                      <td>{s.status === "skipped" ? "" : s.mode === "append" ? "append (repeated export)" : "replace"}</td>
+                      <td>{s.status === "skipped" ? "" : s.mode === "append" ? "adds its rows (a repeated export)" : "replaces the data"}</td>
                       <td>
-                        <Badge tone={statusTone(s.status)}>{s.status}</Badge>
-                        {s.changed_since_import && <Badge tone="warn">file changed since import</Badge>}
+                        <Badge tone={statusTone(s.status)}>{statusWords(s.status)}</Badge>
+                        {s.changed_since_import && <Badge tone="warn">Changed since import</Badge>}
                         {s.repeats_unchecked && (
                           <div className="muted small">
                             Repeats are not checked for this export: {s.repeats_unchecked}.{" "}
@@ -167,9 +167,9 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
                             <button
                               disabled={busy}
                               onClick={() => void guard(async () => summarize(await api.importSource(s.id)))}
-                              aria-label={`Re-import ${s.target_table}`}
+                              aria-label={`Import ${s.target_table} again`}
                             >
-                              Re-import
+                              Import again
                             </button>{" "}
                             <button
                               disabled={busy}
@@ -235,7 +235,7 @@ export function ChooseName({ source, onDone }: { source: Source; onDone: () => v
         api.setTable(source.id, name.trim()).then(onDone, (err) => setError((err as Error).message));
       }}
     >
-      <label className="sr-only" htmlFor={`table-${source.id}`}>Table name for {fileName(source.path)}{source.member ? ` ${source.member}` : ""}</label>
+      <label className="sr-only" htmlFor={`table-${source.id}`}>Data set name for {fileName(source.path)}{source.member ? ` ${source.member}` : ""}</label>
       <input id={`table-${source.id}`} value={name} onChange={(e) => setName(e.target.value)} />
       <button type="submit" disabled={!name.trim() || name.trim() === source.target_table}>
         Use this name
@@ -286,8 +286,8 @@ export function SourceReview({ source, onDone }: { source: Source; onDone: (r: I
 
   return (
     <div className="review" role="region" aria-label={`Review ${fileName(source.path)}${source.member ? ` ${source.member}` : ""}`}>
-      <h3>Column types</h3>
-      <p className="muted">{preview.total_rows ?? "?"} rows. The importer guessed these types; change any that are wrong.</p>
+      <h3>What each column holds</h3>
+      <p className="muted">{preview.total_rows ?? "?"} rows. The app guessed what each column holds; change any that are wrong.</p>
       <ErrorNote error={preview.error} />
       {preview.question && (
         <p role="note" className="warn-note">
@@ -304,11 +304,11 @@ export function SourceReview({ source, onDone }: { source: Source; onDone: (r: I
             <select value={c.type} onChange={(e) => void refreshPreview({ ...types, [c.name]: e.target.value })} aria-label={`Type of ${c.name}`}>
               {TYPE_NAMES.map((t) => (
                 <option key={t} value={t}>
-                  {t}
+                  {typeWords(t)}
                 </option>
               ))}
             </select>
-            {c.type !== c.inferred && <span className="muted small">inferred {c.inferred}</span>}
+            {c.type !== c.inferred && <span className="muted small">guessed {typeWords(c.inferred)}</span>}
           </label>
         ))}
       </div>
@@ -317,7 +317,7 @@ export function SourceReview({ source, onDone }: { source: Source; onDone: (r: I
         <button className="primary" onClick={() => void doImport()} disabled={busy}>
           Import this file
         </button>
-        {Object.keys(changes).length > 0 && <span className="muted">with {Object.keys(changes).length} changed type(s)</span>}
+        {Object.keys(changes).length > 0 && <span className="muted">with {plural(Object.keys(changes).length, "column")} changed</span>}
       </div>
     </div>
   );

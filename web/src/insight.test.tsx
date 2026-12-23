@@ -36,7 +36,7 @@ test("Home shows the counts, recent work, and problems that link to where they a
   await userEvent.click(within(problems).getAllByRole("link", { name: "Fix in Folders" })[0]);
   expect(go).toHaveBeenCalledWith("/folders");
   await userEvent.click(within(screen.getByLabelText("Recent imports")).getByRole("link", { name: "chinook.tracks" }));
-  expect(go).toHaveBeenCalledWith("/tables/chinook.tracks");
+  expect(go).toHaveBeenCalledWith("/data/chinook.tracks");
   expect(within(screen.getByLabelText("Recent pushes")).getByText(/to chinook.tracks/)).toBeInTheDocument();
 });
 
@@ -44,10 +44,10 @@ test("Home with nothing to fix says so, and an empty catalog points at Folders",
   routes({ "GET /api/v1/overview": { ...overview, counts: { namespaces: 0, tables: 0, rows: 0, size_bytes: 0, sources: 0 }, problems: [], recent_imports: [], recent_pushes: [] } });
   const go = vi.fn();
   render(<Home go={go} />);
-  expect(await screen.findByText("all clear")).toBeInTheDocument();
+  expect(await screen.findByText("All clear")).toBeInTheDocument();
   expect(screen.getByText("No imports yet.")).toBeInTheDocument();
   await userEvent.click(screen.getByRole("link", { name: "Add a folder" }));
-  expect(go).toHaveBeenCalledWith("/folders");
+  expect(go).toHaveBeenCalledWith("/data/folders");
 });
 
 const profile = {
@@ -62,18 +62,18 @@ test("a profile is computed on demand and says when it only looked at a sample",
   const f = routes({ "GET /api/v1/tables/shop.t/profile": profile });
   render(<ProfilePanel name="shop.t" />);
   expect(f).not.toHaveBeenCalled(); // nothing runs until asked
-  await userEvent.click(screen.getByRole("button", { name: "Profile this table" }));
+  await userEvent.click(screen.getByRole("button", { name: "Profile this data set" }));
   expect(await screen.findByText(/Sampled: the first 200,000 of 900,000 rows/)).toBeInTheDocument();
-  const row = screen.getByRole("row", { name: /^n long/ });
+  const row = screen.getByRole("row", { name: /^n whole number/ });
   expect(within(row).getByText("10.0%")).toBeInTheDocument();
   expect(within(row).getByText("1,234")).toBeInTheDocument();
-  expect(within(screen.getByRole("row", { name: /^s string/ })).getByText("a (5), b (2)")).toBeInTheDocument();
+  expect(within(screen.getByRole("row", { name: /^s text/ })).getByText("a (5), b (2)")).toBeInTheDocument();
 });
 
 test("a profile that ran out of time says which columns are missing", async () => {
   routes({ "GET /api/v1/tables/shop.t/profile": { ...profile, sampled: false, timed_out: true, columns: [{ ...profile.columns[0] }, { ...profile.columns[1], unfinished: true, distinct: null }] } });
   render(<ProfilePanel name="shop.t" />);
-  await userEvent.click(screen.getByRole("button", { name: "Profile this table" }));
+  await userEvent.click(screen.getByRole("button", { name: "Profile this data set" }));
   expect(await screen.findByText(/Stopped after 20 seconds/)).toBeInTheDocument();
 });
 
@@ -84,37 +84,40 @@ const diffBody = {
   schema: { added: [{ name: "b", type: "string" }], dropped: [], renamed: [{ from: "x", to: "y" }], retyped: [{ name: "a", from: "int", to: "long" }] },
 };
 
-test("snapshots: open the rows of an old one, query as of it, and compare two", async () => {
+test("versions: open the rows of an old one, query it, and compare two; no engine ids are shown", async () => {
   const f = routes({
     "GET /api/v1/tables/shop.t/sample": { columns: ["id"], rows: [[1], [2]], snapshot_id: 1 },
     "GET /api/v1/tables/shop.t/diff": diffBody,
   });
   const go = vi.fn();
   render(<Versions name="shop.t" snapshots={snaps} go={go} />);
-  await userEvent.click(screen.getByRole("button", { name: "Rows as of snapshot 1" }));
-  expect(await screen.findByRole("heading", { name: "Rows as of snapshot 1" })).toBeInTheDocument();
+  expect(screen.getByRole("table", { name: "Versions" })).not.toHaveTextContent(/snapshot/i);
+  await userEvent.click(screen.getByRole("button", { name: "Rows of version 1" }));
+  expect(await screen.findByRole("heading", { name: "Rows of version 1" })).toBeInTheDocument();
   expect(String(f.mock.calls.find((c) => String(c[0]).includes("/sample"))![0])).toContain("snapshot_id=1");
-  await userEvent.click(screen.getByRole("button", { name: "Query as of snapshot 2" }));
-  expect(go).toHaveBeenCalledWith("/sql?table=shop.t&snapshot=2");
+  await userEvent.click(screen.getByRole("button", { name: "Query version 2" }));
+  expect(go).toHaveBeenCalledWith("/queries?table=shop.t&snapshot=2");
   expect(screen.getByRole("button", { name: "Compare the two selected" })).toBeDisabled();
-  await userEvent.click(screen.getByLabelText("Compare snapshot 3"));
-  await userEvent.click(screen.getByLabelText("Compare snapshot 1"));
+  await userEvent.click(screen.getByLabelText("Compare version 3"));
+  await userEvent.click(screen.getByLabelText("Compare version 1"));
   await userEvent.click(screen.getByRole("button", { name: "Compare the two selected" }));
-  const sec = await screen.findByLabelText("Changes between snapshots");
+  const sec = await screen.findByLabelText("Changes between versions");
+  expect(within(sec).getByRole("heading", { level: 3 })).toHaveTextContent("Version 1 → version 3");
   expect(String(f.mock.calls.find((c) => String(c[0]).includes("/diff"))![0])).toContain("from_snapshot=1&to_snapshot=3"); // oldest first
   expect(within(sec).getByText(/4 added/)).toBeInTheDocument();
-  expect(within(sec).getByText(/1 deleted/)).toBeInTheDocument();
-  const schema = within(sec).getByLabelText("Schema changes");
+  expect(within(sec).getByText(/1 removed/)).toBeInTheDocument();
+  const schema = within(sec).getByLabelText("Column changes");
   expect(within(schema).getByText(/added column/)).toHaveTextContent("b");
   expect(within(schema).getByText(/renamed/)).toHaveTextContent("x to y");
   expect(within(schema).getByText(/changed type/)).toHaveTextContent("int to long");
   expect(within(sec).getByRole("table", { name: "Rows added (sample)" }, ) ?? null).toBeTruthy();
 });
 
-test("opening the SQL page from a snapshot reads that snapshot and says so", async () => {
+test("opening Queries from an earlier version reads that version and says so", async () => {
   const f = routes({ "GET /api/v1/explore": bigExplore(1, 1), "GET /api/v1/queries": [], "POST /api/v1/query": { columns: ["n"], rows: [[3]], truncated: false } });
   render(<SqlView search="?table=db0.t0&snapshot=42" />);
-  expect(await screen.findByRole("note")).toHaveTextContent("db0.t0 as of snapshot 42");
+  expect(await screen.findByRole("note")).toHaveTextContent("an earlier version of db0.t0");
+  expect(screen.getByRole("tab", { name: "db0.t0 (earlier version)" })).toBeInTheDocument();
   await userEvent.click(screen.getByRole("button", { name: "Run" }));
   await screen.findByRole("cell", { name: "3" });
   const body = JSON.parse(String((f.mock.calls.find((c) => String(c[0]).endsWith("/api/v1/query"))![1] as RequestInit).body));
@@ -240,25 +243,25 @@ test("a result with no number says there is nothing to chart", () => {
   expect(screen.getByText(/no numeric column/)).toBeInTheDocument();
 });
 
-test("Home: a problem's file links straight to it in Folders, and counts say 1 table, 1 row", async () => {
+test("Home: a problem's file links straight to it in Folders, and counts say 1 folder, 1 data set, 1 row", async () => {
   routes({ "GET /api/v1/overview": { ...overview, counts: { namespaces: 1, tables: 1, rows: 1, size_bytes: 10, sources: 1 }, recent_imports: [{ table: "a.t", path: "/d/a.csv", member: "", rows: 1, at: "2026-12-03T10:00:00+00:00" }] } });
   const go = vi.fn();
   render(<Home go={go} />);
   const counts = await screen.findByLabelText("Counts");
-  expect(within(counts).getByText("namespace")).toBeInTheDocument();
-  expect(within(counts).getByText("table")).toBeInTheDocument();
+  expect(within(counts).getByText("folder")).toBeInTheDocument();
+  expect(within(counts).getByText("data set")).toBeInTheDocument();
   expect(within(counts).getByText("row")).toBeInTheDocument();
   expect(screen.getByText(/1 row · /)).toBeInTheDocument();
   await userEvent.click(screen.getByRole("link", { name: "Open bad.csv in Folders" }));
-  expect(go).toHaveBeenCalledWith("/folders?source=2");
+  expect(go).toHaveBeenCalledWith("/data/folders?source=2");
 });
 
-test("saving a query from an older snapshot says the snapshot is not kept", async () => {
+test("saving a query from an earlier version says the version is not kept", async () => {
   routes({ "GET /api/v1/explore": bigExplore(1, 1), "GET /api/v1/queries": [], "POST /api/v1/queries": { id: 1, name: "old", sql: "select 1", namespace: "db0", created_at: "", updated_at: "" } });
   render(<SqlView search="?table=db0.t0&snapshot=42" />);
   await userEvent.click(await screen.findByRole("button", { name: /^Saved/ }));
   expect(screen.getAllByRole("note").some((n) => /keeps only the SQL/.test(n.textContent ?? ""))).toBe(true); // before saving
   await userEvent.type(screen.getByLabelText("Save this query as"), "old");
   await userEvent.click(screen.getByRole("button", { name: "Save" }));
-  expect(await screen.findByText(/without the snapshot: opened later it reads the current data/)).toBeInTheDocument();
+  expect(await screen.findByText(/without the earlier version: opened later it reads the current data/)).toBeInTheDocument();
 });

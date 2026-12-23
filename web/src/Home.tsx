@@ -3,7 +3,7 @@ import { api, type Overview } from "./api";
 import { Badge, ErrorNote } from "./components";
 import { bytes, fileName, plural } from "./format";
 
-const PROBLEM_TONE: Record<string, "bad" | "warn"> = { error: "bad", missing: "bad", clash: "warn", skipped: "warn", dropped: "warn", changed: "warn" };
+const PROBLEM_TONE: Record<string, "bad" | "warn" | "plain"> = { error: "bad", missing: "bad", clash: "warn", skipped: "plain", dropped: "plain", changed: "warn" };
 
 /** The first page: what is here, what happened lately, and what needs attention, each with where to fix it. */
 export function Home({ go }: { go: (to: string) => void }) {
@@ -30,14 +30,14 @@ export function Home({ go }: { go: (to: string) => void }) {
     <div>
       <h2>Home</h2>
       <div className="stats" aria-label="Counts">
-        {stat(c.namespaces === 1 ? "namespace" : "namespaces", c.namespaces.toLocaleString())}
-        {stat(c.tables === 1 ? "table" : "tables", c.tables.toLocaleString())}
+        {stat(c.namespaces === 1 ? "folder" : "folders", c.namespaces.toLocaleString())}
+        {stat(c.tables === 1 ? "data set" : "data sets", c.tables.toLocaleString())}
         {stat(c.rows === 1 ? "row" : "rows", c.rows.toLocaleString())}
         {stat("on disk", bytes(c.size_bytes))}
       </div>
       {c.tables === 0 && (
         <p className="muted">
-          Nothing here yet. {link("/folders", "Add a folder")} of CSV, Parquet or SQLite files to get started.
+          Nothing here yet. {link("/data/folders", "Add a folder")} of CSV, Parquet or SQLite files to get started.
         </p>
       )}
 
@@ -45,7 +45,7 @@ export function Home({ go }: { go: (to: string) => void }) {
         <h3>Needs attention</h3>
         {ov.problems.length === 0 ? (
           <p>
-            <Badge tone="ok">all clear</Badge> <span className="muted">Nothing needs your attention.</span>
+            <Badge tone="ok">All clear</Badge> <span className="muted">Nothing needs your attention.</span>
           </p>
         ) : (
           <ul className="problems">
@@ -55,7 +55,7 @@ export function Home({ go }: { go: (to: string) => void }) {
                 <ul>
                   {p.items.map((i) => (
                     <li key={i.id} className="small">
-                      <a href={`/folders?source=${i.id}`} onClick={(e) => { e.preventDefault(); go(`/folders?source=${i.id}`); }} aria-label={`Open ${fileName(i.path)} in Folders`}>
+                      <a href={`/data/folders?source=${i.id}`} onClick={(e) => { e.preventDefault(); go(`/data/folders?source=${i.id}`); }} aria-label={`Open ${fileName(i.path)} in Folders`}>
                         <code>{fileName(i.path)}</code>
                       </a>
                       {i.member ? ` (${i.member})` : ""} <span className="muted">{i.why ?? ""}</span>
@@ -76,7 +76,7 @@ export function Home({ go }: { go: (to: string) => void }) {
           <ul>
             {ov.recent_imports.map((r, i) => (
               <li key={i}>
-                {link(`/tables/${r.table}`, r.table)} <span className="muted small">{r.rows === null ? "? rows" : plural(r.rows, "row")} · {new Date(r.at).toLocaleString()}</span>
+                {link(`/data/${r.table}`, r.table)} <span className="muted small">{r.rows === null ? "? rows" : plural(r.rows, "row")} · {new Date(r.at).toLocaleString()}</span>
               </li>
             ))}
           </ul>
@@ -87,7 +87,7 @@ export function Home({ go }: { go: (to: string) => void }) {
           <ul>
             {ov.recent_pushes.map((r, i) => (
               <li key={i}>
-                {link(`/tables/${r.table}`, r.table)} <span className="muted small">to {r.target} · {new Date(r.at).toLocaleString()}</span>
+                {link(`/data/${r.table}`, r.table)} <span className="muted small">to {r.target} · {new Date(r.at).toLocaleString()}</span>
               </li>
             ))}
           </ul>

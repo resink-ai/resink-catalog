@@ -45,7 +45,7 @@ export function Health({ state, go }: { state: HealthState | null; go: (to: stri
   if (!state) return null;
   if (state.attention > 0) {
     return (
-      <button className="health warn" onClick={() => go("/folders")}>
+      <button className="health warn" onClick={() => go("/data/folders")}>
         <Icon name="warn" />
         <span>
           <strong>{attentionText(state.attention)}</strong>
@@ -56,7 +56,7 @@ export function Health({ state, go }: { state: HealthState | null; go: (to: stri
   }
   if (state.proposed > 0) {
     return (
-      <button className="health plain" onClick={() => go("/folders")}>
+      <button className="health plain" onClick={() => go("/data/folders")}>
         <Icon name="info" />
         <span>
           <strong>{plural(state.proposed, "file")} not imported yet</strong>

@@ -5,20 +5,21 @@ import { expect, test, type Page } from "@playwright/test";
 const LINK = "/#token=e2e-token"; // what `serve` prints
 const EXPORTS = "/tmp/resink-e2e/exports";
 
-/** Data in the sidebar, then Tables or Folders inside it. */
-async function openData(page: Page, part: "Tables" | "Folders") {
+/** Data in the sidebar, then Data sets or Folders inside it. */
+async function openData(page: Page, part: "Data sets" | "Folders") {
   await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: /^Data/ }).click();
   await page.getByRole("navigation", { name: "Data" }).getByRole("link", { name: part }).click();
   await expect(page.getByRole("heading", { name: part })).toBeVisible();
 }
 
-/** On the Tables page: expand the namespace in the tree (if it is not already) and open the table. */
+/** On the Data sets page: expand the folder in the tree (if it is not already) and open the data set. */
 async function openTable(page: Page, namespace: string, table: string) {
-  const tree = page.getByRole("tree", { name: "Namespaces" });
+  const tree = page.getByRole("tree", { name: "Folders" });
   const ns = tree.getByRole("button", { name: new RegExp(`^${namespace}, `) });
   if ((await ns.getAttribute("aria-expanded")) !== "true") await ns.click();
   await tree.getByRole("link", { name: table, exact: true }).click();
-  await expect(page.getByRole("heading", { name: new RegExp(`${namespace}\\.${table}`) })).toBeVisible();
+  await expect(page.getByRole("heading", { name: table, exact: true })).toBeVisible();
+  await expect(page.getByRole("navigation", { name: "Where this is" })).toContainText(namespace);
 }
 
 test("a folder of exports becomes tables you can inspect and query, in both themes", async ({ page }) => {
@@ -30,19 +31,19 @@ test("a folder of exports becomes tables you can inspect and query, in both them
   await expect(page).toHaveURL(/\/$/);
   expect(await page.context().cookies()).toEqual([]);
   await expect(page.getByText("Nothing here yet.")).toBeVisible();
-  await openData(page, "Tables");
-  await expect(page.getByRole("heading", { name: "Tables" })).toBeVisible();
-  await expect(page.getByText("No tables yet")).toBeVisible();
+  await openData(page, "Data sets");
+  await expect(page).toHaveURL(/\/data$/);
+  await expect(page.getByText(/^No data yet\. Add a folder/)).toBeVisible();
 
   // L2.1 browse folders: add the folder, see every file proposed, nothing imported yet
   await openData(page, "Folders");
   await page.getByLabel("Folder on this computer").fill(EXPORTS);
-  await page.getByRole("button", { name: "Propose" }).click();
-  await expect(page.getByRole("status")).toContainText("50 files proposed, 1 skipped");
+  await page.getByRole("button", { name: "Find files" }).click();
+  await expect(page.getByRole("status")).toContainText("50 files found, 1 skipped (not data)");
   await expect(page.getByRole("row")).toHaveCount(52); // header + 50 files + the sample set's _expected.json
-  await expect(page.getByRole("row", { name: /_expected\.json/ })).toContainText("skipped");
-  await openData(page, "Tables");
-  await expect(page.getByText("No tables yet")).toBeVisible();
+  await expect(page.getByRole("row", { name: /_expected\.json/ })).toContainText("Skipped");
+  await openData(page, "Data sets");
+  await expect(page.getByText("No data yet.")).toBeVisible();
 
   // L2.2 change an inferred column type, then import
   await openData(page, "Folders");
@@ -51,7 +52,7 @@ test("a folder of exports becomes tables you can inspect and query, in both them
   const review = page.getByRole("region", { name: "Review thousands_a.csv" });
   await expect(review.getByLabel("Type of amount")).toHaveValue("double");
   await review.getByLabel("Type of amount").selectOption("string");
-  await expect(review.getByText("inferred double")).toBeVisible();
+  await expect(review.getByText("guessed number")).toBeVisible();
   await review.getByRole("button", { name: "Import this file" }).click();
   try {
     await expect(page.getByRole("status")).toContainText("1 imported, 0 failed");
@@ -61,18 +62,17 @@ test("a folder of exports becomes tables you can inspect and query, in both them
     throw new Error(`${(e as Error).message}\nthe page's alert says: ${why.join(" | ") || "(no alert)"}`);
   }
 
-  // L2.1 schema, sample rows, snapshot history
-  await openData(page, "Tables");
+  // L2.1 rows, columns, versions
+  await openData(page, "Data sets");
   await openTable(page, "exports", "thousands_a");
-  await expect(page.getByRole("cell", { name: "string" }).first()).toBeVisible();
-  await expect(page.getByText("ready to push")).toBeVisible();
-  await page.getByRole("tab", { name: "Sample rows" }).click();
-  await expect(page.getByRole("columnheader", { name: "amount" })).toBeVisible();
+  await expect(page.getByRole("columnheader", { name: "amount" })).toBeVisible(); // Rows comes first
   await expect(page.getByRole("row")).toHaveCount(9); // header + 8 rows
-  await page.getByRole("tab", { name: "Snapshot history" }).click();
-  await expect(page.getByRole("cell", { name: "append" })).toBeVisible();
+  await page.getByRole("tab", { name: "Columns" }).click();
+  await expect(page.getByRole("row", { name: /^amount text/ })).toBeVisible(); // changed to text before the import
+  await page.getByRole("tab", { name: "Versions" }).click();
+  await expect(page.getByRole("cell", { name: "rows added" })).toBeVisible();
 
-  // L2.3 SQL
+  // L2.3 Queries
   await nav.getByRole("link", { name: "Queries" }).click();
   await page.getByLabel("SQL query").fill("select count(*) as n from exports.thousands_a");
   await page.getByLabel("SQL query").press("Control+Enter");
@@ -81,12 +81,12 @@ test("a folder of exports becomes tables you can inspect and query, in both them
   await page.getByRole("button", { name: "Run" }).click();
   await expect(page.getByRole("alert")).toContainText("read-only");
 
-  // L3: an AI writes a tag and a note through the real MCP stdio server; the UI shows them marked ai
+  // L3: an AI writes a tag and a note through the real MCP stdio server; the note shows, marked as the AI's; the tag stays hidden
   execFileSync("uv", ["run", "python", "tests/mcp_seed.py", "/tmp/resink-e2e/home", "exports.thousands_a"], { cwd: ".." });
-  await openData(page, "Tables");
+  await openData(page, "Data sets");
   await openTable(page, "exports", "thousands_a");
-  await expect(page.getByRole("list", { name: "Tags" }).locator(".tag.ai").first()).toContainText("finance");
-  await page.getByRole("tab", { name: /Notes and tags/ }).click();
+  await page.getByRole("tab", { name: /^Notes/ }).click();
+  await expect(page.getByText("finance")).toHaveCount(0);
   const aiNote = page.locator("li.note.ai", { hasText: "one row per invoice line" });
   await expect(aiNote).toBeVisible();
   await expect(aiNote.getByLabel("written by ai")).toBeVisible();
@@ -133,9 +133,9 @@ test("the main screens at desktop width, a file that waits for an answer, and no
   writeFileSync(`${folder}/customers.csv`, "id,name\n1,Anna\n2,Ben\n");
   await openData(page, "Folders");
   await page.getByLabel("Folder on this computer").fill(folder);
-  await page.getByRole("button", { name: "Propose" }).click();
-  await expect(page.getByRole("status")).toContainText("2 files proposed");
-  await page.getByRole("region", { name: folder }).getByRole("button", { name: /^Import \d+ pending/ }).click();
+  await page.getByRole("button", { name: "Find files" }).click();
+  await expect(page.getByRole("status")).toContainText("2 files found");
+  await page.getByRole("region", { name: folder }).getByRole("button", { name: "Import 2 files" }).click();
   await expect(page.getByRole("status")).toContainText("1 waiting for your answer");
   await expect(side.getByRole("button", { name: /1 file needs attention/ })).toBeVisible();
   await expect(nav.getByRole("link", { name: /^Data/ })).toContainText("1");
@@ -150,7 +150,7 @@ test("the main screens at desktop width, a file that waits for an answer, and no
   await page.goto("/");
   await page.keyboard.press("Tab");
   await expect(page.getByRole("link", { name: "Skip to the page" })).toBeFocused();
-  for (const [place, heading] of [["Home", "Home"], [/^Data/, "Tables"], ["Queries", "SQL"], ["Settings", "Settings"]] as const) {
+  for (const [place, heading] of [["Home", "Home"], [/^Data/, "Data sets"], ["Queries", "Queries"], ["Settings", "Settings"]] as const) {
     await nav.getByRole("link", { name: place }).focus();
     await page.keyboard.press("Enter");
     await expect(page.getByRole("heading", { name: heading, exact: true })).toBeVisible();
@@ -162,11 +162,24 @@ test("the main screens at desktop width, a file that waits for an answer, and no
   await expect(page.locator("html")).not.toHaveAttribute("data-theme");
 
   // nothing makes the desktop window scroll sideways
-  for (const path of ["/", "/tables/asks.customers", "/folders", "/sql", "/settings"]) {
+  // the old addresses still lead to the right place; and no visible word of the engine outside For developers
+  for (const [path, now] of [["/", "/"], ["/tables/asks.customers", "/data/asks.customers"], ["/folders", "/data/folders"], ["/sql", "/queries"], ["/settings", "/settings"]]) {
     await page.goto(path);
+    await expect(page).toHaveURL(new RegExp(`${now.replace(/[.]/g, "\\.")}$`));
     await expect(nav).toBeVisible();
     await page.waitForLoadState("networkidle");
     expect(await page.evaluate(() => document.documentElement.scrollWidth), path).toBeLessThanOrEqual(1024);
+    const words = await page.evaluate(() => {
+      const out: string[] = [];
+      const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+        const el = n.parentElement!;
+        if (el.closest("details.dev, .cm-editor, code, table.data, option") || !el.checkVisibility()) continue; // data, SQL and developer details may say anything
+        out.push(n.textContent ?? "");
+      }
+      return out.join(" ");
+    });
+    expect(words, path).not.toMatch(/namespace|snapshot|iceberg|\bmcp\b|schema|\btags?\b/i);
   }
   expect(problems).toEqual([]);
 });

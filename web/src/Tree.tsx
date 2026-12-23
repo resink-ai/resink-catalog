@@ -1,16 +1,15 @@
 import { useMemo, useState } from "react";
 import type { Explore, ExploreTable } from "./api";
+import { typeWords } from "./components";
 import { plural } from "./format";
 
-/** Why a table matched the search, or null when it did not. Every word must match something about the table. */
+/** Why a data set matched the search, or null when it did not. Every word must match its name, a column or a note. Tags stay in the engine but are not searched or shown here. */
 export function matchTable(t: ExploreTable, words: string[]): string[] | null {
   const why: string[] = [];
   for (const w of words) {
     if (t.name.toLowerCase().includes(w)) continue;
     const col = t.columns.find((c) => c.name.toLowerCase().includes(w));
     if (col) { why.push(`column ${col.name}`); continue; }
-    const tag = t.tags.find((x) => x.toLowerCase().includes(w));
-    if (tag) { why.push(`tag ${tag}`); continue; }
     if (t.notes.some((n) => n.toLowerCase().includes(w))) { why.push("note"); continue; }
     return null;
   }
@@ -20,7 +19,7 @@ export function matchTable(t: ExploreTable, words: string[]): string[] | null {
 /** Every expanded namespace shows its tables, up to this many; a namespace with more says how many it left out. */
 export const PER_NAMESPACE = 200;
 
-/** Namespaces, then tables (expand one to see its columns), with a search box over table, column, tag and note. */
+/** Folders, then data sets (expand one to see its columns), with a search box over name, column and note. */
 export function Tree({ data, selected, go, onPickColumn, onPickTable }: {
   data: Explore;
   selected: string | null;
@@ -55,18 +54,18 @@ export function Tree({ data, selected, go, onPickColumn, onPickTable }: {
   const tableCount = data.namespaces.reduce((n, ns) => n + ns.tables.length, 0);
   return (
     <div className="tree">
-      <label htmlFor="tree-search" className="sr-only">Search tables, columns, tags and notes</label>
-      <input id="tree-search" type="search" placeholder="Search tables, columns, tags, notes" value={query} onChange={(e) => setQuery(e.target.value)} />
+      <label htmlFor="tree-search" className="sr-only">Search data sets, columns and notes</label>
+      <input id="tree-search" type="search" placeholder="Search data sets, columns, notes" value={query} onChange={(e) => setQuery(e.target.value)} />
       <p className="muted small" role="status">
-        {words.length ? `${view.total.toLocaleString()} of ${plural(tableCount, "table")} match` : `${plural(tableCount, "table")} in ${plural(data.namespaces.length, "namespace")}`}
+        {words.length ? `${view.total.toLocaleString()} of ${plural(tableCount, "data set")} match` : `${plural(tableCount, "data set")} in ${plural(data.namespaces.length, "folder")}`}
       </p>
-      <ul role="tree" aria-label="Namespaces">
+      <ul role="tree" aria-label="Folders">
         {view.spaces.map((ns) => {
           const expanded = words.length > 0 || open.has(ns.name);
           const rows = words.length ? ns.hits : data.namespaces.find((x) => x.name === ns.name)!.tables.map((t) => ({ t, why: [] as string[] }));
           return (
             <li key={ns.name} role="treeitem" aria-expanded={expanded}>
-              <button className="tree-ns" aria-expanded={expanded} aria-label={`${ns.name}, ${plural(words.length ? ns.hits.length : ns.count, "table")}`} onClick={() => setOpen(toggle(open, ns.name))}>
+              <button className="tree-ns" aria-expanded={expanded} aria-label={`${ns.name}, ${plural(words.length ? ns.hits.length : ns.count, "data set")}`} onClick={() => setOpen(toggle(open, ns.name))}>
                 <span aria-hidden>{expanded ? "▾" : "▸"}</span> <strong>{ns.name}</strong>
                 <span className="muted small"> {words.length ? ns.hits.length : ns.count}</span>
               </button>
@@ -86,9 +85,9 @@ export function Tree({ data, selected, go, onPickColumn, onPickTable }: {
                             </button>
                           ) : (
                             <a
-                              href={`/tables/${t.name}`}
+                              href={`/data/${t.name}`}
                               aria-current={t.name === selected ? "page" : undefined}
-                              onClick={(e) => { e.preventDefault(); go(`/tables/${t.name}`); }}
+                              onClick={(e) => { e.preventDefault(); go(`/data/${t.name}`); }}
                             >
                               {t.table}
                             </a>
@@ -105,7 +104,7 @@ export function Tree({ data, selected, go, onPickColumn, onPickTable }: {
                                 ) : (
                                   <span>{c.name}</span>
                                 )}
-                                <span className="muted small"> {c.type}</span>
+                                <span className="muted small"> {typeWords(c.type)}</span>
                               </li>
                             ))}
                           </ul>
@@ -115,7 +114,7 @@ export function Tree({ data, selected, go, onPickColumn, onPickTable }: {
                   })}
                   {rows.length > PER_NAMESPACE && (
                     <li className="muted small" role="note">
-                      Showing the first {PER_NAMESPACE} of {plural(rows.length, "table")} in {ns.name}
+                      Showing the first {PER_NAMESPACE} of {plural(rows.length, "data set")} in {ns.name}
                       {words.length ? "; narrow the search" : "; search to find the others"}.
                     </li>
                   )}
@@ -125,7 +124,7 @@ export function Tree({ data, selected, go, onPickColumn, onPickTable }: {
           );
         })}
       </ul>
-      {words.length > 0 && view.total === 0 && <p className="muted">No table matches “{query}”.</p>}
+      {words.length > 0 && view.total === 0 && <p className="muted">No data set matches “{query}”.</p>}
     </div>
   );
 }

@@ -51,7 +51,7 @@ export function PushPanel({ name, blockers }: { name: string; blockers: string[]
       <ErrorNote error={error} />
       {blockers.length > 0 && (
         <p role="note" className="muted">
-          This table cannot be pushed yet: {blockers.join(", ")}.
+          This data set cannot be pushed yet: {blockers.join(", ")}.
         </p>
       )}
 
@@ -105,8 +105,8 @@ export function PushPanel({ name, blockers }: { name: string; blockers: string[]
       <h3>Push</h3>
       {target ? (
         <p>
-          {target.up_to_date ? <Badge tone="ok">up to date</Badge> : <Badge tone="warn">{target.behind === null ? "behind" : `${target.behind} snapshot${target.behind === 1 ? "" : "s"} behind`}</Badge>}{" "}
-          Last pushed snapshot <code>{target.last_pushed_snapshot_id ?? "none"}</code> to <code>{target.target}</code> in workspace{" "}
+          {target.up_to_date ? <Badge tone="ok">Up to date</Badge> : <Badge tone="warn">{target.behind === null ? "Behind" : `${target.behind} version${target.behind === 1 ? "" : "s"} behind`}</Badge>}{" "}
+          Last pushed to <code>{target.target}</code> in workspace{" "}
           <code>{target.workspace_id}</code>
           {target.pushed_at ? `, ${new Date(target.pushed_at).toLocaleString()}` : ""}.
         </p>
@@ -139,7 +139,7 @@ export function PushPanel({ name, blockers }: { name: string; blockers: string[]
       )}
       {job?.state === "running" && (
         <p role="status">
-          Pushing… {job.progress ? `${job.progress.snapshots} of ${job.progress.planned_snapshots} snapshots, ${job.progress.files_uploaded} files, ${bytes(job.progress.bytes_uploaded)} uploaded` : "starting"}
+          Pushing… {job.progress ? `${job.progress.snapshots} of ${job.progress.planned_snapshots} versions, ${job.progress.files_uploaded} files, ${bytes(job.progress.bytes_uploaded)} uploaded` : "starting"}
           <progress max={Math.max(1, job.progress?.planned_snapshots ?? 1)} value={job.progress?.snapshots ?? 0} />
         </p>
       )}
@@ -147,7 +147,7 @@ export function PushPanel({ name, blockers }: { name: string; blockers: string[]
         <p role="status">
           {job.progress.snapshots === 0
             ? "Already up to date: nothing was sent."
-            : `Pushed ${job.progress.snapshots} snapshot${job.progress.snapshots === 1 ? "" : "s"}: ${job.progress.files_uploaded} files, ${bytes(job.progress.bytes_uploaded)} uploaded.`}
+            : `Pushed ${job.progress.snapshots} version${job.progress.snapshots === 1 ? "" : "s"}: ${job.progress.files_uploaded} files, ${bytes(job.progress.bytes_uploaded)} uploaded.`}
         </p>
       )}
       {job?.state === "error" && job.error && (
@@ -162,7 +162,7 @@ export function PushPanel({ name, blockers }: { name: string; blockers: string[]
         disabled={!cloud.signed_in || blockers.length > 0 || job?.state === "running" || job?.state === "needs_confirmation"}
         onClick={() => void run(() => api.push(name))}
       >
-        Push this table
+        Push this data set
       </button>
     </div>
   );

@@ -318,3 +318,22 @@ tr.focused { outline: 2px solid var(--accent); outline-offset: -2px; background:
   main, main > *, main section, .detail, .list { min-width: 0; max-width: 100%; }
   .table-wrap { max-width: 100%; }
 }
+
+/* a data set's page: where it is, its name and main action, its facts, the folded developer details */
+.crumbs { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; font-size: 12.5px; color: var(--muted); margin-bottom: 4px; }
+.obj-head { display: flex; gap: 12px; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; }
+.obj-head h2 { margin: 0; font-size: 1.35rem; overflow-wrap: anywhere; min-width: 0; }
+.obj-head .row { margin: 0; }
+.obj-facts { display: flex; flex-wrap: wrap; gap: 2px 16px; margin: 6px 0 8px; font-size: 13px; }
+.obj-facts b { color: var(--text); font-weight: 650; }
+details.dev { margin-top: 16px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2); }
+details.dev > summary { cursor: pointer; padding: 9px 12px; font-weight: 600; color: var(--muted); }
+details.dev > :not(summary) { margin: 0 12px 12px; }
+.sources { padding-left: 1.1rem; }
+.sources li { margin: 0.25rem 0; }
+
+/* a desktop window from 1024 px: the tree and the query side list give the page more room */
+@media (min-width: 801px) and (max-width: 1200px) {
+  .split { grid-template-columns: 15rem minmax(0, 1fr); }
+  .sql-page { grid-template-columns: 15rem minmax(0, 1fr); }
+}
