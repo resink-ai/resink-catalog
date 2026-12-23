@@ -37,7 +37,7 @@ test("Home shows the counts, recent work, and problems that link to where they a
   expect(go).toHaveBeenCalledWith("/folders");
   await userEvent.click(within(screen.getByLabelText("Recent imports")).getByRole("link", { name: "chinook.tracks" }));
   expect(go).toHaveBeenCalledWith("/data/chinook.tracks");
-  expect(within(screen.getByLabelText("Recent pushes")).getByText(/to chinook.tracks/)).toBeInTheDocument();
+  expect(within(screen.getByLabelText("Recent pushes")).getAllByRole("cell", { name: "chinook.tracks" })).toHaveLength(2); // the data set and its cloud name
 });
 
 test("Home with nothing to fix says so, and an empty catalog points at Folders", async () => {
@@ -251,7 +251,7 @@ test("Home: a problem's file links straight to it in Folders, and counts say 1 f
   expect(within(counts).getByText("folder")).toBeInTheDocument();
   expect(within(counts).getByText("data set")).toBeInTheDocument();
   expect(within(counts).getByText("row")).toBeInTheDocument();
-  expect(screen.getByText(/1 row · /)).toBeInTheDocument();
+  expect(within(screen.getByLabelText("Recent imports")).getByRole("row", { name: /a\.t 1 / })).toBeInTheDocument();
   await userEvent.click(screen.getByRole("link", { name: "Open bad.csv in Folders" }));
   expect(go).toHaveBeenCalledWith("/data/folders?source=2");
 });

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { Explore, ExploreTable } from "./api";
 import { typeWords } from "./components";
 import { plural } from "./format";
@@ -31,6 +31,13 @@ export function Tree({ data, selected, go, onPickColumn, onPickTable }: {
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState<Set<string>>(() => new Set(selected ? [selected.split(".")[0]] : []));
   const [cols, setCols] = useState<Set<string>>(new Set());
+  // the open data set's folder opens when the data set changes (a link, the back button), and the item scrolls into view
+  useEffect(() => {
+    if (!selected) return;
+    setOpen((o) => (o.has(selected.split(".")[0]) ? o : new Set([...o, selected.split(".")[0]])));
+    const t = setTimeout(() => document.querySelector<HTMLElement>('.tree a[aria-current="page"]')?.scrollIntoView?.({ block: "nearest" }), 0);
+    return () => clearTimeout(t);
+  }, [selected]);
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   const view = useMemo(() => {
     let total = 0;

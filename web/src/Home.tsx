@@ -1,31 +1,40 @@
 import { useEffect, useState } from "react";
-import { api, type Overview } from "./api";
+import { api, type Overview, type Source } from "./api";
+import { attention } from "./attention";
+import { attentionText } from "./Health";
 import { Badge, ErrorNote } from "./components";
-import { bytes, fileName, plural } from "./format";
+import { bytes, fileName } from "./format";
 
-const PROBLEM_TONE: Record<string, "bad" | "warn" | "plain"> = { error: "bad", missing: "bad", clash: "warn", skipped: "plain", dropped: "plain", changed: "warn" };
+const PROBLEM_TONE: Record<string, "bad" | "warn"> = { error: "bad", missing: "bad" };
 
-/** The first page: what is here, what happened lately, and what needs attention, each with where to fix it. */
+/** Where a waiting file's question is answered. */
+export const questionLink = (id: number) => `/data/folders?source=${id}`;
+
+/** The first page: what is here, what needs attention (the same count as the sidebar, waiting files first), and what happened lately. */
 export function Home({ go }: { go: (to: string) => void }) {
   const [ov, setOv] = useState<Overview | null>(null);
+  const [waiting, setWaiting] = useState<Source[]>([]);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     api.overview().then(setOv).catch((e) => setError(e.message));
+    api.questions().then(setWaiting).catch(() => setWaiting([]));
   }, []);
-  const link = (to: string, label: string) => (
-    <a href={to} onClick={(e) => { e.preventDefault(); go(to); }}>
+  const link = (to: string, label: React.ReactNode, aria?: string) => (
+    <a href={to} aria-label={aria} onClick={(e) => { e.preventDefault(); go(to); }}>
       {label}
     </a>
   );
   if (error) return <ErrorNote error={error} />;
   if (!ov) return <p className="muted">Loading…</p>;
   const c = ov.counts;
+  const todo = attention(ov, waiting);
   const stat = (label: string, value: string) => (
     <div className="stat">
       <span className="stat-value">{value}</span>
       <span className="muted">{label}</span>
     </div>
   );
+  const when = (at: string) => new Date(at).toLocaleString();
   return (
     <div>
       <h2>Home</h2>
@@ -42,22 +51,33 @@ export function Home({ go }: { go: (to: string) => void }) {
       )}
 
       <section aria-label="Problems to act on">
-        <h3>Needs attention</h3>
-        {ov.problems.length === 0 ? (
+        <h3>{todo.count === 0 ? "Needs attention" : attentionText(todo.count)}</h3>
+        {todo.count === 0 ? (
           <p>
             <Badge tone="ok">All clear</Badge> <span className="muted">Nothing needs your attention.</span>
           </p>
         ) : (
           <ul className="problems">
-            {ov.problems.map((p) => (
+            {todo.waiting.length > 0 && (
+              <li>
+                <Badge tone="warn">{todo.waiting.length}</Badge> <strong>{todo.waiting.length === 1 ? "File waiting for your answer" : "Files waiting for your answer"}</strong>
+                <ul aria-label="Files waiting for your answer">
+                  {todo.waiting.map((w) => (
+                    <li key={w.id} className="small">
+                      <code>{fileName(w.path)}</code>
+                      {w.member ? ` (${w.member})` : ""} {link(questionLink(w.id), "Answer the question", `Answer the question about ${fileName(w.path)}`)}
+                    </li>
+                  ))}
+                </ul>
+              </li>
+            )}
+            {todo.problems.map((p) => (
               <li key={p.kind}>
                 <Badge tone={PROBLEM_TONE[p.kind] ?? "warn"}>{p.count}</Badge> <strong>{p.title}</strong> {link(p.link, "Fix in Folders")}
                 <ul>
                   {p.items.map((i) => (
                     <li key={i.id} className="small">
-                      <a href={`/data/folders?source=${i.id}`} onClick={(e) => { e.preventDefault(); go(`/data/folders?source=${i.id}`); }} aria-label={`Open ${fileName(i.path)} in Folders`}>
-                        <code>{fileName(i.path)}</code>
-                      </a>
+                      {link(`/data/folders?source=${i.id}`, <code>{fileName(i.path)}</code>, `Open ${fileName(i.path)} in Folders`)}
                       {i.member ? ` (${i.member})` : ""} <span className="muted">{i.why ?? ""}</span>
                     </li>
                   ))}
@@ -72,25 +92,57 @@ export function Home({ go }: { go: (to: string) => void }) {
       <div className="two">
         <section aria-label="Recent imports">
           <h3>Recent imports</h3>
-          {ov.recent_imports.length === 0 && <p className="muted">No imports yet.</p>}
-          <ul>
-            {ov.recent_imports.map((r, i) => (
-              <li key={i}>
-                {link(`/data/${r.table}`, r.table)} <span className="muted small">{r.rows === null ? "? rows" : plural(r.rows, "row")} · {new Date(r.at).toLocaleString()}</span>
-              </li>
-            ))}
-          </ul>
+          {ov.recent_imports.length === 0 ? (
+            <p className="muted">No imports yet.</p>
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">Data set</th>
+                    <th scope="col" className="num">Rows</th>
+                    <th scope="col">Imported</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {ov.recent_imports.map((r, i) => (
+                    <tr key={i}>
+                      <td>{link(`/data/${r.table}`, r.table)}</td>
+                      <td className="num">{r.rows === null ? "?" : r.rows.toLocaleString()}</td>
+                      <td>{when(r.at)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </section>
         <section aria-label="Recent pushes">
           <h3>Recent pushes</h3>
-          {ov.recent_pushes.length === 0 && <p className="muted">Nothing pushed yet.</p>}
-          <ul>
-            {ov.recent_pushes.map((r, i) => (
-              <li key={i}>
-                {link(`/data/${r.table}`, r.table)} <span className="muted small">to {r.target} · {new Date(r.at).toLocaleString()}</span>
-              </li>
-            ))}
-          </ul>
+          {ov.recent_pushes.length === 0 ? (
+            <p className="muted">Nothing pushed yet.</p>
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">Data set</th>
+                    <th scope="col">To</th>
+                    <th scope="col">Pushed</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {ov.recent_pushes.map((r, i) => (
+                    <tr key={i}>
+                      <td>{link(`/data/${r.table}`, r.table)}</td>
+                      <td>{r.target}</td>
+                      <td>{when(r.at)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </section>
       </div>
     </div>

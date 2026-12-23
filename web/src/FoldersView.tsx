@@ -97,9 +97,11 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
                   </div>
                 )}
               </div>
-              <button className={pending > 0 ? "primary" : undefined} disabled={busy || pending === 0} onClick={() => void guard(async () => summarize(await api.importFolder(root.path)))}>
-                Import {plural(pending, "file")}
-              </button>
+              {pending > 0 && (
+                <button className="primary" disabled={busy} onClick={() => void guard(async () => summarize(await api.importFolder(root.path)))}>
+                  Import {plural(pending, "file")}
+                </button>
+              )}
             </header>
             <div className="table-wrap">
               <table>

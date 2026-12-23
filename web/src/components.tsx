@@ -70,9 +70,9 @@ const STATUS_WORDS: Record<string, string> = {
 };
 export const statusWords = (s: string): string => STATUS_WORDS[s] ?? s;
 
-/** Amber and red only for what the user has to act on; a skipped file (not data) or a removed data set is not a problem. */
+/** Amber and red only for what needs the user (the states counted in attention.ts); a removed data set is the user's own choice. */
 export const statusTone = (s: string): "ok" | "warn" | "bad" | "info" | "plain" =>
-  s === "imported" ? "ok" : s === "error" || s === "missing" ? "bad" : s === "changed" || s === "clash" || s === "waiting" ? "warn" : s === "skipped" || s === "dropped" || s === "forgotten" ? "plain" : "info";
+  s === "imported" ? "ok" : s === "error" || s === "missing" ? "bad" : s === "changed" || s === "clash" || s === "waiting" || s === "skipped" ? "warn" : s === "dropped" || s === "forgotten" ? "plain" : "info";
 
 /** What a column holds, in words; the API's type names (`long`, `double`, ...) stay as they are. */
 const TYPE_WORDS: Record<string, string> = {

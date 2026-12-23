@@ -165,11 +165,11 @@ const overview = (tables: number, problems: { kind: string; count: number }[] = 
 });
 
 test("the sidebar says all data is up to date when nothing needs the user", async () => {
-  routes({ "GET /api/v1/overview": overview(3, [{ kind: "skipped", count: 2 }]), "GET /api/v1/questions": [], "GET /api/v1/roots": [{ id: 1, path: "/d", name: "d", last_scan: null, counts: { imported: 3, skipped: 2 } }] });
+  routes({ "GET /api/v1/overview": overview(3, [{ kind: "dropped", count: 2 }]), "GET /api/v1/questions": [], "GET /api/v1/roots": [{ id: 1, path: "/d", name: "d", last_scan: null, counts: { imported: 3, dropped: 2 } }] });
   history.pushState(null, "", "/");
   render(<App />);
   const side = screen.getByRole("complementary");
-  expect(await within(side).findByText("All data up to date")).toBeInTheDocument(); // skipped files are not problems
+  expect(await within(side).findByText("All data up to date")).toBeInTheDocument(); // removed data sets are not problems
   expect(within(side).queryByLabelText(/need attention/)).not.toBeInTheDocument();
 });
 

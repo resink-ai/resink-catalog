@@ -1,19 +1,16 @@
 import { useEffect, useState } from "react";
 import { api } from "./api";
+import { attention } from "./attention";
 import { Icon } from "./icons";
 import { plural } from "./format";
 
-/** Problems the user has to act on. Skipped files (not data) and dropped tables (the user's own choice) are not problems. */
-const ACT_ON = new Set(["error", "clash", "missing", "changed"]);
-
 export type HealthState = { tables: number; attention: number; proposed: number };
 
-/** How many files need the user (the overview's problems and the files waiting for an answer), and how many are found but not imported yet. */
+/** How many files need the user (one count, the same as on Home), and how many are found but not imported yet. */
 export async function readHealth(): Promise<HealthState> {
   const [ov, waiting, roots] = await Promise.all([api.overview(), api.questions().catch(() => []), api.roots().catch(() => [])]);
-  const problems = ov.problems.filter((p) => ACT_ON.has(p.kind)).reduce((n, p) => n + p.count, 0);
   const proposed = roots.reduce((n, r) => n + (r.counts.proposed ?? 0), 0);
-  return { tables: ov.counts.tables, attention: problems + waiting.length, proposed };
+  return { tables: ov.counts.tables, attention: attention(ov, waiting).count, proposed };
 }
 
 const CHANGED = "resink:data-changed";
