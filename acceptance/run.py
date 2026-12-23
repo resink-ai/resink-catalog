@@ -402,6 +402,12 @@ def grade_files(stage: str, exports: Path, snap: dict, notes: dict, repro_of: di
         stats = defaultdict(lambda: defaultdict(Counter))  # kind -> column -> status counts
         examples = defaultdict(dict)
         row_issues, header_issues, missing = [], [], []
+        stored_as = {  # a renamed column is stored under the table's name, and the note says so
+            (m.group(2), m.group(1)): m.group(3)
+            for t in {s["target_table"] for _, s in files if s}
+            for x in notes.get(t, [])
+            if (m := re.match(r"column (.+) of (\S+) is stored as (.+?) \(", x))
+        }
         for f, src in files:
             header, frows = file_rows(f, spec)
             if src is None or src["status"] != "imported":
@@ -411,6 +417,10 @@ def grade_files(stage: str, exports: Path, snap: dict, notes: dict, repro_of: di
                 )
                 continue
             cols, trows = table_rows(snap, src["target_table"], f.name)
+            moved = {c: t for (fname, c), t in stored_as.items() if fname == f.name}
+            if moved:
+                trows = [{**tr, **{c: tr.get(t) for c, t in moved.items()}} for tr in trows]
+                cols = [*cols, *moved]
             if prefix in RECORD_KEY and RECORD_KEY[prefix] in header:
                 trows = kept_rows(snap, src["target_table"], f.name, RECORD_KEY[prefix], frows)
             want_cols = [c for c in header if c]
@@ -1148,6 +1158,9 @@ def owner_answer(path: str, q: dict) -> str | None:
         return "keep"  # no other file of the shop has a Total row
     if q.get("kind") == "correction" and "/corrected/" in p:
         return "replace"  # the corrected file is the right one
+    if q.get("kind") == "columns" and ("/bank_statement_" in p or "/rename/" in p):
+        if q.get("pairs") == [["Payee", "Counterparty"]]:
+            return "rename"  # the bank renamed Payee to Counterparty in November
     return None
 
 

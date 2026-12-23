@@ -159,6 +159,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--column", help="to change a date order answered earlier for a file that imported: the column (if several)"
     )
     qs = sub.add_parser("questions", help="list the files that wait for an answer, with their questions")
+    tb = sub.add_parser(
+        "tables", help="list the tables, with their rows; a table that no longer receives files says so"
+    )
     rn = sub.add_parser("rename", help="rename a table; the files it came from follow it")
     rn.add_argument("table", help="'name' or 'namespace.name'")
     rn.add_argument("to", help="the new name, 'namespace.name'")
@@ -167,7 +170,7 @@ def build_parser() -> argparse.ArgumentParser:
     dr.add_argument("--yes", action="store_true", help="do not ask first")
     fg = sub.add_parser("forget", help="stop tracking a file (or the files of a table); no table is touched")
     fg.add_argument("what", help="a table 'namespace.name', or the path of a file")
-    for q in (an, qs, rn, dr, fg):
+    for q in (an, qs, tb, rn, dr, fg):
         q.add_argument("--home", type=Path, default=None, help="data directory")
         q.add_argument("--json", action="store_true", help="print machine-readable output")
     return parser
@@ -372,6 +375,13 @@ def run_command(args) -> int:
             _print(args, waiting, lines or ["no file waits for an answer"])
             if waiting:
                 return WAITING
+        elif args.command == "tables":
+            tables = cat.list_tables()
+            lines = [
+                f"{t['name']:40} {t['rows']:>10} rows" + (f"   ({t['superseded']})" if t.get("superseded") else "")
+                for t in tables
+            ]
+            _print(args, tables, lines or ["no tables yet"])
         elif args.command == "answer":
             results = cat.answer(_source_id(cat, args.source), args.choice, args.column)
             lines = _result_lines(results)
