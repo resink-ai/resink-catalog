@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+import decimal
 import hashlib
 import re
 import tempfile
@@ -214,6 +215,7 @@ def read_csv_notes(
                 table = parse(re.sub(r"\r{2,}\n", "\r\n", text))
             except duckdb.Error:
                 raise ReadError(f"not a readable CSV: {msg}") from e
+        table = _total_row(table, text, parse, notes, decisions)
         table = _keep_offsets(table, utf8, notes)
         table = _settle_dates(table, utf8, path, notes, decisions)
     if table.num_columns == 0:
@@ -263,6 +265,111 @@ def _keep_offsets(table: pa.Table, utf8: Path, notes: list[str]) -> pa.Table:
             "which an Iceberg timestamp cannot keep; stored as text, exactly as in the file"
         )
     return table
+
+
+# ------------------------------------------------------------------ a Total row at the end of a report
+
+TOTAL_LABEL = re.compile(r"^(grand )?totals?:?$|^sum$", re.IGNORECASE)
+NUMBER_TEXT = re.compile(r"^(\()?(-)?[$€£]?(-)?(\d{1,3}(,\d{3})+|\d+)(\.\d+)?(\))?$")
+
+
+def _number(v) -> decimal.Decimal | None:
+    """A number, or number-like text (`$1,234.50`, `($45.00)`), only to check a total; None otherwise."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int | float | decimal.Decimal):
+        return decimal.Decimal(str(v))
+    if not isinstance(v, str):
+        return None
+    m = NUMBER_TEXT.match(v.strip())
+    if not m or bool(m.group(1)) != bool(m.group(7)):
+        return None
+    n = decimal.Decimal(m.group(4).replace(",", "") + (m.group(6) or ""))
+    return -n if (m.group(1) or m.group(2) or m.group(3)) else n
+
+
+def _total_check(table: pa.Table) -> tuple[str, str, list[str]] | None:
+    """For a last row labelled as a total: (its label column, 'match' or 'mismatch' or 'unchecked', a description of
+    what was compared). None when the last row is not labelled as a total: its first filled cell is not `Total` (or
+    `Totals`, `Grand total`, `Sum`), or another filled cell is not a number (a row with a name or an e-mail is data)."""
+    if table.num_rows < 3:  # a total of one row proves nothing
+        return None
+    last = table.slice(table.num_rows - 1).to_pylist()[0]
+    filled = [(c, v) for c, v in last.items() if v is not None and v != ""]
+    if not filled or not isinstance(filled[0][1], str) or not TOTAL_LABEL.match(filled[0][1].strip()):
+        return None
+    label = filled[0][0]
+    cells = {c: _number(v) for c, v in filled[1:]}
+    if any(n is None for n in cells.values()):
+        return None
+    if not cells:
+        return label, "unchecked", ["the row has no numbers to check"]
+    above = table.slice(0, table.num_rows - 1)
+    seen: list[str] = []
+    for c, total in cells.items():
+        values = [_number(v) if v not in (None, "") else decimal.Decimal(0) for v in above.column(c).to_pylist()]
+        if any(v is None for v in values):
+            return label, "unchecked", [f"{c} holds values that are not numbers"]
+        got = sum(values, decimal.Decimal(0))
+        if abs(got - total) >= decimal.Decimal("0.005"):
+            return label, "mismatch", [f"{c}: {last[c]} in the row, {got} in the rows above"]
+        seen.append(f"{c} {last[c]}")
+    return label, "match", seen
+
+
+def _total_row(table: pa.Table, text: str, parse: Callable[[str], pa.Table], notes: list[str], decisions) -> pa.Table:
+    """A report's last row labelled `Total` is not data. It is left out when its numbers equal the sums of the rows
+    above (and a note says so); when they do not, or cannot be checked, the file asks. The file is read again
+    without the row, so a column the label made text (a date column) gets its type."""
+    found = _total_check(table)
+    if found is None:
+        return table
+    label, verdict, what = found
+    word = str(table.column(label)[table.num_rows - 1])
+    if verdict == "match":
+        shown = ", ".join(what[:3]) + (f" and {len(what) - 3} more" if len(what) > 3 else "")
+        why = f"its numbers equal the sums of the rows above ({shown})"
+    else:
+        answer = decisions.answers.get(("total_row", label))
+        if answer == "keep":
+            notes.append(f"the last row, labelled {word}, was kept as data, as you answered")
+            return table
+        if answer != "drop":
+            if not decisions.ask:
+                return table
+            line = text.rstrip("\r\n").rsplit("\n", 1)[-1].strip()
+            raise NeedsAnswer(
+                {
+                    "kind": "total_row",
+                    "column": label,
+                    "text": f"The last row is labelled {word}, but "
+                    + (
+                        f"its numbers do not equal the sums of the rows above ({what[0]})"
+                        if verdict == "mismatch"
+                        else f"it cannot be checked ({what[0]})"
+                    )
+                    + ". Is it a total to leave out, or a row of data?",
+                    "examples": [line],
+                    "choices": [
+                        {"id": "drop", "label": "a total: leave it out"},
+                        {"id": "keep", "label": "data: keep it"},
+                    ],
+                    "recommended": "keep",
+                    "why": "a row is only left out without asking when its numbers prove it is a total",
+                }
+            )
+        why = "as you answered"
+    lines = text.rstrip("\r\n").rsplit("\n", 1)
+    shorter = None
+    if len(lines) == 2:
+        try:
+            shorter = parse(lines[0] + "\n")
+        except duckdb.Error:
+            shorter = None
+    if shorter is None or shorter.num_rows != table.num_rows - 1 or shorter.schema.names != table.schema.names:
+        shorter = table.slice(0, table.num_rows - 1)  # the row spans lines: leave it out of what was read
+    notes.append(f"the last row, labelled {word}, was left out: it is a total, not data; {why}")
+    return shorter
 
 
 # ------------------------------------------------------------------ dates: day first or month first
