@@ -46,8 +46,9 @@ if [[ " $kinds " == *" pyi "* ]]; then
   rm -rf "$out/engine-pyi" && cp -a "$work/pyi-dist/resink-catalog-engine" "$out/engine-pyi"
   # Tauri copies resources with symbolic links resolved, so each of PyInstaller's links (to the real libraries inside
   # the package folders, e.g. _internal/libarrow.so.2700 -> pyarrow/libarrow.so.2700) would become a second full copy.
-  # The engine finds those libraries without the links (checked by desktop-selfcheck and the app checks).
-  if [ "${KEEP_SYMLINKS:-0}" != 1 ]; then
+  # On Linux the engine finds those libraries without the links (checked by desktop-selfcheck and the app checks).
+  # Not on macOS: there _internal/Python itself is a link into Python.framework, and removing it breaks the engine.
+  if [ "${KEEP_SYMLINKS:-0}" != 1 ] && [ "$(uname -s)" = Linux ]; then
     echo "removing $(find "$out/engine-pyi" -type l | wc -l) symbolic links"
     find "$out/engine-pyi" -type l -delete
   fi
