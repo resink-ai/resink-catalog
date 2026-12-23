@@ -156,6 +156,7 @@ export type Source = {
   column_types: Record<string, string>;
   changed_since_import?: boolean; // the file was modified after it was imported
   question?: Question | null; // status "waiting": the file is not imported until this is answered
+  repeats_unchecked?: string | null; // why repeats are not checked for this file's export (an answer); undo: answer "recheck"
 };
 export type PreviewColumn = { name: string; inferred: string; type: string };
 export type Preview = {

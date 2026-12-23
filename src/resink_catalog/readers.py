@@ -522,8 +522,9 @@ def _settle_dates(table: pa.Table, utf8: Path, path: Path, notes: list[str], dec
     """DuckDB picks day first or month first for a column like `08/01/2026` even when every value can be read both
     ways. Such a column is read the way something proves: the user's earlier answer, the other files of the same
     export, or another date column of this file. Without proof, or when the proofs disagree, it asks (NeedsAnswer).
-    A column whose own values prove the order is read that way, unless an earlier answer or another column says
-    otherwise (then it asks too)."""
+    A column whose own values prove the order (a day over 12) is always read that way, whatever other columns, other
+    files or an earlier answer say; only an export answered `text` keeps it as text. `decisions.used` records, per
+    column, the order used and what it was based on."""
     every, typed, raw = _slash_columns(table, utf8)
     if not typed:
         return table

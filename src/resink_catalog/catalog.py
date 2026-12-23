@@ -531,7 +531,24 @@ class Catalog:
                 q + (" WHERE status = ?" if status else "") + " ORDER BY path",
                 (status,) if status else (),
             )
-            return [_source_dict(r) for r in rows]
+            out = [_source_dict(r) for r in rows]
+            unchecked = {
+                r["scope"]: r["kind"]
+                for r in conn.execute(
+                    "SELECT scope, kind FROM answers WHERE (kind = 'key' AND answer = 'none') OR "
+                    "(kind = 'repeat' AND answer = 'accounts')"
+                )
+            }
+        for d in out:
+            kind = unchecked.get(_scope(d["path"], d["member"]))
+            d["repeats_unchecked"] = (
+                None
+                if kind is None
+                else "you answered that the files are different accounts"
+                if kind == "repeat"
+                else "you answered that no column identifies a record"
+            )
+        return out
 
     def roots(self) -> list[dict]:
         """Added folders with the number of sources in each status."""
@@ -853,6 +870,8 @@ class Catalog:
         file, as it is now, only."""
         src = self.source(source_id)
         q = src["question"]
+        if choice == "recheck" and not (src["status"] == "waiting" and q):
+            return self._recheck(src)
         if src["status"] != "waiting" or not q:
             return self._change_date_answer(src, choice, column)
         ids = [c["id"] for c in q["choices"]]
@@ -861,6 +880,8 @@ class Catalog:
         if choice in q.get("for_export", []):  # "keep both", "no key": may hold for the export's later files
             self._store_answer(_scope(src["path"], src["member"]), q["kind"], q.get("column") or "", choice, source_id)
             return [self.import_source(source_id)]
+        if q.get("records") is not None:  # holds for these records of this file only
+            choice = json.dumps({"choice": choice, "records": q["records"]})
         if q["kind"] != "date_order":  # about this file's content only
             digest = file_hash(Path(src["path"]))
             self._store_answer(
@@ -870,6 +891,29 @@ class Catalog:
         self._store_answer(_scope(src["path"], src["member"]), q["kind"], q.get("column") or "", choice, source_id)
         same = [s["id"] for s in self._scope_sources(src) if s["status"] == "waiting"]
         return [self.import_source(i) for i in [source_id, *same]]
+
+    def _recheck(self, src) -> list[ImportResult]:
+        """Undo an answer that switched off the check for repeats for an export ("no key", "different accounts"):
+        every file of the export is read again and its repeats checked."""
+        scope = _scope(src["path"], src["member"])
+        with closing(self._conn()) as conn, conn:
+            gone = conn.execute(
+                "DELETE FROM answers WHERE scope = ? AND ((kind = 'key' AND answer = 'none') OR "
+                "(kind = 'repeat' AND answer = 'accounts'))",
+                (scope,),
+            ).rowcount
+        if not gone:
+            raise ImportErrorForUser(f"repeats are checked for the export of {_label(src)}; there is nothing to undo")
+        why = "read again: repeats are checked again for this export, as you asked"
+        group = sorted(
+            (
+                s
+                for s in self.sources()
+                if s["target_table"] == src["target_table"] and s["status"] in ("imported", "changed", "waiting")
+            ),
+            key=lambda s: s["path"],
+        )
+        return [self.import_source(s["id"], again=why) for s in group]
 
     def _change_date_answer(self, src, choice: str, column: str | None) -> list[ImportResult]:
         answered = {c: u for c, u in (src["date_basis"] or {}).items() if u.get("basis") == "answer"}
@@ -1131,8 +1175,10 @@ class Catalog:
             answer = decisions.answers.get(("key", suggested))
             if answer is None:
                 raise NeedsAnswer(_key_question(name, suggested, plain, other_values[suggested]))
-            key = suggested if answer == "key" else None
-        if key is None or decisions.answers.get(("repeat", key)) == "both":
+            if answer == "none":
+                return _unchecked(name, aligned, f"you answered that {suggested} does not identify a record")
+            key = suggested
+        if key is None:
             return None
         is_int = pa.types.is_integer(aligned.schema.field(key).type)
 
@@ -1189,13 +1235,27 @@ class Catalog:
                 conflicts.append((k, copies, why))
             else:
                 winners[k], why_of[k] = winner, why
+        both: list = []  # conflicting records the user said are different: every copy stays
         if conflicts:
-            answer = decisions.answers.get(("repeat", key))
-            if answer not in ("mine", "theirs"):
-                raise NeedsAnswer(_repeat_question(name, key, conflicts))
+            answer = _record_answer(decisions.answers.get(("repeat", key)))
+            settled = self._kept_both(name, key, mine_rec, table_rec, states, by_name)
+            for k, _copies, _why in conflicts:
+                if k in settled and k not in answer["records"]:
+                    answer["records"].append(k)
+                    answer["choice"] = answer["choice"] or "both"
+            open_ = [c for c in conflicts if c[0] not in answer["records"]]
+            if open_:  # an answer holds only for the records it was asked about
+                raise NeedsAnswer(_repeat_question(name, key, open_))
             for k, copies, _why in conflicts:
+                if answer["choice"] == "both" or k in settled:
+                    both.append(k)
+                    states[src["id"]]["left_out"].pop(k, None)
+                    states[src["id"]].setdefault("both", [])
+                    if k not in states[src["id"]]["both"]:
+                        states[src["id"]]["both"].append(k)
+                    continue
                 holder = next(iter(table_rec.get(k, {})), None)
-                winners[k] = name if answer == "mine" else (holder or next(f for f in copies if f != name))
+                winners[k] = name if answer["choice"] == "mine" else (holder or next(f for f in copies if f != name))
                 why_of[k] = "as you answered"
         if lost:
             answer = decisions.answers.get(("lost", key))
@@ -1240,15 +1300,48 @@ class Catalog:
                 "in more than one file of this export: kept once, "
                 f"the copy in {w} ({why})"
             )
+        if both:
+            shown = ", ".join(str(k) for k in sorted(both)[:4]) + (
+                f" and {len(both) - 4} more" if len(both) > 4 else ""
+            )
+            plan.notes.append(
+                f"{len(both)} {'record' if len(both) == 1 else 'records'} ({key} {shown}) differ from their copies in "
+                "other files of this export: every copy is kept, as you answered"
+            )
         if lost:
             plan.notes.append(
                 f"{len(lost)} records ({key} {', '.join(str(k) for k in lost[:4])}) are no longer in {name}, and their "
                 f"other copies are in files that are gone: "
                 + ("kept as they were, as you answered" if plan.keep_old else "removed, as you answered")
             )
-        if not plan.delete and not plan.restore and not leave and not lost and not plan.notes:
+        if not plan.delete and not plan.restore and not leave and not lost and not plan.notes and not both:
             return None
         return plan
+
+    def _kept_both(self, name, key, mine_rec, table_rec, states, by_name) -> set:
+        """Records another file's answer said are different from their copies ("keep both"), whose copy in this
+        file did not change: that answer still holds for them."""
+        marked = {k for f, s in by_name.items() for k in states[s["id"]].get("both", [])}
+        if not marked:
+            return set()
+        table = self.iceberg.load_table(split_name(by_name[next(iter(by_name))]["target_table"]))
+        old = (
+            rp.records(
+                [
+                    {c: r.get(c) for c in mine_rec[next(iter(mine_rec))][0]}
+                    for r in table.scan(row_filter=EqualTo(SOURCE_COLUMN, name)).to_arrow().to_pylist()
+                ],
+                key,
+            )
+            if mine_rec
+            else {}
+        )
+        ignore = {SOURCE_COLUMN}
+        return {
+            k
+            for k in marked
+            if k in mine_rec and k in old and rp.same_record(old[k], mine_rec[k], ignore) == "identical"
+        }
 
     def _records_of(self, s, key: str, schema: pa.Schema) -> dict | None:
         """A file's records by key, read from the file; None when it cannot be read (a missing file)."""
@@ -1603,6 +1696,27 @@ def _repeat_state(s) -> dict:
     return state
 
 
+def _record_answer(raw: str | None) -> dict:
+    """A stored answer about conflicting records: the choice and the records it was given for."""
+    if not raw or not raw.startswith("{"):
+        return {"choice": None, "records": []}
+    return json.loads(raw)
+
+
+def _unchecked(name: str, aligned: pa.Table, why: str) -> _Plan:
+    """A file of an export whose repeats are not checked, because of an answer: appended, with a note."""
+    return _Plan(
+        key=None,
+        file=name,
+        keep=aligned,
+        notes=[
+            f"repeats are not checked for this export: {why}. To check them again: resink-catalog answer "
+            f'"{name}" recheck'
+        ],
+        states={},
+    )
+
+
 def _show(rows: list[dict], limit: int = 3) -> list[str]:
     return [
         ", ".join(f"{c}={v}" for c, v in r.items() if c != SOURCE_COLUMN and v not in (None, ""))[:300]
@@ -1625,8 +1739,8 @@ def _correction_question(name: str, copy: str, original: str, mine, theirs, igno
             {"id": "replace", "label": f"{copy} replaces {original}: keep only the rows of {copy}"},
             {"id": "both", "label": "they are different files: keep both"},
         ],
-        "recommended": "both",
-        "why": "a copy can be older than the original too; nothing is removed without your answer",
+        "recommended": None,
+        "why": "a copy can be older than the original, and keeping both counts the rows they share twice",
     }
 
 
@@ -1659,8 +1773,8 @@ def _key_question(name: str, col: str, rows, shared: set) -> dict:
             {"id": "key", "label": f"{col} identifies a record: keep each record once"},
             {"id": "none", "label": "no: keep every row"},
         ],
-        "recommended": "none",
-        "why": "the column's name does not say it is an id",
+        "recommended": None,
+        "why": "the column's name does not say it is an id, and keeping every row counts a repeated record twice",
         "for_export": ["none"],
     }
 
@@ -1679,9 +1793,10 @@ def _repeat_question(name: str, key: str, conflicts) -> dict:
             {"id": "theirs", "label": "the copy already in the table"},
             {"id": "both", "label": "they are different records: keep both"},
         ],
-        "recommended": "both",
-        "why": "nothing is removed without proof or your answer",
-        "for_export": ["both"],
+        "recommended": None,
+        "why": "nothing shows which copy is right, and keeping both counts a record twice when the copies are "
+        "versions of it",
+        "records": [str(c[0]) for c in conflicts],
     }
 
 

@@ -8,6 +8,7 @@ import pytest
 
 from resink_catalog import repeats as rp
 from resink_catalog.catalog import Catalog
+from resink_catalog.cli import _question_lines
 
 HEAD = "Name,Created at,Fulfillment Status,Lineitem name,Lineitem quantity,Total\n"
 
@@ -162,8 +163,27 @@ def test_a_key_only_the_data_suggests_asks(catalog, d):
     res = load(catalog, d)
     waiting = [r for r in res.values() if r.outcome == "waiting"]
     assert len(waiting) == 1 and waiting[0].question["kind"] == "key"
-    catalog.answer(waiting[0].source_id, "none")  # remembered for the export: every row is kept
+    assert waiting[0].question["recommended"] is None
+    [done] = catalog.answer(waiting[0].source_id, "none")  # remembered for the export: every row is kept
+    assert "repeats are not checked for this export" in " ".join(done.notes)
     assert catalog.query_json("SELECT count(*) FROM exports.moves")["rows"] == [[4]]
+    # every later file that overlaps says so
+    (d / "moves_2026-11.csv").write_text(head + "K19,3\nK20,4\n")
+    res = load(catalog, d)
+    assert "repeats are not checked for this export" in " ".join(res["moves_2026-11.csv"].notes)
+    assert all(s["repeats_unchecked"] for s in catalog.sources())
+    # and the answer can be taken back: the export is read again with its repeats checked
+    results = catalog.answer(res["moves_2026-11.csv"].source_id, "recheck")
+    assert any(r.outcome == "waiting" and r.question["kind"] == "key" for r in results)
+    while catalog.questions():
+        catalog.answer(catalog.questions()[0]["id"], "key")
+    assert catalog.query_json("SELECT Code, count(*) FROM exports.moves GROUP BY 1 ORDER BY 1")["rows"] == [
+        ["K17", 1],
+        ["K18", 1],
+        ["K19", 1],
+        ["K20", 1],
+    ]
+    assert not any(s["repeats_unchecked"] for s in catalog.sources())
 
 
 def test_a_corrected_copy_with_the_same_rows_is_kept_once(catalog, d):
@@ -184,7 +204,7 @@ def test_a_copy_that_differs_asks_whether_it_replaces_the_original(catalog, d, c
     res = load(catalog, d)
     [asking] = [r for r in res.values() if r.outcome == "waiting"]  # the one imported second
     q = asking.question
-    assert q["kind"] == "correction" and q["recommended"] == "both"
+    assert q["kind"] == "correction" and q["recommended"] is None and "counts the rows they share twice" in q["why"]
     assert f"Does {copy_name} replace orders_2026-10.csv?" in q["text"]
     [done] = catalog.answer(asking.source_id, "replace")
     assert done.outcome == "updated"
@@ -283,3 +303,34 @@ def test_every_choice_of_every_repeat_question_ends_the_waiting(tmp_path, kind):
             assert all(r.outcome != "waiting" for r in results), choices[n]
             assert cat.questions() == []
             assert cat.push_blockers(f"{d.name}." + ("orders" if kind != "key" else "moves")) == []
+
+
+def test_keep_both_holds_for_the_conflicting_records_only(catalog, d):
+    put(d, "orders_2026-09.csv", order("#1"), order("#2"), order("#3"), order("#4", total="40.00"))
+    put(d, "orders_2026-10.csv", order("#2"), order("#3"), order("#4", total="99.00"), order("#5"))
+    res = load(catalog, d)
+    [w] = [r for r in res.values() if r.outcome == "waiting"]
+    assert w.question["records"] == ["#4"] and w.question["recommended"] is None
+    assert "no choice is recommended" in "\n".join(_question_lines(w.source_id, w.question))
+    [done] = catalog.answer(w.source_id, "both")
+    assert rows(catalog) == [["#1", 1], ["#2", 1], ["#3", 1], ["#4", 2], ["#5", 1]]  # only #4 has two copies
+    assert "every copy is kept, as you answered" in " ".join(done.notes)
+    # the next month: its repeats are still removed, without a question
+    put(d, "orders_2026-11.csv", order("#5"), order("#6"))
+    res = load(catalog, d)
+    assert res["orders_2026-11.csv"].outcome == "updated" and "kept once" in " ".join(res["orders_2026-11.csv"].notes)
+    assert rows(catalog) == [["#1", 1], ["#2", 1], ["#3", 1], ["#4", 2], ["#5", 1], ["#6", 1]]
+
+
+def test_an_answer_about_some_records_does_not_cover_a_new_conflict(catalog, d):
+    put(d, "orders_2026-09.csv", order("#1"), order("#4", total="40.00"))
+    put(d, "orders_2026-10.csv", order("#4", total="99.00"), order("#5"))
+    res = load(catalog, d)
+    [w] = [r for r in res.values() if r.outcome == "waiting"]
+    catalog.answer(w.source_id, "both")
+    # the older file changes: a new conflict on #1 is asked, #4's answer stays with October's file
+    put(d, "orders_2026-09.csv", order("#1"), order("#4", total="40.00"), order("#5", total="77.00"))
+    catalog.scan()
+    res = load(catalog, d)
+    [w2] = [r for r in res.values() if r.outcome == "waiting"]
+    assert w2.question["records"] == ["#5"]

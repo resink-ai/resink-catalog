@@ -187,6 +187,8 @@ def _question_lines(sid: int, q: dict, indent: str = "          ") -> list[str]:
     for c in q["choices"]:
         mark = "  (recommended: " + q["why"] + ")" if c["id"] == q.get("recommended") else ""
         lines.append(f"{indent}  resink-catalog answer {sid} {c['id']:12} # {c['label']}{mark}")
+    if not q.get("recommended"):
+        lines.append(f"{indent}  no choice is recommended: {q['why']}")
     return lines
 
 
