@@ -255,6 +255,37 @@ test("a file waiting for an answer shows its question and choices; answering imp
   expect(screen.queryByRole("group", { name: "Question about sales_week.csv" })).not.toBeInTheDocument();
 });
 
+test("a question without a recommendation says why, and an unchecked export can be checked again", async () => {
+  const question = {
+    kind: "repeat", column: "Name", examples: ["a.csv: Name=#4, Total=40"], records: ["#4"],
+    text: "1 records of b.csv are also in other files of this export, and the copies differ. Which copy is right?",
+    choices: [
+      { id: "mine", label: "the copy in b.csv" },
+      { id: "theirs", label: "the copy already in the table" },
+      { id: "both", label: "they are different records: keep both" },
+    ],
+    recommended: null, why: "nothing shows which copy is right",
+  };
+  const sources = [
+    { id: 8, root_id: 1, path: "/d/b.csv", format: "csv", target_table: "d.o", mode: "append", status: "waiting", error: question.text, rows: null, column_types: {}, question },
+    { id: 9, root_id: 1, path: "/d/m_1.csv", format: "csv", target_table: "d.m", mode: "append", status: "imported", error: null, rows: 2, column_types: {}, question: null, repeats_unchecked: "you answered that no column identifies a record" },
+  ];
+  const f = routes({
+    "GET /api/v1/roots": [{ id: 1, path: "/d", name: "d", last_scan: null, counts: { waiting: 1, imported: 1 } }],
+    "GET /api/v1/sources": () => sources,
+    "POST /api/v1/sources/9/answer": () => [{ source_id: 9, path: "/d/m_1.csv", table: "d.m", outcome: "updated", rows: 2, error: null, notes: [], question: null }],
+  });
+  render(<FoldersView go={() => {}} />);
+  const group = await screen.findByRole("group", { name: "Question about b.csv" });
+  expect(within(group).queryByText(/\(recommended\)/)).not.toBeInTheDocument();
+  expect(group).toHaveTextContent("No choice is recommended: nothing shows which copy is right.");
+  expect(screen.getByText(/Repeats are not checked for this export/)).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Check repeats again" }));
+  await waitFor(() => expect(f.mock.calls.some((c) => String(c[0]).endsWith("/sources/9/answer"))).toBe(true));
+  const call = f.mock.calls.find((c) => String(c[0]).endsWith("/sources/9/answer"))!;
+  expect(JSON.parse(String(call[1]?.body))).toEqual({ choice: "recheck" });
+});
+
 test("what was changed to make a file importable is shown in the preview and after the import", async () => {
   const source = { id: 3, path: "/d/film.parquet", format: "parquet", target_table: "d.film", mode: "overwrite", status: "proposed", error: null, rows: null, column_types: {} };
   const note = "column x: the file gives it no type (every value is null); stored as a nullable string.";

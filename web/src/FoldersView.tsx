@@ -136,6 +136,14 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
                       <td>
                         <Badge tone={statusTone(s.status)}>{s.status}</Badge>
                         {s.changed_since_import && <Badge tone="warn">file changed since import</Badge>}
+                        {s.repeats_unchecked && (
+                          <div className="muted small">
+                            Repeats are not checked for this export: {s.repeats_unchecked}.{" "}
+                            <button disabled={busy} onClick={() => void guard(async () => summarize(await api.answer(s.id, "recheck")))}>
+                              Check repeats again
+                            </button>
+                          </div>
+                        )}
                         {s.status === "waiting" && s.question ? (
                           <AnswerQuestion source={s} question={s.question} disabled={busy} onAnswer={(choice) => void guard(async () => summarize(await api.answer(s.id, choice)))} />
                         ) : (
@@ -204,7 +212,11 @@ export function AnswerQuestion({ source, question, disabled, onAnswer }: { sourc
           </button>
         ))}
       </div>
-      {question.recommended && <p className="muted small">Recommended because {question.why}.</p>}
+      {question.recommended ? (
+        <p className="muted small">Recommended because {question.why}.</p>
+      ) : (
+        <p className="muted small">No choice is recommended: {question.why}.</p>
+      )}
     </div>
   );
 }

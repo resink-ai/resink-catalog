@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -339,6 +340,31 @@ def file_rows(path: Path, spec) -> tuple[list[str], list[dict]]:
     return header, data
 
 
+# Files whose records may repeat in other files of the export (an order in two monthly exports): a record left
+# out of one file because another file's copy is kept is graded against that copy. Columns a later copy may
+# legitimately change (status, refunds, fulfilment, payment, cancelling) are not compared for such a copy.
+RECORD_KEY = {"shopify/orders_export": "Name"}
+MAY_CHANGE = re.compile(r"status|refund|fulfil|payment|paid|cancel|outstanding|updated", re.IGNORECASE)
+
+
+def kept_rows(snapshot: dict, table: str, source_file: str, key: str, frows: list[dict]) -> list[dict]:
+    """The table rows of a file's records, wherever the kept copy is; rows from another file are marked."""
+    t = snapshot["tables"].get(table)
+    if t is None:
+        return []
+    by_key: dict = defaultdict(lambda: defaultdict(list))
+    for r in (dict(zip(t["columns"], r, strict=True)) for r in t["rows"]):
+        by_key[str(r.get(key))][r.get("_source_file")].append(r)
+    out = []
+    for k in dict.fromkeys(str(r[key]) for r in frows):
+        copies = by_key.get(k, {})
+        if source_file in copies:
+            out += copies[source_file]
+        elif copies:
+            out += [{**r, "_kept_from_other_file": True} for r in next(iter(copies.values()))]
+    return out
+
+
 def table_rows(snapshot: dict, table: str, source_file: str | None) -> tuple[list[str], list[dict]]:
     t = snapshot["tables"].get(table)
     if t is None:
@@ -385,6 +411,8 @@ def grade_files(stage: str, exports: Path, snap: dict, notes: dict, repro_of: di
                 )
                 continue
             cols, trows = table_rows(snap, src["target_table"], f.name)
+            if prefix in RECORD_KEY and RECORD_KEY[prefix] in header:
+                trows = kept_rows(snap, src["target_table"], f.name, RECORD_KEY[prefix], frows)
             want_cols = [c for c in header if c]
             have = [c for c in cols if c != "_source_file"]
             if [c for c in want_cols if c not in have]:
@@ -398,6 +426,8 @@ def grade_files(stage: str, exports: Path, snap: dict, notes: dict, repro_of: di
                     if c not in header:
                         continue
                     for fr, tr in zip(frows, trows, strict=False):  # a Total row makes the table longer: its own check
+                        if tr.get("_kept_from_other_file") and MAY_CHANGE.search(c):
+                            continue  # a later copy of the record may have changed it
                         st = compare(kind, fr[c], tr.get(c, "<missing column>")) if c in tr else "missing"
                         stats[kind][c][st] += 1
                         if st != "ok" and c not in examples[kind]:
@@ -1112,6 +1142,8 @@ def owner_answer(path: str, q: dict) -> str | None:
         if "/total/" in p:
             return "drop"
         return "keep"  # no other file of the shop has a Total row
+    if q.get("kind") == "correction" and "/corrected/" in p:
+        return "replace"  # the corrected file is the right one
     return None
 
 
