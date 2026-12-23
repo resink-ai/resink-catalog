@@ -1,0 +1,96 @@
+name: Desktop trial
+
+# Packaging trial (desktop-trial/): builds the desktop app (Tauri v2 shell + the Python engine as a PyInstaller
+# folder), unsigned, and runs desktop-trial/tests/checks.py on macOS and Windows: install, start, import, query, MCP,
+# quit, killed shell and engine, upgrade A -> B, sizes and timings. Runs only for the trial branch or by hand.
+on:
+  push:
+    branches: [trial/desktop-package]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-trial-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  desktop:
+    name: desktop (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            bundles: app,dmg
+          - os: windows-latest
+            bundles: nsis
+    defaults:
+      run:
+        shell: bash
+    env:
+      ENGINE_KINDS: pyi
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - name: Rust (preinstalled rustup)
+        run: rustup toolchain install stable --profile minimal && rustup default stable && rustc --version
+      - name: Where things go
+        run: |
+          { echo "OUT=$RUNNER_TEMP/out"; echo "CARGO_TARGET_DIR=$RUNNER_TEMP/target"; echo "SRC=$GITHUB_WORKSPACE"; } >> "$GITHUB_ENV"
+          uname -a; sysctl -n machdep.cpu.brand_string 2>/dev/null || true; echo "cpus $(getconf _NPROCESSORS_ONLN 2>/dev/null || echo "$NUMBER_OF_PROCESSORS")"
+      - name: Engine folder (PyInstaller onedir)
+        run: bash desktop-trial/engine/build.sh . "$OUT/engine"
+      - name: Test files
+        run: uv run --no-project --with pyarrow python desktop-trial/tests/make_fixtures.py "$OUT/fixtures"
+      - name: App A (0.1.0) and B (0.2.0)
+        run: |
+          bash desktop-trial/docker/build-app.sh pyi 0.1.0 "${{ matrix.bundles }}" "$OUT"
+          bash desktop-trial/docker/build-app.sh pyi 0.2.0 "${{ matrix.bundles }}" "$OUT"
+      - name: Install A
+        env:
+          MSYS_NO_PATHCONV: "1" # keep the NSIS flag /S as it is in Git Bash
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            bash desktop-trial/ci/install_mac.sh "$(ls "$OUT"/app-pyi-0.1.0/*.dmg)"
+            app="/Applications/Resink Catalog.app"
+            { echo "APP=$app/Contents/MacOS/resink-catalog-desktop"; echo "ENGINE_DIR=$app/Contents/Resources/engine"
+              echo "INSTALL_DIR=$app"; echo "INSTALLER_A=$(ls "$OUT"/app-pyi-0.1.0/*.dmg)"; echo "INSTALLER_B=$(ls "$OUT"/app-pyi-0.2.0/*.dmg)"
+              echo "INSTALL_CMD=bash desktop-trial/ci/install_mac.sh {}"; } >> "$GITHUB_ENV"
+            codesign -dv "$app" 2>&1 | head -5 || true
+          else
+            a=$(ls "$OUT"/app-pyi-0.1.0/*-setup.exe)
+            "$a" /S
+            dir="$LOCALAPPDATA/Resink Catalog"
+            { echo "APP=$dir/resink-catalog-desktop.exe"; echo "ENGINE_DIR=$dir/engine"; echo "INSTALL_DIR=$dir"
+              echo "INSTALLER_A=$a"; echo "INSTALLER_B=$(ls "$OUT"/app-pyi-0.2.0/*-setup.exe)"; echo "INSTALL_CMD={} /S"; } >> "$GITHUB_ENV"
+          fi
+      - name: Checks
+        run: |
+          uv run --no-project python desktop-trial/tests/checks.py \
+            --app "$APP" --engine-dir "$ENGINE_DIR" --install-dir "$INSTALL_DIR" \
+            --installers "$INSTALLER_A" --fixtures "$OUT/fixtures" --out "$OUT/results" \
+            --scratch "$RUNNER_TEMP/scratch" --runs 5 --idle 30 \
+            --upgrade-to "$INSTALLER_B" --install-cmd "$INSTALL_CMD"
+      - name: Upload results and unsigned builds (3 days)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-trial-${{ matrix.os }}
+          retention-days: 3
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/out/results
+            ${{ runner.temp }}/out/app-pyi-0.1.0/*.dmg
+            ${{ runner.temp }}/out/app-pyi-0.1.0/*-setup.exe
+            ${{ runner.temp }}/scratch/shell-logs

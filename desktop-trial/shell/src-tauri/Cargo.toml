@@ -1,0 +1,18 @@
+[package]
+name = "resink-catalog-desktop"
+version = "0.1.0"
+description = "Resink Catalog desktop shell (packaging trial)"
+license = "Apache-2.0"
+edition = "2021"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-single-instance = "2"
+
+[profile.release]
+strip = true
+opt-level = "s"

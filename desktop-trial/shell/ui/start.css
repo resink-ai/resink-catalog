@@ -1,0 +1,6 @@
+:root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
+main { max-width: 44rem; margin: 18vh auto; padding: 0 1.5rem; }
+h1 { font-weight: 600; }
+.failed #status { color: #b42318; font-weight: 600; }
+@media (prefers-color-scheme: dark) { .failed #status { color: #ff8a80; } }
+pre { white-space: pre-wrap; font-size: 13px; padding: 1rem; border-radius: 6px; background: rgba(127,127,127,.12); }

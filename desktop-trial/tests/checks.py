@@ -1,0 +1,1084 @@
+"""Desktop packaging trial: the checks, as one script. Linux (in the test container) runs all of them; the macOS and
+Windows CI jobs run the same script with --platform, which skips what needs Linux-only tools (WebDriver, xdotool).
+
+It never touches ~/.resink-catalog: every run uses a fresh RESINK_CATALOG_HOME under --scratch.
+
+  python3 checks.py --app APP --engine ENGINE --fixtures DIR --out DIR [--only a,b] [--upgrade-to B_INSTALLER]
+
+Results: OUT/results.json (one entry per check) and OUT/screens/*.png.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+IS_LINUX = sys.platform.startswith("linux")
+IS_MAC = sys.platform == "darwin"
+IS_WIN = os.name == "nt"
+IDENT = "ai.resink.catalog"
+
+RESULTS: list[dict] = []
+ARGS = None
+
+
+def record(check: str, ok: bool | None, evidence: str, **data) -> None:
+    status = "pass" if ok else ("fail" if ok is False else "info")
+    RESULTS.append({"check": check, "result": status, "evidence": evidence, **data})
+    print(f"[{status:4}] {check}: {evidence}", flush=True)
+    save()
+
+
+def save() -> None:
+    out = Path(ARGS.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "results.json").write_text(json.dumps({"platform": platform_info(), "results": RESULTS}, indent=2))
+
+
+def platform_info() -> dict:
+    return {
+        "system": platform.system(),
+        "release": platform.release(),
+        "machine": platform.machine(),
+        "python": platform.python_version(),
+        "cpus": os.cpu_count(),
+    }
+
+
+# ---------------------------------------------------------------- where things are
+
+
+def log_dir() -> Path:
+    if IS_LINUX:
+        base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+        return base / IDENT / "logs"
+    if IS_MAC:
+        return Path.home() / "Library/Logs" / IDENT
+    return Path(os.environ["LOCALAPPDATA"]) / IDENT / "logs"
+
+
+def webview_data_dirs() -> list[Path]:
+    if IS_LINUX:
+        return [Path.home() / ".local/share" / IDENT, Path.home() / ".cache" / IDENT]
+    if IS_MAC:
+        return [
+            Path.home() / "Library/WebKit" / IDENT,
+            Path.home() / "Library/Caches" / IDENT,
+            Path.home() / "Library/Application Support" / IDENT,
+        ]
+    return [Path(os.environ["LOCALAPPDATA"]) / IDENT]
+
+
+def desktop_log() -> list[str]:
+    p = log_dir() / "desktop.log"
+    return p.read_text(errors="replace").splitlines() if p.exists() else []
+
+
+def log_since(t_ms: float, pattern: str) -> tuple[int, str] | None:
+    """First desktop.log line at or after t_ms (unix ms) matching pattern: (its unix ms, the line)."""
+    for line in desktop_log():
+        m = re.match(r"(\d+) \+\d+ms (.*)", line)
+        if m and int(m.group(1)) >= t_ms - 5 and re.search(pattern, m.group(2)):
+            return int(m.group(1)), m.group(2)
+    return None
+
+
+def wait_log(t_ms: float, pattern: str, timeout: float = 120) -> tuple[int, str] | None:
+    end = time.time() + timeout
+    while time.time() < end:
+        hit = log_since(t_ms, pattern)
+        if hit:
+            return hit
+        time.sleep(0.05)
+    return None
+
+
+# ---------------------------------------------------------------- processes
+
+
+def processes() -> list[dict]:
+    """Our processes: the shell, WebKit helpers, the engine (by name or command line)."""
+    out = []
+    if IS_WIN:
+        r = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "Get-CimInstance Win32_Process | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        for p in json.loads(r.stdout or "[]"):
+            cmd = p.get("CommandLine") or p.get("Name") or ""
+            out.append({"pid": p["ProcessId"], "cmd": cmd})
+    else:
+        r = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True)
+        for line in r.stdout.splitlines():
+            pid, _, cmd = line.strip().partition(" ")
+            out.append({"pid": int(pid), "cmd": cmd.strip()})
+    pat = re.compile(
+        r"resink-catalog-desktop|resink-catalog-engine|desktop_entry\.py|WebKitWebProcess|WebKitNetworkProcess|msedgewebview2.*resink",
+        re.I,
+    )
+    return [p for p in out if pat.search(p["cmd"]) and "checks.py" not in p["cmd"]]
+
+
+def ours_left(home: Path | None = None) -> list[dict]:
+    left = [p for p in processes() if "msedgewebview2" not in p["cmd"].lower() or IDENT in p["cmd"]]
+    return left
+
+
+def kill_all() -> None:
+    for p in processes():
+        try:
+            os.kill(p["pid"], signal.SIGKILL if not IS_WIN else signal.SIGTERM)
+        except OSError:
+            pass
+    time.sleep(0.5)
+
+
+def pid_alive(pid: int) -> bool:
+    if IS_WIN:
+        r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True)
+        return str(pid) in r.stdout
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    try:  # a zombie is dead for our purposes
+        st = Path(f"/proc/{pid}/stat").read_text().split()[2] if IS_LINUX else ""
+        return st != "Z"
+    except OSError:
+        return False
+
+
+def wait_gone(pid: int, timeout: float) -> float | None:
+    t = time.time()
+    while time.time() - t < timeout:
+        if not pid_alive(pid):
+            return time.time() - t
+        time.sleep(0.05)
+    return None
+
+
+def mem_kib(pid: int) -> dict:
+    if IS_LINUX:
+        d = {}
+        try:
+            for line in Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines():
+                k, _, v = line.partition(":")
+                if k in ("Rss", "Pss"):
+                    d[k.lower()] = int(v.split()[0])
+        except OSError:
+            pass
+        return d
+    if IS_MAC:
+        r = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True)
+        try:
+            return {"rss": int(r.stdout.strip())}
+        except ValueError:
+            return {}
+    r = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", f"(Get-Process -Id {pid}).WorkingSet64"],
+        capture_output=True,
+        text=True,
+    )
+    try:
+        return {"rss": int(r.stdout.strip()) // 1024}
+    except ValueError:
+        return {}
+
+
+# ---------------------------------------------------------------- catalog state
+
+
+def lock_free(home: Path) -> bool:
+    """True when nobody holds the catalog lock (we can take it exclusive), like `restore` checks."""
+    lock = home / ".catalog.lock"
+    if not lock.exists():
+        return True
+    fd = os.open(lock, os.O_RDWR)
+    try:
+        if IS_WIN:
+            import msvcrt
+
+            got = []
+            try:
+                for b in range(0, 65):
+                    os.lseek(fd, b, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    got.append(b)
+                return True
+            except OSError:
+                return False
+            finally:
+                for b in got:
+                    os.lseek(fd, b, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        import fcntl
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return True
+        except OSError:
+            return False
+    finally:
+        os.close(fd)
+
+
+def sqlite_ok(home: Path) -> bool:
+    import sqlite3
+
+    con = sqlite3.connect(f"file:{home / 'catalog.db'}?mode=ro", uri=True)
+    try:
+        return con.execute("pragma integrity_check").fetchone()[0] == "ok"
+    finally:
+        con.close()
+
+
+def mcp_session(home: Path, calls: list[tuple[str, dict]], timeout: float = 60) -> dict:
+    """Run `<engine> mcp` on stdio the way Claude Code does (newline-delimited JSON-RPC): initialize, then calls."""
+    env = dict(os.environ, RESINK_CATALOG_HOME=str(home))
+    t0 = time.time()
+    p = subprocess.Popen(
+        ARGS.engine_cmd + ["mcp"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        text=True,
+        bufsize=1,
+    )
+    out: dict = {"responses": []}
+
+    def send(msg):
+        p.stdin.write(json.dumps(msg) + "\n")
+        p.stdin.flush()
+
+    def recv(want_id):
+        while True:
+            line = p.stdout.readline()
+            if not line:
+                raise RuntimeError("mcp closed stdout: " + p.stderr.read()[-2000:])
+            msg = json.loads(line)
+            if msg.get("id") == want_id:
+                return msg
+
+    try:
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "trial", "version": "0"},
+                },
+            }
+        )
+        init = recv(0)
+        out["server"] = init.get("result", {}).get("serverInfo")
+        out["init_s"] = round(time.time() - t0, 2)
+        send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        for i, (method, params) in enumerate(calls, start=1):
+            send({"jsonrpc": "2.0", "id": i, "method": method, "params": params})
+            out["responses"].append(recv(i))
+    finally:
+        try:
+            p.stdin.close()
+            p.wait(timeout=10)
+        except Exception:
+            p.kill()
+    out["exit"] = p.returncode
+    return out
+
+
+def mcp_text(resp: dict) -> str:
+    res = resp.get("result") or {}
+    return " ".join(c.get("text", "") for c in res.get("content", []) if isinstance(c, dict)) or json.dumps(
+        res.get("structuredContent") or resp.get("error")
+    )
+
+
+def table_counts(home: Path) -> dict:
+    r = mcp_session(
+        home,
+        [
+            ("tools/call", {"name": "query_sql", "arguments": {"sql": "select count(*) as n from data.orders"}}),
+            ("tools/call", {"name": "query_sql", "arguments": {"sql": "select count(*) as n from data.events"}}),
+        ],
+    )
+    nums = [re.findall(r"\d+", mcp_text(x)) for x in r["responses"]]
+    return {"orders": nums[0][-1] if nums[0] else None, "events": nums[1][-1] if nums[1] else None}
+
+
+def api(port: int, token: str, path: str, body: dict | None = None, timeout: float = 120):
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}",
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        method="POST" if body is not None else "GET",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+# ---------------------------------------------------------------- the app
+
+
+class App:
+    def __init__(self, home: Path, tag: str):
+        self.home = home
+        self.tag = tag
+        self.t_ms = time.time() * 1000
+        logs = Path(ARGS.scratch) / "shell-logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        self.out = open(logs / f"{tag}.log", "w")
+        env = dict(os.environ, RESINK_CATALOG_HOME=str(home))
+        self.p = subprocess.Popen(ARGS.app_cmd, env=env, stdout=self.out, stderr=subprocess.STDOUT)
+        self.ready = None
+        self.quit_method = "window close" if not IS_MAC else ""
+        self.engine_pid = None
+        self.port = None
+
+    def wait_ready(self, timeout: float = 120) -> float | None:
+        hit = wait_log(self.t_ms, r"ui page loaded|error shown", timeout)
+        sp = log_since(self.t_ms, r"engine spawned pid (\d+)")
+        if sp:
+            self.engine_pid = int(re.search(r"pid (\d+)", sp[1]).group(1))
+        pt = log_since(self.t_ms, r"engine listening on port (\d+)")
+        if pt:
+            self.port = int(re.search(r"port (\d+)", pt[1]).group(1))
+        if not hit or "error shown" in hit[1]:
+            return None
+        self.ready = (hit[0] - self.t_ms) / 1000
+        return self.ready
+
+    def token(self) -> str:
+        return (self.home / "token").read_text().strip()
+
+    def quit(self, timeout: float = 15) -> bool:
+        """A real window close, as a user does it."""
+        if IS_LINUX:
+            subprocess.run(["wmctrl", "-c", "Resink Catalog"], check=False)
+        elif IS_MAC:  # a quit Apple Event, what Cmd+Q and logout send; falls back to SIGTERM if refused
+            try:
+                r = subprocess.run(
+                    ["osascript", "-e", 'tell application "Resink Catalog" to quit'],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.quit_method = "apple event" if r.returncode == 0 else f"osascript failed: {r.stderr.strip()[:120]}"
+            except subprocess.TimeoutExpired:
+                self.quit_method = "osascript timed out"
+            if self.quit_method != "apple event":
+                os.kill(self.p.pid, signal.SIGTERM)
+                self.quit_method += "; SIGTERM instead"
+        else:
+            # WM_CLOSE to the main window (what clicking X sends)
+            subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    f"(Get-Process -Id {self.p.pid}).CloseMainWindow() | Out-Null",
+                ],
+                check=False,
+            )
+        try:
+            self.p.wait(timeout=timeout)
+            return True
+        except subprocess.TimeoutExpired:
+            return False
+
+    def kill(self) -> None:
+        if IS_WIN:
+            subprocess.run(["taskkill", "/F", "/PID", str(self.p.pid)], capture_output=True)
+        else:
+            os.kill(self.p.pid, signal.SIGKILL)
+        self.p.wait()
+
+
+def screenshot(name: str) -> str | None:
+    d = Path(ARGS.out) / "screens"
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / f"{name}.png"
+    if IS_LINUX:
+        r = subprocess.run(["import", "-window", "root", str(f)], capture_output=True)
+    elif IS_MAC:
+        r = subprocess.run(["screencapture", "-x", str(f)], capture_output=True)
+    else:
+        ps = (
+            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing;"
+            "$b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds;"
+            "$i=New-Object System.Drawing.Bitmap $b.Width,$b.Height;"
+            "$g=[System.Drawing.Graphics]::FromImage($i);$g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size);"
+            f"$i.Save('{f}')"
+        )
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True)
+    return str(f) if r.returncode == 0 and f.exists() else None
+
+
+def fresh_home(tag: str) -> Path:
+    h = Path(ARGS.scratch) / f"home-{tag}"
+    shutil.rmtree(h, ignore_errors=True)
+    h.mkdir(parents=True)
+    return h
+
+
+def wipe_webview_data() -> None:
+    for d in webview_data_dirs():
+        if d.exists():
+            for c in d.iterdir():
+                if c.name != "logs":
+                    shutil.rmtree(c, ignore_errors=True) if c.is_dir() else c.unlink()
+
+
+def import_via_api(app: App) -> dict:
+    data = str(Path(ARGS.fixtures) / "data")
+    tok = app.token()
+    api(app.port, tok, "/api/v1/roots", {"path": data})
+    res = api(app.port, tok, "/api/v1/sources/import", {"root": data})
+    q = api(app.port, tok, "/api/v1/query", {"sql": "select count(*) as n from data.orders"})
+    return {"import": res if isinstance(res, list) else res, "query": q}
+
+
+# ---------------------------------------------------------------- checks
+
+
+def check_sizes():
+    sizes = {}
+    for f in ARGS.installers:
+        sizes[Path(f).name] = os.path.getsize(f)
+    inst = Path(ARGS.install_dir)
+    total = sum(f.stat().st_size for f in inst.rglob("*") if f.is_file() and not f.is_symlink())
+    eng = Path(ARGS.engine_dir)
+    parts = {}
+    for f in eng.rglob("*"):
+        if f.is_file() and not f.is_symlink():
+            rel = f.relative_to(eng).parts
+            key = "/".join(rel[:2]) if rel[0] in ("_internal", "python") and len(rel) > 1 else rel[0]
+            if rel[0] == "_internal" and len(rel) > 2:
+                key = "/".join(rel[:2])
+            if rel[:3] == ("python", "lib", "python3.12") and len(rel) > 4:
+                key = "/".join(rel[3:5])
+            parts[key] = parts.get(key, 0) + f.stat().st_size
+    top = sorted(parts.items(), key=lambda kv: -kv[1])[:12]
+    app_bin = os.path.getsize(ARGS.app_cmd[0]) if os.path.exists(ARGS.app_cmd[0]) else None
+    record(
+        "sizes",
+        None,
+        "installers "
+        + ", ".join(f"{k} {v / 2**20:.1f} MiB" for k, v in sizes.items())
+        + f"; installed {total / 2**20:.0f} MiB; shell binary {app_bin and app_bin / 2**20:.1f} MiB",
+        installers=sizes,
+        installed_bytes=total,
+        shell_bytes=app_bin,
+        largest=[{"part": k, "mib": round(v / 2**20, 1)} for k, v in top],
+        files=sum(1 for f in inst.rglob("*") if f.is_file()),
+    )
+
+
+def check_selfcheck():
+    t = time.time()
+    r = subprocess.run(
+        ARGS.engine_cmd + ["desktop-selfcheck"],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        env=dict(os.environ, RESINK_CATALOG_HOME=str(fresh_home("selfcheck"))),
+    )
+    record(
+        "engine libraries (DuckDB, PyArrow, PyIceberg) from the package",
+        r.returncode == 0 and r.stdout.startswith("ok"),
+        (r.stdout.strip() or r.stderr.strip()[-800:]) + f" ({time.time() - t:.1f}s)",
+    )
+
+
+def check_engine_alone():
+    """Engine start without the shell: serve to /healthz, several runs."""
+    times = []
+    for i in range(ARGS.runs):
+        home = fresh_home(f"engine-{i}")
+        t = time.time()
+        p = subprocess.Popen(
+            ARGS.engine_cmd + ["serve", "--port", "0", "--no-browser"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=dict(os.environ, RESINK_CATALOG_HOME=str(home)),
+        )
+        line = p.stdout.readline()
+        m = re.search(r"127\.0\.0\.1:(\d+)/", line)
+        ok = False
+        while m and time.time() - t < 120:
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{m.group(1)}/healthz", timeout=1)
+                ok = True
+                break
+            except Exception:
+                time.sleep(0.02)
+        times.append(round(time.time() - t, 2) if ok else None)
+        p.terminate()
+        p.wait(timeout=10)
+    good = [x for x in times if x]
+    record(
+        "engine alone: start to healthy",
+        len(good) == len(times),
+        f"runs {times} s; median {statistics.median(good) if good else None} s",
+        runs=times,
+    )
+
+
+def check_start_times():
+    first, later = [], []
+    for i in range(ARGS.runs):  # first start: new catalog, no webview data
+        wipe_webview_data()
+        app = App(fresh_home(f"first-{i}"), f"first-{i}")
+        first.append(app.wait_ready())
+        app.quit()
+    home = fresh_home("later")
+    app = App(home, "later-seed")
+    app.wait_ready()
+    import_via_api(app)
+    app.quit()
+    for i in range(ARGS.runs):
+        app = App(home, f"later-{i}")
+        later.append(app.wait_ready())
+        app.quit()
+    ok = all(x is not None for x in first + later)
+    med = lambda xs: round(statistics.median([x for x in xs if x is not None]), 2) if any(xs) else None  # noqa: E731
+    record(
+        "launch to UI loaded",
+        ok,
+        f"first start (new catalog, no webview cache) {[round(x, 2) if x else x for x in first]} s, "
+        f"median {med(first)}; "
+        f"later starts (catalog with 2 tables) {[round(x, 2) if x else x for x in later]} s, median {med(later)}",
+        first=first,
+        later=later,
+    )
+
+
+def check_idle_memory():
+    home = fresh_home("memory")
+    app = App(home, "memory")
+    app.wait_ready()
+    import_via_api(app)
+    time.sleep(ARGS.idle)
+    rows = []
+    for p in processes():
+        m = mem_kib(p["pid"])
+        name = (
+            "engine"
+            if "engine" in p["cmd"] or "desktop_entry" in p["cmd"]
+            else "WebKitWebProcess"
+            if "WebKitWebProcess" in p["cmd"]
+            else "WebKitNetworkProcess"
+            if "WebKitNetworkProcess" in p["cmd"]
+            else "shell"
+        )
+        rows.append({"name": name, "pid": p["pid"], **m})
+    app.quit()
+    txt = "; ".join(
+        f"{r['name']} rss {r.get('rss', 0) / 1024:.0f} MiB" + (f" pss {r['pss'] / 1024:.0f} MiB" if "pss" in r else "")
+        for r in rows
+    )
+    record(f"idle memory after {ARGS.idle}s (2 tables imported)", None, txt, processes=rows)
+
+
+def check_ui_webdriver():
+    """Linux only: drive the real app in WebKitGTK through tauri-driver (WebKitWebDriver)."""
+    from selenium import webdriver
+    from selenium.webdriver.common.by import By
+    from selenium.webdriver.common.keys import Keys
+    from selenium.webdriver.common.options import ArgOptions
+    from selenium.webdriver.support import expected_conditions as EC
+    from selenium.webdriver.support.ui import WebDriverWait
+
+    home = fresh_home("ui")
+    env = dict(os.environ, RESINK_CATALOG_HOME=str(home))
+    drv = subprocess.Popen(
+        [ARGS.tauri_driver, "--port", "4444"],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=open(Path(ARGS.scratch) / "tauri-driver.log", "w"),
+    )
+    time.sleep(1.5)
+    opts = ArgOptions()
+    opts.set_capability("browserName", "wry")
+    opts.set_capability("tauri:options", {"application": ARGS.app_cmd[0]})
+    shots = {}
+    steps = []
+    d = None
+    try:
+        t = time.time()
+        d = webdriver.Remote(command_executor="http://127.0.0.1:4444", options=opts)
+        w = WebDriverWait(d, 90)
+        nav = lambda name: d.find_element(By.XPATH, f"//nav[@aria-label='Main']//a[normalize-space()='{name}']")  # noqa: E731
+
+        def shot(name):
+            f = Path(ARGS.out) / "screens" / f"{name}.png"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            d.save_screenshot(str(f))
+            shots[name] = str(f)
+
+        w.until(
+            EC.visibility_of_element_located(
+                (By.XPATH, "//h1[normalize-space()='Home'] | //h2[normalize-space()='Home']")
+            )
+        )
+        steps.append(f"Home visible {time.time() - t:.1f}s after the WebDriver session was requested")
+        assert "token" not in d.current_url, "the token stayed in the address"
+        steps.append("token removed from the address bar")
+        shot("1-home-empty")
+        nav("Folders").click()
+        box = w.until(EC.element_to_be_clickable((By.ID, "folder-path")))
+        box.send_keys(str(Path(ARGS.fixtures) / "data"))
+        d.find_element(By.XPATH, "//button[normalize-space()='Propose']").click()
+        w.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, "[role=status]"), "proposed"))
+        steps.append("Folders: " + d.find_element(By.CSS_SELECTOR, "[role=status]").text)
+        shot("2-folders-proposed")
+        d.find_element(By.XPATH, "//button[starts-with(normalize-space(),'Import ') and contains(.,'pending')]").click()
+        w.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, "[role=status]"), "imported"))
+        steps.append("Import: " + d.find_element(By.CSS_SELECTOR, "[role=status]").text)
+        shot("3-folders-imported")
+        nav("Tables").click()
+        w.until(
+            EC.element_to_be_clickable((By.XPATH, "//*[@role='tree']//button[starts-with(@aria-label,'data,')]"))
+        ).click()
+        w.until(EC.element_to_be_clickable((By.XPATH, "//*[@role='tree']//a[normalize-space()='orders']"))).click()
+        w.until(EC.visibility_of_element_located((By.XPATH, "//*[self::h1 or self::h2][contains(.,'data.orders')]")))
+        steps.append("Tables: data.orders opened")
+        shot("4-table-orders")
+        try:
+            d.find_element(By.XPATH, "//*[@role='tab'][normalize-space()='Sample rows']").click()
+            w.until(EC.visibility_of_element_located((By.XPATH, "//th[normalize-space()='amount']")))
+            shot("5-table-sample-rows")
+            steps.append("sample rows shown")
+        except Exception as e:  # not fatal
+            steps.append(f"sample rows tab: {type(e).__name__}")
+        nav("SQL").click()
+        ed = w.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "[aria-label='SQL query']")))
+        ed.click()
+        ed.send_keys(
+            "select kind, count(*) as n, round(sum(value), 2) as total from data.events group by kind order by kind"
+        )
+        ed.send_keys(Keys.CONTROL, Keys.ENTER)
+        w.until(EC.visibility_of_element_located((By.XPATH, "//td[normalize-space()='buy']")))
+        steps.append("SQL: group-by over the Parquet table returned rows")
+        shot("6-sql-result")
+        nav("Home").click()
+        time.sleep(1)
+        shot("7-home-with-tables")
+        record(
+            "UI in the system webview (WebKitGTK): import CSV + Parquet, browse, query, every main screen",
+            True,
+            "; ".join(steps),
+            screenshots=shots,
+        )
+    except Exception as e:
+        if d:
+            try:
+                shot("ui-failure")
+            except Exception:
+                pass
+        record(
+            "UI in the system webview (WebKitGTK): import CSV + Parquet, browse, query, every main screen",
+            False,
+            "; ".join(steps) + f"; FAILED: {type(e).__name__}: {str(e)[:500]}",
+            screenshots=shots,
+        )
+    finally:
+        if d:
+            try:
+                d.quit()
+            except Exception:
+                pass
+        drv.terminate()
+        drv.wait(timeout=10)
+        time.sleep(2)
+        kill_all()
+    # the same data from the MCP side
+    c = table_counts(home)
+    record(
+        "data imported in the UI is there (read through MCP)", c == {"orders": "1000", "events": "5000"}, json.dumps(c)
+    )
+
+
+def check_ui_screens_plain():
+    """macOS and Windows: no WebDriver for the system webview there (WKWebView has none; Edge WebView2 needs
+    msedgedriver). Import through the engine's API while the app is open, then a screenshot of the window."""
+    home = fresh_home("ui")
+    app = App(home, "ui-plain")
+    ready = app.wait_ready()
+    if ready is None:
+        record("UI loads in the system webview", False, "the app did not load the UI; see the shell log")
+        app.kill()
+        return
+    res = import_via_api(app)
+    time.sleep(2)
+    f = screenshot("ui-window")
+    rows = res["query"].get("rows")
+    record(
+        "UI loads in the system webview; import CSV + Parquet and a query through the app's engine",
+        bool(rows),
+        f"UI loaded after {ready:.2f}s; query rows {rows}; screenshot {f}",
+        screenshot=f,
+    )
+    app.quit()
+
+
+def check_mcp():
+    home = fresh_home("mcp")
+    app = App(home, "mcp-open")
+    app.wait_ready()
+    import_via_api(app)
+    calls = [
+        ("tools/list", {}),
+        ("tools/call", {"name": "list_tables", "arguments": {}}),
+        ("tools/call", {"name": "query_sql", "arguments": {"sql": "select count(*) as n from data.orders"}}),
+        ("tools/call", {"name": "query_sql", "arguments": {"sql": "drop table data.orders"}}),
+    ]
+    try:
+        r = mcp_session(home, calls)
+        tools = [t["name"] for t in r["responses"][0]["result"]["tools"]]
+        ok = "query_sql" in tools and "1000" in mcp_text(r["responses"][2]) and "orders" in mcp_text(r["responses"][1])
+        refused = "read-only" in mcp_text(r["responses"][3]).lower() or r["responses"][3].get("result", {}).get(
+            "isError"
+        )
+        record(
+            "MCP from the packaged engine while the app is open",
+            ok and bool(refused),
+            f"server {r['server']}, started in {r['init_s']}s, {len(tools)} tools; count -> "
+            f"{mcp_text(r['responses'][2])[:80]!r}; a DROP was refused: {bool(refused)}",
+        )
+    except Exception as e:
+        record("MCP from the packaged engine while the app is open", False, f"{type(e).__name__}: {e}")
+    app.quit()
+    try:
+        r = mcp_session(home, calls[1:3])
+        record(
+            "MCP from the packaged engine while the app is closed",
+            "1000" in mcp_text(r["responses"][1]),
+            f"started in {r['init_s']}s; {mcp_text(r['responses'][1])[:80]!r}",
+        )
+    except Exception as e:
+        record("MCP from the packaged engine while the app is closed", False, f"{type(e).__name__}: {e}")
+
+
+def after_stop(label: str, home: Path, engine_pid: int | None, grace: float = 10):
+    gone = wait_gone(engine_pid, grace) if engine_pid else None
+    time.sleep(0.5)
+    left = ours_left()
+    free = lock_free(home)
+    try:
+        intact = sqlite_ok(home)
+        c = table_counts(home)
+        intact = intact and c == {"orders": "1000", "events": "5000"}
+    except Exception as e:
+        intact, c = False, {"error": str(e)}
+    ok = gone is not None and not left and free and intact
+    record(
+        label,
+        ok,
+        f"engine gone {f'after {gone:.1f}s' if gone is not None else 'NO'}; "
+        f"processes left {[(p['pid'], p['cmd'][:60]) for p in left]}; "
+        f"lock released {free}; catalog.db integrity ok and rows {c}",
+    )
+    if left:
+        kill_all()
+
+
+def check_lifecycle():
+    home = fresh_home("life")
+    app = App(home, "life-seed")
+    app.wait_ready()
+    import_via_api(app)
+    pid = app.engine_pid
+    quit_ok = app.quit()
+    after_stop(f"clean quit ({app.quit_method}{'' if quit_ok else ', DID NOT exit'})", home, pid)
+
+    app = App(home, "life-sigkill")
+    app.wait_ready()
+    pid = app.engine_pid
+    app.kill()
+    after_stop("shell killed (SIGKILL / taskkill /F): engine follows", home, pid)
+
+    app = App(home, "life-engine-killed")
+    app.wait_ready()
+    pid = app.engine_pid
+    t = time.time() * 1000
+    if IS_WIN:
+        subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+    else:
+        os.kill(pid, signal.SIGKILL)
+    hit = wait_log(t, r"error shown", 10)
+    time.sleep(1)
+    f = screenshot("engine-killed-error")
+    record(
+        "engine killed: the window says so",
+        bool(hit),
+        (hit[1] if hit else "no error shown") + f"; screenshot {f}",
+        screenshot=f,
+    )
+    app.quit()
+    after_stop("engine killed: after quitting the shell", home, pid)
+
+
+def check_start_error():
+    bad = Path(ARGS.scratch) / "home-is-a-file"
+    bad.write_text("not a directory")
+    t = time.time() * 1000
+    app = App(bad, "start-error")
+    hit = wait_log(t, r"error shown", 60)
+    time.sleep(1.5)
+    f = screenshot("start-error")
+    record(
+        "engine fails to start: readable error",
+        bool(hit),
+        (hit[1] if hit else "no error shown") + f"; screenshot {f}",
+        screenshot=f,
+    )
+    app.quit()
+    if app.p.poll() is None:
+        app.kill()
+
+
+def check_single_instance():
+    home = fresh_home("single")
+    app = App(home, "single-1")
+    app.wait_ready()
+    t = time.time() * 1000
+    env = dict(os.environ, RESINK_CATALOG_HOME=str(home))
+    t0 = time.time()
+    second = subprocess.run(ARGS.app_cmd, env=env, capture_output=True, timeout=60)
+    took = time.time() - t0
+    hit = wait_log(t, r"second instance started", 5)
+    engines = [p for p in processes() if "engine" in p["cmd"] or "desktop_entry" in p["cmd"]]
+    active = ""
+    if IS_LINUX:
+        active = subprocess.run(
+            ["xdotool", "getactivewindow", "getwindowname"], capture_output=True, text=True
+        ).stdout.strip()
+    record(
+        "second launch focuses the first window",
+        bool(hit) and second.returncode == 0 and len(engines) == 1,
+        f"second process exited {second.returncode} after {took:.2f}s; first logged {hit[1] if hit else 'nothing'!r}; "
+        f"engines running {len(engines)}; active window {active!r}",
+    )
+    app.quit()
+
+
+def check_appimage():
+    if not ARGS.appimage:
+        return
+    home = fresh_home("appimage")
+    times = []
+    for _ in range(3):
+        t = time.time() * 1000
+        p = subprocess.Popen(
+            [ARGS.appimage],
+            env=dict(os.environ, RESINK_CATALOG_HOME=str(home), APPIMAGE_EXTRACT_AND_RUN="1"),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        hit = wait_log(t, r"ui page loaded|error shown", 180)
+        times.append(round((hit[0] - t) / 1000, 2) if hit and "loaded" in hit[1] else None)
+        subprocess.run(["wmctrl", "-c", "Resink Catalog"])
+        try:
+            p.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        time.sleep(1)
+    record(
+        "AppImage starts (extract-and-run, no FUSE in the container)",
+        all(times),
+        f"launch to UI loaded {times} s",
+        runs=times,
+    )
+    kill_all()
+
+
+def check_token_not_logged():
+    tokens = {h.read_text().strip() for h in Path(ARGS.scratch).glob("home-*/token")}
+    places = [
+        log_dir(),
+        Path(ARGS.scratch) / "shell-logs",
+        Path(ARGS.scratch) / "tauri-driver.log",
+    ] + webview_data_dirs()
+    hits = []
+    for base in places:
+        files = [base] if base.is_file() else (list(base.rglob("*")) if base.exists() else [])
+        for f in files:
+            if f.is_file():
+                try:
+                    data = f.read_bytes()
+                except OSError:
+                    continue
+                for tok in tokens:
+                    if tok.encode() in data:
+                        hits.append(str(f))
+    record(
+        "token not written to logs or webview storage",
+        not hits,
+        f"searched {len(tokens)} tokens in shell logs, engine logs, driver log and webview data: "
+        + (f"FOUND in {sorted(set(hits))}" if hits else "not found"),
+    )
+
+
+def check_upgrade():
+    """Install A (already installed), import, quit, install B over it."""
+    if not ARGS.upgrade_to:
+        return
+    home = fresh_home("upgrade")
+    a = App(home, "upgrade-A")
+    a.wait_ready()
+    import_via_api(a)
+    v_a = (Path(ARGS.engine_dir) / "BUILD_ID").read_text().strip()
+    a.quit()
+    r = ARGS.install(ARGS.upgrade_to)
+    v_b = (Path(ARGS.engine_dir) / "BUILD_ID").read_text().strip()
+    extra = []
+    if IS_LINUX:
+        listed = set(
+            subprocess.run(["dpkg", "-L", "resink-catalog"], capture_output=True, text=True).stdout.split("\n")
+        )
+        on_disk = {str(f) for f in Path(ARGS.install_dir).rglob("*")}
+        extra = sorted(on_disk - listed)[:10]
+    b = App(home, "upgrade-B")
+    ready = b.wait_ready()
+    c = table_counts(home) if ready else {}
+    tables = api(b.port, b.token(), "/api/v1/tables") if ready else None
+    old = [p for p in processes() if p["pid"] != b.engine_pid and ("engine" in p["cmd"] or "desktop_entry" in p["cmd"])]
+    b.quit()
+    ok = (
+        r.returncode == 0
+        and "0.2.0" in v_b
+        and ready is not None
+        and c == {"orders": "1000", "events": "5000"}
+        and not old
+        and not extra
+    )
+    record(
+        "upgrade A -> B over an existing install (app closed)",
+        ok,
+        f"{v_a} -> {v_b}; installer exit {r.returncode}; files not owned by the new package {extra}; "
+        f"B loaded UI in {ready}s; rows {c}; "
+        f"tables {len(tables) if isinstance(tables, list) else tables and len(tables.get('tables', []))}; "
+        f"old engines running {len(old)}",
+    )
+
+    if IS_LINUX and ARGS.downgrade_to:  # the same while A is running
+        ARGS.install(ARGS.downgrade_to)
+        a = App(home, "upgrade-running-A")
+        a.wait_ready()
+        apid = a.engine_pid
+        ARGS.install(ARGS.upgrade_to)
+        exe = os.readlink(f"/proc/{apid}/exe") if apid and pid_alive(apid) else "gone"
+        t = time.time() * 1000
+        second = subprocess.run(
+            ARGS.app_cmd, env=dict(os.environ, RESINK_CATALOG_HOME=str(home)), capture_output=True, timeout=60
+        )
+        focused = wait_log(t, r"second instance started", 5)
+        a.quit()
+        b = App(home, "upgrade-running-B")
+        ready = b.wait_ready()
+        b.quit()
+        record(
+            "upgrade while the old version is running",
+            None,
+            f"old engine keeps running from the replaced files (exe {exe!r}); launching the new version "
+            f"{'only focused the OLD window' if focused else 'started separately'} (exit {second.returncode}); "
+            f"after quitting the old one, B starts and loads the UI in {ready}s",
+        )
+
+
+def main():
+    global ARGS
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--app", required=True, help="the installed shell executable")
+    ap.add_argument("--engine-dir", required=True, help="the installed engine folder")
+    ap.add_argument("--install-dir", required=True, help="the installed app folder (for sizes)")
+    ap.add_argument("--installers", nargs="*", default=[])
+    ap.add_argument("--appimage")
+    ap.add_argument("--fixtures", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--scratch", default=None)
+    ap.add_argument("--runs", type=int, default=5)
+    ap.add_argument("--idle", type=int, default=30)
+    ap.add_argument("--tauri-driver")
+    ap.add_argument("--upgrade-to", help="installer of version B")
+    ap.add_argument("--downgrade-to", help="installer of version A (Linux: upgrade-while-running check)")
+    ap.add_argument("--install-cmd", default="sudo dpkg -i {}", help="installs an installer file; {} is the file")
+    ap.add_argument("--only", default="")
+    ARGS = ap.parse_args()
+    ARGS.scratch = ARGS.scratch or tempfile.mkdtemp(prefix="lctrial-")
+    ARGS.app_cmd = [ARGS.app]
+    eng = Path(ARGS.engine_dir)
+    exe = eng / ("resink-catalog-engine.exe" if IS_WIN else "resink-catalog-engine")
+    if exe.exists():
+        ARGS.engine_cmd = [str(exe)]
+    else:
+        py = eng / ("python/python.exe" if IS_WIN else "python/bin/python3")
+        ARGS.engine_cmd = [str(py), "-I", str(eng / "desktop_entry.py")]
+    ARGS.install_cmd = ARGS.install_cmd.split()
+
+    def install(f):
+        return subprocess.run([f if x == "{}" else x for x in ARGS.install_cmd], capture_output=True, text=True)
+
+    ARGS.install = install
+    assert "RESINK_CATALOG_HOME" not in os.environ or ".resink-catalog" not in os.environ["RESINK_CATALOG_HOME"]
+    checks = {
+        "sizes": check_sizes,
+        "selfcheck": check_selfcheck,
+        "engine": check_engine_alone,
+        "ui": check_ui_webdriver if (IS_LINUX and ARGS.tauri_driver) else check_ui_screens_plain,
+        "mcp": check_mcp,
+        "times": check_start_times,
+        "memory": check_idle_memory,
+        "single": check_single_instance,
+        "error": check_start_error,
+        "lifecycle": check_lifecycle,
+        "appimage": check_appimage,
+        "upgrade": check_upgrade,
+        "token": check_token_not_logged,
+    }
+    only = [x for x in ARGS.only.split(",") if x]
+    for name, fn in checks.items():
+        if only and name not in only:
+            continue
+        try:
+            fn()
+        except Exception as e:
+            import traceback
+
+            record(name, False, f"check crashed: {type(e).__name__}: {e}", trace=traceback.format_exc()[-2000:])
+            kill_all()
+    save()
+    if log_dir().exists():  # desktop.log and engine.log: no token in them (checked above), useful as evidence
+        shutil.copytree(log_dir(), Path(ARGS.out) / "app-logs", dirs_exist_ok=True)
+    failed = [r for r in RESULTS if r["result"] == "fail"]
+    print(f"{len(RESULTS)} results, {len(failed)} failed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
