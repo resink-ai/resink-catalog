@@ -106,13 +106,91 @@ test("the theme button cycles and sets the attribute on the page", async () => {
   expect(document.documentElement.hasAttribute("data-theme")).toBe(false);
 });
 
-test("navigation links switch between the three sections", async () => {
-  routes({ "GET /api/v1/tables": [], "GET /api/v1/explore": { namespaces: [] }, "GET /api/v1/roots": [], "GET /api/v1/sources": [] });
+test("the sidebar has Home, Data, Queries and Settings; Data holds Tables and Folders", async () => {
+  routes({ "GET /api/v1/tables": [], "GET /api/v1/explore": { namespaces: [] }, "GET /api/v1/roots": [], "GET /api/v1/sources": [], "GET /api/v1/info": { name: "resink-catalog", version: "9.9.9" } });
+  history.pushState(null, "", "/");
   render(<App />);
-  await userEvent.click(screen.getByRole("link", { name: "Folders" }));
+  const main = screen.getByRole("navigation", { name: "Main" });
+  expect(within(main).getAllByRole("link").map((a) => a.textContent)).toEqual(["Home", "Data", "Queries", "Settings"]);
+  expect(within(main).getByRole("link", { name: "Home" })).toHaveAttribute("aria-current", "page");
+  await userEvent.click(within(main).getByRole("link", { name: "Data" }));
+  expect(await screen.findByRole("heading", { name: "Tables" })).toBeInTheDocument();
+  expect(within(main).getByRole("link", { name: "Data" })).toHaveAttribute("aria-current", "page");
+  await userEvent.click(within(screen.getByRole("navigation", { name: "Data" })).getByRole("link", { name: "Folders" }));
   expect(await screen.findByRole("heading", { name: "Folders" })).toBeInTheDocument();
-  await userEvent.click(screen.getByRole("link", { name: "SQL" }));
+  expect(within(main).getByRole("link", { name: "Data" })).toHaveAttribute("aria-current", "page"); // Folders is part of Data
+  await userEvent.click(within(main).getByRole("link", { name: "Queries" }));
   expect(await screen.findByRole("heading", { name: "SQL" })).toBeInTheDocument();
+  expect(screen.queryByRole("navigation", { name: "Data" })).not.toBeInTheDocument();
+  await userEvent.click(within(main).getByRole("link", { name: "Settings" }));
+  expect(await screen.findByRole("heading", { name: "Settings" })).toBeInTheDocument();
+  expect(await screen.findByText(/version 9\.9\.9/)).toBeInTheDocument();
+  history.pushState(null, "", "/");
+});
+
+test("the theme can be chosen in Settings, and the choice is kept", async () => {
+  routes({ "GET /api/v1/info": { name: "resink-catalog", version: "1" } });
+  localStorage.clear();
+  history.pushState(null, "", "/settings");
+  render(<App />);
+  expect(screen.getByRole("radio", { name: /Follow the system/ })).toBeChecked();
+  await userEvent.click(screen.getByRole("radio", { name: /Dark/ }));
+  expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
+  expect(screen.getByRole("button", { name: /Theme: dark/ })).toBeInTheDocument(); // the sidebar button agrees
+  expect(localStorage.getItem("rc-theme")).toBe("dark");
+  await userEvent.click(screen.getByRole("radio", { name: /Follow the system/ }));
+  expect(document.documentElement.hasAttribute("data-theme")).toBe(false);
+  history.pushState(null, "", "/");
+});
+
+const overview = (tables: number, problems: { kind: string; count: number }[] = []) => ({
+  counts: { namespaces: 1, tables, rows: 10, size_bytes: 100, sources: 3 },
+  recent_imports: [],
+  recent_pushes: [],
+  problems: problems.map((p) => ({ ...p, title: p.kind, link: "/folders", items: [] })),
+});
+
+test("the sidebar says all data is up to date when nothing needs the user", async () => {
+  routes({ "GET /api/v1/overview": overview(3, [{ kind: "skipped", count: 2 }]), "GET /api/v1/questions": [], "GET /api/v1/roots": [{ id: 1, path: "/d", name: "d", last_scan: null, counts: { imported: 3, skipped: 2 } }] });
+  history.pushState(null, "", "/");
+  render(<App />);
+  const side = screen.getByRole("complementary");
+  expect(await within(side).findByText("All data up to date")).toBeInTheDocument(); // skipped files are not problems
+  expect(within(side).queryByLabelText(/need attention/)).not.toBeInTheDocument();
+});
+
+test("the sidebar counts failed and waiting files, with an icon and words, and leads to them", async () => {
+  routes({
+    "GET /api/v1/overview": overview(3, [{ kind: "error", count: 1 }, { kind: "dropped", count: 4 }]),
+    "GET /api/v1/questions": [{ id: 8, path: "/d/b.csv", status: "waiting" }],
+    "GET /api/v1/roots": [],
+    "GET /api/v1/sources": [],
+  });
+  history.pushState(null, "", "/");
+  render(<App />);
+  const side = screen.getByRole("complementary");
+  const button = await within(side).findByRole("button", { name: /2 files need attention/ });
+  expect(button.querySelector("svg")).not.toBeNull();
+  expect(within(side).getByLabelText("2 files need attention")).toHaveTextContent("2"); // on Data in the sidebar
+  await userEvent.click(button);
+  expect(await screen.findByRole("heading", { name: "Folders" })).toBeInTheDocument();
+  history.pushState(null, "", "/");
+});
+
+test("the sidebar says how many files are found but not imported yet", async () => {
+  routes({ "GET /api/v1/overview": overview(0), "GET /api/v1/questions": [], "GET /api/v1/roots": [{ id: 1, path: "/d", name: "d", last_scan: null, counts: { proposed: 4 } }] });
+  history.pushState(null, "", "/");
+  render(<App />);
+  expect(await within(screen.getByRole("complementary")).findByRole("button", { name: /4 files not imported yet/ })).toBeInTheDocument();
+});
+
+test("the sidebar says nothing about health when the overview cannot be read", async () => {
+  routes({});
+  history.pushState(null, "", "/");
+  render(<App />);
+  await waitFor(() => expect(screen.getByRole("navigation", { name: "Main" })).toBeInTheDocument());
+  expect(screen.queryByText("All data up to date")).not.toBeInTheDocument();
+  expect(screen.queryByText(/need attention/)).not.toBeInTheDocument();
 });
 
 test("what the AI wrote is marked ai, what the user wrote is marked you", async () => {

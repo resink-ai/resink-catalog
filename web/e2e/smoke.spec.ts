@@ -1,8 +1,16 @@
 import { execFileSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { expect, test, type Page } from "@playwright/test";
 
 const LINK = "/#token=e2e-token"; // what `serve` prints
 const EXPORTS = "/tmp/resink-e2e/exports";
+
+/** Data in the sidebar, then Tables or Folders inside it. */
+async function openData(page: Page, part: "Tables" | "Folders") {
+  await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: /^Data/ }).click();
+  await page.getByRole("navigation", { name: "Data" }).getByRole("link", { name: part }).click();
+  await expect(page.getByRole("heading", { name: part })).toBeVisible();
+}
 
 /** On the Tables page: expand the namespace in the tree (if it is not already) and open the table. */
 async function openTable(page: Page, namespace: string, table: string) {
@@ -22,22 +30,22 @@ test("a folder of exports becomes tables you can inspect and query, in both them
   await expect(page).toHaveURL(/\/$/);
   expect(await page.context().cookies()).toEqual([]);
   await expect(page.getByText("Nothing here yet.")).toBeVisible();
-  await nav.getByRole("link", { name: "Tables" }).click();
+  await openData(page, "Tables");
   await expect(page.getByRole("heading", { name: "Tables" })).toBeVisible();
   await expect(page.getByText("No tables yet")).toBeVisible();
 
   // L2.1 browse folders: add the folder, see every file proposed, nothing imported yet
-  await nav.getByRole("link", { name: "Folders" }).click();
+  await openData(page, "Folders");
   await page.getByLabel("Folder on this computer").fill(EXPORTS);
   await page.getByRole("button", { name: "Propose" }).click();
   await expect(page.getByRole("status")).toContainText("50 files proposed, 1 skipped");
   await expect(page.getByRole("row")).toHaveCount(52); // header + 50 files + the sample set's _expected.json
   await expect(page.getByRole("row", { name: /_expected\.json/ })).toContainText("skipped");
-  await nav.getByRole("link", { name: "Tables" }).click();
+  await openData(page, "Tables");
   await expect(page.getByText("No tables yet")).toBeVisible();
 
   // L2.2 change an inferred column type, then import
-  await nav.getByRole("link", { name: "Folders" }).click();
+  await openData(page, "Folders");
   const row = page.getByRole("row", { name: /thousands_a\.csv/ });
   await row.getByRole("button", { name: "Review" }).click();
   const review = page.getByRole("region", { name: "Review thousands_a.csv" });
@@ -54,7 +62,7 @@ test("a folder of exports becomes tables you can inspect and query, in both them
   }
 
   // L2.1 schema, sample rows, snapshot history
-  await nav.getByRole("link", { name: "Tables" }).click();
+  await openData(page, "Tables");
   await openTable(page, "exports", "thousands_a");
   await expect(page.getByRole("cell", { name: "string" }).first()).toBeVisible();
   await expect(page.getByText("ready to push")).toBeVisible();
@@ -65,7 +73,7 @@ test("a folder of exports becomes tables you can inspect and query, in both them
   await expect(page.getByRole("cell", { name: "append" })).toBeVisible();
 
   // L2.3 SQL
-  await nav.getByRole("link", { name: "SQL" }).click();
+  await nav.getByRole("link", { name: "Queries" }).click();
   await page.getByLabel("SQL query").fill("select count(*) as n from exports.thousands_a");
   await page.getByLabel("SQL query").press("Control+Enter");
   await expect(page.getByRole("cell", { name: "8", exact: true })).toBeVisible();
@@ -75,7 +83,7 @@ test("a folder of exports becomes tables you can inspect and query, in both them
 
   // L3: an AI writes a tag and a note through the real MCP stdio server; the UI shows them marked ai
   execFileSync("uv", ["run", "python", "tests/mcp_seed.py", "/tmp/resink-e2e/home", "exports.thousands_a"], { cwd: ".." });
-  await nav.getByRole("link", { name: "Tables" }).click();
+  await openData(page, "Tables");
   await openTable(page, "exports", "thousands_a");
   await expect(page.getByRole("list", { name: "Tags" }).locator(".tag.ai").first()).toContainText("finance");
   await page.getByRole("tab", { name: /Notes and tags/ }).click();
@@ -101,4 +109,64 @@ test("a folder of exports becomes tables you can inspect and query, in both them
   expect(await bg()).toBe(dark);
   await page.reload(); // the choice survives a reload
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+});
+
+test("the main screens at desktop width, a file that waits for an answer, and no errors or outside requests", async ({ page }) => {
+  const problems: string[] = [];
+  page.on("console", (m) => { if (m.type() === "error" || m.type() === "warning") problems.push(`console ${m.type()}: ${m.text()}`); });
+  page.on("pageerror", (e) => problems.push(`page error: ${e.message}`));
+  page.on("request", (r) => { const u = new URL(r.url()); if (u.protocol !== "data:" && u.hostname !== "127.0.0.1") problems.push(`outside request: ${r.url()}`); });
+  await page.setViewportSize({ width: 1024, height: 768 }); // the smallest desktop window
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.goto(LINK);
+  const nav = page.getByRole("navigation", { name: "Main" });
+  const side = page.getByRole("complementary");
+  await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
+  await expect(nav.getByRole("link")).toHaveText(["Home", /^Data/, "Queries", "Settings"]); // no place without a screen
+  await expect(nav.getByRole("link", { name: "Home" })).toHaveAttribute("aria-current", "page");
+  await expect(side.getByRole("button", { name: /files? not imported yet/ })).toBeVisible(); // the first test left files proposed
+
+  // a folder whose dates can be read two ways: that file waits and asks; the rest imports
+  const folder = "/tmp/resink-e2e/asks";
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(`${folder}/sales_2026-08.csv`, "Day,Orders\n08/01/2026,5\n08/05/2026,3\n");
+  writeFileSync(`${folder}/customers.csv`, "id,name\n1,Anna\n2,Ben\n");
+  await openData(page, "Folders");
+  await page.getByLabel("Folder on this computer").fill(folder);
+  await page.getByRole("button", { name: "Propose" }).click();
+  await expect(page.getByRole("status")).toContainText("2 files proposed");
+  await page.getByRole("region", { name: folder }).getByRole("button", { name: /^Import \d+ pending/ }).click();
+  await expect(page.getByRole("status")).toContainText("1 waiting for your answer");
+  await expect(side.getByRole("button", { name: /1 file needs attention/ })).toBeVisible();
+  await expect(nav.getByRole("link", { name: /^Data/ })).toContainText("1");
+  const question = page.getByRole("group", { name: "Question about sales_2026-08.csv" });
+  await expect(question).toContainText("Recommended because");
+  await question.getByRole("button", { name: /\(recommended\)/ }).click();
+  await expect(page.getByRole("status")).toContainText("1 imported, 0 failed");
+  await expect(question).toHaveCount(0);
+  await expect(side.getByRole("button", { name: /need/ })).toHaveCount(0);
+
+  // every place, by keyboard: the sidebar links come first after the skip link
+  await page.goto("/");
+  await page.keyboard.press("Tab");
+  await expect(page.getByRole("link", { name: "Skip to the page" })).toBeFocused();
+  for (const [place, heading] of [["Home", "Home"], [/^Data/, "Tables"], ["Queries", "SQL"], ["Settings", "Settings"]] as const) {
+    await nav.getByRole("link", { name: place }).focus();
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("heading", { name: heading, exact: true })).toBeVisible();
+    await expect(nav.getByRole("link", { name: place })).toHaveAttribute("aria-current", "page");
+  }
+  await page.getByRole("radio", { name: /Dark/ }).check();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await page.getByRole("radio", { name: /Follow the system/ }).check();
+  await expect(page.locator("html")).not.toHaveAttribute("data-theme");
+
+  // nothing makes the desktop window scroll sideways
+  for (const path of ["/", "/tables/asks.customers", "/folders", "/sql", "/settings"]) {
+    await page.goto(path);
+    await expect(nav).toBeVisible();
+    await page.waitForLoadState("networkidle");
+    expect(await page.evaluate(() => document.documentElement.scrollWidth), path).toBeLessThanOrEqual(1024);
+  }
+  expect(problems).toEqual([]);
 });
