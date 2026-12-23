@@ -278,6 +278,8 @@ QUESTIONS = {  # files whose import asks; each choice of each question must end 
         "pay_2026-09.csv": "Day,Amount\n09/15/2026,1\n",
     },
     "date columns disagree": {"c.csv": "A,B,C\n05/10/2026,28/09/2026,09/28/2026\n06/10/2026,01/09/2026,09/01/2026\n"},
+    "total mismatch": {"t.csv": "Region,Units\nNorth,4\nSouth,6\nTotal,11\n"},
+    "total unchecked": {"u.csv": "Region,Units\nNorth,4\nSouth,n/a\nTotal,4\n"},
 }
 
 

@@ -80,14 +80,24 @@ def test_reading_column_names_never_asks(tmp_path):
     assert table.num_rows == 3
 
 
-def test_through_the_catalog(catalog, tmp_path):
+def test_through_the_catalog_an_answer_holds_for_that_file_only(catalog, tmp_path):
+    """A total that does not add up may be a cut-off file: each one is asked, an answer is not reused."""
     d = tmp_path / "exports"
     d.mkdir()
     (d / "units_2026-08.csv").write_text("Region,Units\nNorth,4\nSouth,6\nTotal,11\n")
     (d / "units_2026-09.csv").write_text("Region,Units\nNorth,1\nSouth,2\nTotal,4\n")
     catalog.add_folder(d)
-    results = catalog.import_folder(d)
-    assert [r.outcome for r in results] == ["waiting", "waiting"]
-    done = catalog.answer(results[0].source_id, "drop")  # one answer for the export
-    assert [r.outcome for r in done] == ["created", "updated"]
-    assert catalog.query_json("SELECT sum(Units) FROM exports.units")["rows"] == [[13]]
+    aug, sep = catalog.import_folder(d)
+    assert (aug.outcome, sep.outcome) == ("waiting", "waiting")
+    [done] = catalog.answer(aug.source_id, "drop")
+    assert done.outcome == "created"
+    [still] = catalog.questions()
+    assert still["id"] == sep.source_id
+    [kept] = catalog.answer(sep.source_id, "keep")
+    assert kept.outcome == "updated"
+    assert catalog.query_json("SELECT count(*), sum(Units) FROM exports.units")["rows"] == [[5, 17]]
+    # the same file, changed: the answer about its old content does not hold
+    (d / "units_2026-09.csv").write_text("Region,Units\nNorth,1\nSouth,2\nTotal,5\n")
+    catalog.scan()
+    [again] = catalog.import_folder(d)
+    assert again.outcome == "waiting"
