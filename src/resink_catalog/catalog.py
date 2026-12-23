@@ -18,9 +18,11 @@ from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
+import pyarrow.compute as pc
 from pyiceberg.exceptions import NamespaceAlreadyExistsError, NoSuchNamespaceError, NoSuchTableError
-from pyiceberg.expressions import EqualTo
+from pyiceberg.expressions import And, EqualTo, In, NotEqualTo, NotIn
 
+from . import repeats as rp
 from .home import default_home, ensure_home, init_db
 from .lock import CatalogLock
 from .query import cancel_query, query_arrow, run_query
@@ -47,6 +49,7 @@ SOURCE_FIELDS = (
     "column_types",
     "question",
     "date_basis",
+    "repeats",
 )
 DATE_PARTS = re.compile(r"(\d{4}[-_]?\d{2}[-_]?\d{2}|\d{8}|\d{4}[-_]\d{2}|\d+)")
 
@@ -90,7 +93,7 @@ def _now() -> str:
 
 def _group_key(path: Path) -> str:
     """'sales_2026-10-01.csv' and 'sales_2026-10-02.csv' share the key 'sales_#'."""
-    return DATE_PARTS.sub("#", path.stem.lower())
+    return DATE_PARTS.sub("#", rp.base_stem(path.stem).lower())
 
 
 def _file_scope(path: str, member: str, digest: str) -> str:
@@ -806,7 +809,8 @@ class Catalog:
             answers = {
                 (r["kind"], r["column_name"]): r["answer"]
                 for r in conn.execute(
-                    f"SELECT kind, column_name, answer FROM answers WHERE scope IN ({', '.join('?' * len(scopes))})",
+                    f"SELECT kind, column_name, answer FROM answers WHERE scope IN ({', '.join('?' * len(scopes))}) "
+                    "ORDER BY scope LIKE 'file:%'",
                     scopes,
                 )
             }
@@ -854,6 +858,9 @@ class Catalog:
         ids = [c["id"] for c in q["choices"]]
         if choice not in ids:
             raise ImportErrorForUser(f"choose one of {', '.join(ids)}")
+        if choice in q.get("for_export", []):  # "keep both", "no key": may hold for the export's later files
+            self._store_answer(_scope(src["path"], src["member"]), q["kind"], q.get("column") or "", choice, source_id)
+            return [self.import_source(source_id)]
         if q["kind"] != "date_order":  # about this file's content only
             digest = file_hash(Path(src["path"]))
             self._store_answer(
@@ -969,7 +976,15 @@ class Catalog:
             if src["mode"] == "append":
                 data = data.append_column(SOURCE_COLUMN, pa.array([path.name] * data.num_rows, pa.string()))
                 source_file = path.name
-            created, rows = self._write(target, data, src["mode"], source_file)
+            try:
+                plan = self._repeats(src, data, decisions)
+            except NeedsAnswer as e:  # the file waits; the table keeps its content, the other files still import
+                return self._finish(src, "waiting", error=str(e), status="waiting", question=e.question)
+            if plan is None:
+                created, rows = self._write(target, data, src["mode"], source_file)
+            else:
+                created, rows = False, self._write_plan(target, plan)
+                notes = [*notes, *plan.notes]
         except ReadError as e:
             return self._finish(src, "error", error=str(e))
         except Exception as e:  # a schema clash or Iceberg refusal: report it on the source, keep going
@@ -988,6 +1003,300 @@ class Catalog:
         )
         result.notes += self._after_import(src, decisions.used)
         return result
+
+    # -------------------------------------------------------------- records repeated across the files of an export
+
+    def _repeats(self, src, data: pa.Table, decisions: Decisions) -> _Plan | None:
+        """How a file of a repeated export goes into its table when its records are also in the export's other
+        files: None to append it as always (nothing shared), else a plan. Raises NeedsAnswer when nothing proves
+        what to do. See `repeats` for the rules."""
+        target, name = src["target_table"], Path(src["path"]).name
+        if src["mode"] != "append" or not self._exists(target):
+            return None
+        sibs = [
+            s
+            for s in self.sources()
+            if s["target_table"] == target and s["id"] != src["id"] and s["status"] not in ("skipped", "forgotten")
+        ]
+        if not sibs:
+            return None
+        mine_repeats = _repeat_state(src)
+        table = self.iceberg.load_table(split_name(target))
+        cols = [c for c in data.schema.names]
+        aligned = _align(data, table)
+        mine = [{c: r[c] for c in cols} for r in aligned.to_pylist()]
+        others = [
+            {c: r.get(c) for c in cols}
+            for r in table.scan(row_filter=NotEqualTo(SOURCE_COLUMN, name)).to_arrow().to_pylist()
+        ]
+        if mine_repeats.get("replaced_by") and any(Path(s["path"]).name == mine_repeats["replaced_by"] for s in sibs):
+            return _Plan(
+                key=None,
+                file=name,
+                keep=aligned.slice(0, 0),
+                notes=[f"not imported: {mine_repeats['replaced_by']} replaces this file, as you answered"],
+                states={},
+            )
+        unconfirmed = self._unconfirmed(target)
+        if unconfirmed and decisions.answers.get(("first_change", "")) == "keep":
+            return None
+        ignore = {SOURCE_COLUMN}
+
+        # a copy saved beside its original: `orders_2026-10_corrected.csv`, `orders (1).csv`. Whichever of the two
+        # arrives second asks; identical copies are kept once, from the original.
+        plan = None
+        stem = Path(name).stem
+        if rp.has_suffix(name):
+            pair = [
+                s
+                for s in sibs
+                if not rp.has_suffix(Path(s["path"]).name) and Path(s["path"]).stem == rp.base_stem(stem)
+            ]
+        else:
+            pair = [
+                s
+                for s in sibs
+                if rp.has_suffix(Path(s["path"]).name)
+                and rp.base_stem(Path(s["path"]).stem) == stem
+                and not _repeat_state(s).get("same_as")
+            ]
+        if pair:
+            other = pair[0]
+            oname = Path(other["path"]).name
+            copy, original = (name, oname) if rp.has_suffix(name) else (oname, name)
+            theirs = [r for r in others if r[SOURCE_COLUMN] == oname]
+            if rp.multiset(mine, ignore) == rp.multiset(theirs, ignore):
+                if copy == name:  # the original's rows stay
+                    plan = _Plan(
+                        key=None,
+                        file=name,
+                        keep=aligned.slice(0, 0),
+                        notes=[f"{name} has the same rows as {oname}: they are kept once, from {oname}"],
+                        states={src["id"]: {**mine_repeats, "same_as": oname}},
+                        removes=data.num_rows,
+                    )
+                else:  # the copy came first: its rows give way to the original's
+                    plan = _Plan(
+                        key=None,
+                        file=name,
+                        keep=aligned,
+                        notes=[f"{oname} has the same rows as {name}: they are kept once, from {name}"],
+                        states={other["id"]: {**_repeat_state(other), "same_as": name}},
+                        delete_all=[oname],
+                        removes=len(theirs),
+                    )
+            else:
+                answer = decisions.answers.get(("correction", oname))
+                if answer is None:
+                    raise NeedsAnswer(_correction_question(name, copy, original, mine, theirs, ignore))
+                if answer == "replace" and copy == name:
+                    plan = _Plan(
+                        key=None,
+                        file=name,
+                        keep=aligned,
+                        notes=[f"{name} replaces {oname}, as you answered: the rows of {oname} were removed"],
+                        states={other["id"]: {**_repeat_state(other), "replaced_by": name}},
+                        delete_all=[oname],
+                        removes=len(theirs),
+                    )
+                elif answer == "replace":
+                    plan = _Plan(
+                        key=None,
+                        file=name,
+                        keep=aligned.slice(0, 0),
+                        notes=[f"not imported: {oname} replaces this file, as you answered"],
+                        states={src["id"]: {**mine_repeats, "replaced_by": oname}},
+                        removes=data.num_rows,
+                    )
+        if plan is None:
+            plan = self._keyed_plan(src, name, sibs, aligned, mine, others, decisions, ignore)
+        if plan is None:
+            return None
+        if plan.removes and unconfirmed:
+            if decisions.answers.get(("first_change", "")) != "remove":
+                raise NeedsAnswer(_first_change_question(target, plan))
+            with closing(self._conn()) as conn, conn:
+                conn.execute("DELETE FROM repeats_unconfirmed WHERE table_name = ?", (target,))
+        return plan
+
+    def _keyed_plan(self, src, name, sibs, aligned, mine, others, decisions, ignore) -> _Plan | None:
+        other_values: dict[str, set] = defaultdict(set)
+        for r in others:
+            for c, v in r.items():
+                if v is not None:
+                    other_values[c].add(v)
+        plain = [{c: v for c, v in r.items() if c != SOURCE_COLUMN} for r in mine]
+        key, suggested = rp.key_columns(plain, other_values)
+        if key is None and suggested:
+            answer = decisions.answers.get(("key", suggested))
+            if answer is None:
+                raise NeedsAnswer(_key_question(name, suggested, plain, other_values[suggested]))
+            key = suggested if answer == "key" else None
+        if key is None or decisions.answers.get(("repeat", key)) == "both":
+            return None
+        is_int = pa.types.is_integer(aligned.schema.field(key).type)
+
+        def nat(k: str):  # a record key (kept as text in the catalog) as the column's value
+            return int(k) if is_int else k
+
+        mine_rec = rp.records(mine, key)
+        table_rec: dict = defaultdict(dict)  # key -> {file: rows in the table}
+        for r in others:
+            table_rec[str(r[key])].setdefault(r[SOURCE_COLUMN], []).append(r)
+        states = {s["id"]: _repeat_state(s) for s in sibs}
+        states[src["id"]] = _repeat_state(src)
+        by_name = {Path(s["path"]).name: s for s in sibs}
+        left_out_of = {
+            k: [Path(s["path"]).name for s in sibs if str(k) in states[s["id"]]["left_out"]]
+            for k in {k for s in sibs for k in states[s["id"]]["left_out"]}
+        }
+        released = [  # records this file's earlier content won, and no longer holds
+            k
+            for k, files in left_out_of.items()
+            if all(states[by_name[f]["id"]]["left_out"][k] == name for f in files) and k not in mine_rec
+        ]
+        shared = [k for k in mine_rec if k in table_rec or k in left_out_of]
+        if not shared and not released:
+            return None
+        read_cache: dict[str, dict | None] = {}
+
+        def copy_in_file(fname: str, k):
+            if fname not in read_cache:
+                read_cache[fname] = self._records_of(by_name[fname], key, aligned.schema)
+            rows = read_cache[fname]
+            return None if rows is None else rows.get(k)
+
+        winners, why_of, conflicts, lost = {}, {}, [], []
+        for k in [*shared, *released]:
+            copies: dict[str, list] = {}
+            if k in mine_rec:
+                copies[name] = mine_rec[k]
+            for f, rows in table_rec.get(k, {}).items():
+                copies[f] = rows
+            for f in left_out_of.get(k, []):
+                if f not in copies and f in by_name:
+                    found = copy_in_file(f, k)
+                    if found:
+                        copies[f] = found
+            if not copies:
+                lost.append(k)
+                continue
+            if len(copies) == 1:
+                winners[k], why_of[k] = next(iter(copies)), "the only copy left"
+                continue
+            winner, why = rp.choose(copies, ignore)
+            if winner is None:
+                conflicts.append((k, copies, why))
+            else:
+                winners[k], why_of[k] = winner, why
+        if conflicts:
+            answer = decisions.answers.get(("repeat", key))
+            if answer not in ("mine", "theirs"):
+                raise NeedsAnswer(_repeat_question(name, key, conflicts))
+            for k, copies, _why in conflicts:
+                holder = next(iter(table_rec.get(k, {})), None)
+                winners[k] = name if answer == "mine" else (holder or next(f for f in copies if f != name))
+                why_of[k] = "as you answered"
+        if lost:
+            answer = decisions.answers.get(("lost", key))
+            if answer is None:
+                raise NeedsAnswer(_lost_question(name, key, lost))
+        plan = _Plan(key=key, file=name, keep=aligned, notes=[], states=states)
+        leave: set = set()
+        for k, winner in winners.items():
+            holders = set(table_rec.get(k, {}))
+            for h in holders - {winner}:
+                plan.delete.setdefault(h, []).append(nat(k))
+                plan.removes += len(table_rec[k][h])
+            if winner != name and winner not in holders:
+                plan.restore += copy_in_file(winner, k) or []
+            if winner != name and k in mine_rec:
+                leave.add(k)
+                plan.removes += len(mine_rec[k])
+            for f in {name, *holders, *left_out_of.get(k, [])}:
+                sid = src["id"] if f == name else by_name[f]["id"] if f in by_name else None
+                if sid is None:
+                    continue
+                if f == winner:
+                    states[sid]["left_out"].pop(k, None)
+                else:
+                    states[sid]["left_out"][k] = winner
+        if lost and decisions.answers.get(("lost", key)) == "keep":
+            plan.keep_old = [nat(k) for k in lost]
+        if leave:
+            keys = pa.array([nat(k) for k in leave])
+            mask = pc.invert(pc.is_in(aligned.column(key), value_set=keys.cast(aligned.schema.field(key).type)))
+            plan.keep = aligned.filter(mask)
+        by_reason: dict = defaultdict(list)
+        for k, w in winners.items():
+            if (w != name and k in mine_rec) or any(h != w for h in table_rec.get(k, {})) or k in released:
+                by_reason[(w, why_of[k])].append(k)
+        for (w, why), ks in sorted(by_reason.items(), key=lambda x: str(x[0])):
+            shown = ", ".join(str(k) for k in sorted(ks, key=str)[:4]) + (
+                f" and {len(ks) - 4} more" if len(ks) > 4 else ""
+            )
+            plan.notes.append(
+                f"{len(ks)} {'record' if len(ks) == 1 else 'records'} ({key} {shown}) "
+                "in more than one file of this export: kept once, "
+                f"the copy in {w} ({why})"
+            )
+        if lost:
+            plan.notes.append(
+                f"{len(lost)} records ({key} {', '.join(str(k) for k in lost[:4])}) are no longer in {name}, and their "
+                f"other copies are in files that are gone: "
+                + ("kept as they were, as you answered" if plan.keep_old else "removed, as you answered")
+            )
+        if not plan.delete and not plan.restore and not leave and not lost and not plan.notes:
+            return None
+        return plan
+
+    def _records_of(self, s, key: str, schema: pa.Schema) -> dict | None:
+        """A file's records by key, read from the file; None when it cannot be read (a missing file)."""
+        try:
+            read, _ = self._read_source(s, ask=False)
+            data = apply_types(read, s["column_types"] or {})
+        except (ReadError, OSError):
+            return None
+        data = data.append_column(SOURCE_COLUMN, pa.array([Path(s["path"]).name] * data.num_rows, pa.string()))
+        if key not in data.schema.names:
+            return None
+        aligned = _align(data, _SchemaOnly(schema))
+        return rp.records(aligned.to_pylist(), key)
+
+    def _unconfirmed(self, table: str) -> bool:
+        with closing(self._conn()) as conn:
+            return (
+                conn.execute("SELECT 1 FROM repeats_unconfirmed WHERE table_name = ?", (table,)).fetchone() is not None
+            )
+
+    def _write_plan(self, name: str, plan: _Plan) -> int:
+        """Write a file's rows and the changes to the other files' rows, in one commit, copy-on-write (no delete
+        files, so push keeps accepting the table)."""
+        table = self.iceberg.load_table(split_name(name))
+        with table.update_schema() as update:
+            update.union_by_name(plan.keep.schema)
+        table = self.iceberg.load_table(split_name(name))
+        target = table.schema().as_arrow()
+        keep = _align(plan.keep, table)
+        mine = EqualTo(SOURCE_COLUMN, plan.file)
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Delete operation did not match any records")
+            with table.transaction() as tx:
+                for f in plan.delete_all:
+                    tx.delete(EqualTo(SOURCE_COLUMN, f))
+                for f, keys in plan.delete.items():
+                    tx.delete(And(EqualTo(SOURCE_COLUMN, f), In(plan.key, keys)))
+                if plan.keep_old:
+                    mine = And(mine, NotIn(plan.key, plan.keep_old))
+                tx.delete(mine)
+                if keep.num_rows:
+                    tx.append(keep)
+                if plan.restore:
+                    tx.append(pa.Table.from_pylist(plan.restore, schema=target))
+        with closing(self._conn()) as conn, conn:
+            for sid, state in plan.states.items():
+                conn.execute("UPDATE data_sources SET repeats = ? WHERE id = ?", (json.dumps(state), sid))
+        return keep.num_rows
 
     def _exists(self, name: str) -> bool:
         try:
@@ -1202,6 +1511,7 @@ class Catalog:
                     )
             conn.execute("UPDATE push_state SET table_name = ? WHERE table_name = ?", (new, old))
             conn.execute("UPDATE push_chain SET table_name = ? WHERE table_name = ?", (new, old))
+            conn.execute("UPDATE repeats_unconfirmed SET table_name = ? WHERE table_name = ?", (new, old))
         return moved
 
     def drop_table(self, name: str) -> dict:
@@ -1219,6 +1529,8 @@ class Catalog:
     def _table_dropped(self, name: str) -> int:
         """Sources of a dropped table show it as dropped. Returns how many."""
         with closing(self._conn()) as conn, conn:
+            conn.execute("DELETE FROM repeats_unconfirmed WHERE table_name = ?", (name,))  # imported again: new
+            conn.execute("UPDATE data_sources SET repeats = NULL WHERE target_table = ?", (name,))
             return conn.execute(
                 "UPDATE data_sources SET status = 'dropped', table_digest = NULL, rows = NULL, "
                 "error = 'the table was dropped; import this file again, or forget it' "
@@ -1254,6 +1566,142 @@ class Catalog:
             conn.execute("UPDATE data_sources SET status = ?, error = ? WHERE id = ?", (status, error, source_id))
 
 
+class _SchemaOnly:
+    """What `_align` needs of a table: its schema."""
+
+    def __init__(self, schema: pa.Schema):
+        self._schema = schema
+
+    def schema(self):
+        return self
+
+    def as_arrow(self) -> pa.Schema:
+        return self._schema
+
+
+@dataclass
+class _Plan:
+    """How one file of a repeated export is written: its rows to keep, the other files' rows to remove (by record
+    key, or all of a replaced file) and to bring back (a copy that wins again), and the new repeat state per source."""
+
+    key: str | None
+    file: str
+    keep: pa.Table
+    notes: list[str]
+    states: dict
+    delete: dict = dc_field(default_factory=dict)
+    delete_all: list = dc_field(default_factory=list)
+    restore: list = dc_field(default_factory=list)
+    keep_old: list = dc_field(default_factory=list)
+    removes: int = 0  # rows that are not in the table any more, or not added, because they are repeats
+
+
+def _repeat_state(s) -> dict:
+    state = dict(s["repeats"] or {}) if not isinstance(s["repeats"], str) else json.loads(s["repeats"])
+    state.setdefault("left_out", {})
+    state.setdefault("replaced_by", None)
+    return state
+
+
+def _show(rows: list[dict], limit: int = 3) -> list[str]:
+    return [
+        ", ".join(f"{c}={v}" for c, v in r.items() if c != SOURCE_COLUMN and v not in (None, ""))[:300]
+        for r in rows[:limit]
+    ]
+
+
+def _correction_question(name: str, copy: str, original: str, mine, theirs, ignore) -> dict:
+    other = original if name == copy else copy
+    a, b = rp.multiset(mine, ignore), rp.multiset(theirs, ignore)
+    only_mine = sum(a[k] - b.get(k, 0) for k in a if a[k] > b.get(k, 0))
+    only_theirs = sum(b[k] - a.get(k, 0) for k in b if b[k] > a.get(k, 0))
+    return {
+        "kind": "correction",
+        "column": other,
+        "text": f"{copy} looks like a copy of {original}, but they differ ({only_mine} rows only in {name}, "
+        f"{only_theirs} only in {other}). Does {copy} replace {original}?",
+        "examples": [f"{name}: {len(mine)} rows", f"{other}: {len(theirs)} rows"],
+        "choices": [
+            {"id": "replace", "label": f"{copy} replaces {original}: keep only the rows of {copy}"},
+            {"id": "both", "label": "they are different files: keep both"},
+        ],
+        "recommended": "both",
+        "why": "a copy can be older than the original too; nothing is removed without your answer",
+    }
+
+
+def _first_change_question(table: str, plan: _Plan) -> dict:
+    return {
+        "kind": "first_change",
+        "column": None,
+        "text": f"{table} was built before repeated records were recognised. Importing {plan.file} would remove "
+        f"{plan.removes} repeated rows from it (queries on it may count differently). Remove the repeats?",
+        "examples": plan.notes[:2],
+        "choices": [
+            {"id": "remove", "label": "remove the repeats, from now on"},
+            {"id": "keep", "label": "keep every row, as before"},
+        ],
+        "recommended": "remove",
+        "why": "the repeats are proven to be the same records",
+        "for_export": ["keep"],
+    }
+
+
+def _key_question(name: str, col: str, rows, shared: set) -> dict:
+    both = [v for v in dict.fromkeys(r[col] for r in rows) if v in shared][:3]
+    return {
+        "kind": "key",
+        "column": col,
+        "text": f"{name} has values of {col} that the export's other files have too ({', '.join(map(str, both))}). "
+        f"Does {col} identify a record (then each record is kept once), or not?",
+        "examples": [str(v) for v in both],
+        "choices": [
+            {"id": "key", "label": f"{col} identifies a record: keep each record once"},
+            {"id": "none", "label": "no: keep every row"},
+        ],
+        "recommended": "none",
+        "why": "the column's name does not say it is an id",
+        "for_export": ["none"],
+    }
+
+
+def _repeat_question(name: str, key: str, conflicts) -> dict:
+    k, copies, why = conflicts[0]
+    examples = [f"{f}: " + " | ".join(_show(rows)) for f, rows in sorted(copies.items())][:3]
+    return {
+        "kind": "repeat",
+        "column": key,
+        "text": f"{len(conflicts)} records of {name} are also in other files of this export, and the copies differ "
+        f"({why}); first: {key} {k}. Which copy is right?",
+        "examples": examples,
+        "choices": [
+            {"id": "mine", "label": f"the copy in {name}"},
+            {"id": "theirs", "label": "the copy already in the table"},
+            {"id": "both", "label": "they are different records: keep both"},
+        ],
+        "recommended": "both",
+        "why": "nothing is removed without proof or your answer",
+        "for_export": ["both"],
+    }
+
+
+def _lost_question(name: str, key: str, lost: list) -> dict:
+    shown = ", ".join(str(k) for k in lost[:4])
+    return {
+        "kind": "lost",
+        "column": key,
+        "text": f"{len(lost)} records ({key} {shown}) are no longer in {name}. Their other copies are in files that "
+        "are gone, so they would disappear from the table. Remove them?",
+        "examples": [str(k) for k in lost[:3]],
+        "choices": [
+            {"id": "remove", "label": "remove them"},
+            {"id": "keep", "label": "keep them as they are in the table"},
+        ],
+        "recommended": "keep",
+        "why": "they cannot be read again",
+    }
+
+
 def _counts(snapshot) -> dict:
     props = snapshot.summary.additional_properties if snapshot.summary else {}
     return {
@@ -1266,7 +1714,7 @@ def _counts(snapshot) -> dict:
 def _source_dict(row) -> dict:
     d = dict(row)
     d["column_types"] = json.loads(d["column_types"]) if d.get("column_types") else {}
-    for k in ("question", "date_basis"):
+    for k in ("question", "date_basis", "repeats"):
         if k in d:
             d[k] = json.loads(d[k]) if d[k] else None
     return d

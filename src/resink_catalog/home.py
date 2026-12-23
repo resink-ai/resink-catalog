@@ -9,7 +9,7 @@ from contextlib import closing
 from pathlib import Path
 
 HOME_ENV = "RESINK_CATALOG_HOME"
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 # Our own tables (design section 5). Iceberg metadata lives in PyIceberg's SQL catalog tables in the same file.
@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS data_sources (
     table_digest TEXT,  -- a SQLite table's data, to tell a changed file from a changed table
     question TEXT,  -- JSON: what the user must answer before this source imports (status 'waiting')
     date_basis TEXT,  -- JSON: per date column, the order it was read in and what that was based on
+    repeats TEXT,  -- JSON: {"left_out": {record key: the file whose copy is kept}, "replaced_by": file name}
     UNIQUE (path, member)
 );
 -- The user's answers to questions about a file. `scope` is the file's folder and name pattern, so an answer also
@@ -49,6 +50,11 @@ CREATE TABLE IF NOT EXISTS answers (
     source_id INTEGER,
     created TEXT NOT NULL,
     PRIMARY KEY (scope, kind, column_name)
+);
+-- Tables of repeated exports that existed before repeats were recognised: the first change that would remove
+-- repeated rows from one asks first.
+CREATE TABLE IF NOT EXISTS repeats_unconfirmed (
+    table_name TEXT PRIMARY KEY
 );
 CREATE TABLE IF NOT EXISTS tags (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -178,6 +184,12 @@ def init_db(home: Path) -> Path:
             conn.execute("ALTER TABLE data_sources ADD COLUMN question TEXT")
         if "date_basis" not in columns:
             conn.execute("ALTER TABLE data_sources ADD COLUMN date_basis TEXT")
+        if "repeats" not in columns:  # before schema version 9: tables of repeated exports kept every row
+            conn.execute("ALTER TABLE data_sources ADD COLUMN repeats TEXT")
+            conn.execute(
+                "INSERT OR IGNORE INTO repeats_unconfirmed (table_name) SELECT DISTINCT target_table FROM data_sources "
+                "WHERE mode = 'append' AND last_import IS NOT NULL"
+            )
         conn.execute(
             "INSERT INTO meta (key, value) VALUES ('schema_version', ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
