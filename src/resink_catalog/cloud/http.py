@@ -131,7 +131,10 @@ class _Cuttable(httpcore2.NetworkStream):
         self._inner, self._backend, self._handle = inner, backend, handle
 
     def read(self, max_bytes, timeout=None):
-        return self._inner.read(max_bytes, timeout)
+        data = self._inner.read(max_bytes, timeout)
+        if self._backend.cancelled:  # bytes that arrive after the cut (an OS may still deliver them) end the read
+            raise httpcore2.ReadError("the request was cancelled at its deadline")
+        return data
 
     def write(self, buffer, timeout=None):
         self._inner.write(buffer, timeout)
@@ -162,6 +165,13 @@ class _Cuttable(httpcore2.NetworkStream):
             self._handle.shutdown(socket.SHUT_RDWR)  # wakes a read or handshake blocked in another thread
         except OSError:
             pass
+
+
+def _close_client(client: httpx2.Client) -> None:
+    try:
+        client.close()
+    except Exception:  # noqa: BLE001 - closing under a failed request may raise; the client is discarded
+        pass
 
 
 def _close_quietly(sock: socket.socket) -> None:
@@ -247,6 +257,8 @@ class Api:
         self._transport = transport
         self.token, self.refresh, self.sleep, self.clock = token, refresh, sleep, clock
         self.budget = budget
+        self._closing = threading.Lock()
+        self._close_after: dict[int, httpx2.Client] = {}  # clients of abandoned requests, closed by their worker
         self._new_client()
 
     def _new_client(self) -> None:
@@ -262,17 +274,22 @@ class Api:
                 pool._network_backend = self._backend
         self.client = httpx2.Client(base_url=self.base_url, transport=transport, timeout=TIMEOUT)
 
-    def _abandon(self, worker: threading.Thread) -> None:
+    def _abandon(self, worker: threading.Thread, done: threading.Event) -> None:
         """Cancel a request that ran past its deadline: shut its sockets down (so the worker's blocked read fails
-        and the thread exits), close the client, and use a fresh one for later calls."""
+        and the thread exits) and use a fresh client for later calls. The old client is closed by the worker when
+        its request returns, not here: closing it here would close the socket's file descriptor while the worker's
+        read may still be waiting on it, and a descriptor closed under a waiting read, then reused by the next file
+        or socket opened, is not one the OS wakes the read for."""
         old, backend = self.client, self._backend
         if backend is not None:
             backend.cut_all()
-        try:
-            old.close()
-        except Exception:  # noqa: BLE001 - closing under a failing request may raise; the client is discarded
-            pass
         self._new_client()
+        with self._closing:
+            # without a cutting backend (a transport passed in), closing the client is the only cut there is
+            if done.is_set() or backend is None:
+                _close_client(old)
+            else:
+                self._close_after[id(done)] = old
         worker.join(0.2)  # usually enough for the cut read to fail; never wait long on a transport that cannot be cut
 
     def _send(self, limit: float, method: str, path: str, **kw) -> httpx2.Response:
@@ -280,18 +297,25 @@ class Api:
         alone do not bound a response that trickles bytes, so the request runs in a worker thread; when the limit
         passes, its connection is cut and the client replaced (`_abandon`)."""
         out: dict = {}
+        client, done = self.client, threading.Event()
 
         def run() -> None:
             try:
-                out["response"] = self.client.request(method, path, **kw)  # .request reads the whole body
+                out["response"] = client.request(method, path, **kw)  # .request reads the whole body
             except BaseException as e:  # noqa: BLE001 - re-raised in the caller's thread
                 out["error"] = e
+            finally:
+                with self._closing:
+                    done.set()
+                    old = self._close_after.pop(id(done), None)
+                if old is not None:  # abandoned at its deadline: this thread closes the client it used
+                    _close_client(old)
 
         worker = threading.Thread(target=run, daemon=True, name="resink-catalog-http")
         worker.start()
         worker.join(max(limit, 0.0))
         if worker.is_alive():
-            self._abandon(worker)
+            self._abandon(worker, done)
             raise RequestMaybeSent(f"no complete answer from {self.base_url} within the time limit")
         if "error" in out:
             raise out["error"]

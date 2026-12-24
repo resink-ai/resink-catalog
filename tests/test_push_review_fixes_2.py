@@ -2,16 +2,19 @@
 
 import json
 import socket
+import sys
 import threading
 import time
+import traceback
 
+import httpcore2
 import httpx2
 import pytest
 from fake_cloud import ACCOUNTS, PUSH, browser, problem
 from push_helpers import make_pusher, rows
 
 from resink_catalog.cloud import push as push_mod
-from resink_catalog.cloud.http import Api, CloudError, RequestMaybeSent
+from resink_catalog.cloud.http import Api, CloudError, RequestMaybeSent, _Cuttable, _CuttingBackend
 from resink_catalog.cloud.signin import IN_FLIGHT, Device, login, logout
 
 T = "shop.orders"
@@ -228,6 +231,16 @@ def _http_workers():
     return [t for t in threading.enumerate() if t.name == "resink-catalog-http" and t.is_alive()]
 
 
+def _stacks(threads) -> str:
+    """Where each thread is, for a failure message."""
+    frames = sys._current_frames()
+    return "\n".join(
+        f"{t.name} {t.ident}:\n" + "".join(traceback.format_stack(frames[t.ident]))
+        for t in threads
+        if t.ident in frames
+    )
+
+
 def test_r3_at_the_deadline_the_connection_is_cut_and_the_worker_exits():
     srv = socket.socket()
     srv.bind(("127.0.0.1", 0))
@@ -250,24 +263,74 @@ def test_r3_at_the_deadline_the_connection_is_cut_and_the_worker_exits():
             conn.close()
 
     server = threading.Thread(target=trickle, daemon=True)
+    # a worker of an earlier test whose fake transport cannot be cut may still be finishing: only this test's counts
+    earlier = set(_http_workers())
     server.start()
     try:
         api = Api(f"http://127.0.0.1:{srv.getsockname()[1]}", budget=2.0)
         first = api.client
         with pytest.raises(RequestMaybeSent):
             api.request("GET", "/push/v0/capabilities")
-        deadline = (
-            time.monotonic() + 1.0
-        )  # less than the 1.5 s until the next byte would wake the read (slow CI runners need the margin)
-        while _http_workers() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert _http_workers() == []  # the blocked read failed and the worker returned
         assert closed.wait(3)  # the server saw the connection closed while it was still sending
+        deadline = time.monotonic() + 1.0
+        while set(_http_workers()) - earlier and time.monotonic() < deadline:
+            time.sleep(0.02)
+        mine = set(_http_workers()) - earlier
+        assert not mine, _stacks(mine)  # the blocked read failed and the worker returned
+        assert first.is_closed  # closed by the worker, once its request returned
         assert api.client is not first  # later calls get a fresh client
         api.close()
     finally:
         stop.set()
         srv.close()
+
+
+def test_r3_bytes_that_arrive_after_the_cut_end_the_read():
+    """An OS may still deliver bytes to a read that was waiting when the connection was shut down: the request ends
+    there, it does not go on reading."""
+
+    class Inner:
+        def read(self, max_bytes, timeout=None):
+            backend.cut_all()  # the cut comes while this read waits; the byte still arrives
+            return b"x"
+
+        def close(self):
+            pass
+
+    backend = _CuttingBackend()
+    a, b = socket.socketpair()
+    try:
+        with pytest.raises(httpcore2.ReadError, match="cancelled"):
+            _Cuttable(Inner(), backend, a).read(1)
+    finally:
+        a.close()
+        b.close()
+
+
+def test_r3_an_abandoned_request_s_client_is_closed_by_its_worker_not_under_it(monkeypatch):
+    """Closing the client while the worker's read may still wait on its socket would close the file descriptor under
+    that read; the worker closes it once its request returned."""
+    release = threading.Event()
+    closed_by = []
+
+    def handler(req):
+        release.wait(5)
+        return httpx2.Response(200, json={})
+
+    api = Api("https://push.example", transport=httpx2.MockTransport(handler), budget=0.3)
+    api._backend = _CuttingBackend()  # as for a network transport: a cut exists, so nothing is closed under the read
+    first = api.client
+    real = first.close
+    monkeypatch.setattr(first, "close", lambda: (closed_by.append(threading.current_thread().name), real()))
+    with pytest.raises(RequestMaybeSent):
+        api.request("GET", "/a")
+    assert closed_by == []  # not while the request still runs
+    release.set()
+    deadline = time.monotonic() + 2
+    while not closed_by and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert closed_by == ["resink-catalog-http"]
+    api.close()
 
 
 def test_r3_later_calls_on_the_same_api_work_after_an_abandoned_one():
