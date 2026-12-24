@@ -67,7 +67,7 @@ def test_cleanup_refuses_while_any_catalog_is_open_so_an_import_in_progress_lose
     pending = home / "warehouse" / "main" / "t_next" / "data"
     pending.mkdir(parents=True)  # what an import creates first
     (pending / "part.parquet").write_bytes(b"written, not yet committed")
-    with pytest.raises(CleanupRefused, match="open in another process"):
+    with pytest.raises(CleanupRefused, match="open in another program: the Resink Catalog app"):
         cleanup(home, min_age_seconds=0)
     assert (pending / "part.parquet").exists() and pending.is_dir()
     cat.close()
