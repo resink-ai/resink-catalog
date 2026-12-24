@@ -92,7 +92,7 @@ export function Backup() {
         <h3 id="backup">Backup</h3>
         <p>
           A backup is a copy of everything the app keeps: your data sets with all their earlier versions, the folders and files it knows, your answers to
-          its questions, tags, notes, saved queries and what you pushed to the cloud.
+          its questions, notes, saved queries and what you pushed to the cloud.
         </p>
         <p className="muted small">
           Not in a backup: your original files (Excel, CSV and the others; keep them where they are), your cloud sign-in, and what only this browser
@@ -128,7 +128,7 @@ export function Backup() {
               {pending.kind === "backup"
                 ? `It has ${sets(pending.check.data_sets)}${bytes(pending.check.size_bytes)}. `
                 : `It has ${sets(pending.aside.data_sets)}${bytes(pending.aside.size_bytes)}. `}
-              This replaces all your data sets, notes, tags, saved queries and folder answers with the ones in it. Changes since then are no longer shown.
+              This replaces all your data sets, notes, saved queries and folder answers with the ones in it. Changes since then are no longer shown.
               What you have now is not deleted: it is kept under Earlier states, so you can go back. Your original files are not touched.
             </p>
             <div className="row">

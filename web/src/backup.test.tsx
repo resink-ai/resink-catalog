@@ -59,7 +59,7 @@ test("restore checks first, warns what is replaced, and runs only after the conf
   await userEvent.click(screen.getByRole("button", { name: "Choose a backup…" }));
   const dialog = await screen.findByRole("alertdialog");
   expect(dialog).toHaveTextContent("3 data sets");
-  expect(dialog).toHaveTextContent(/replaces all your data sets, notes, tags, saved queries/);
+  expect(dialog).toHaveTextContent(/replaces all your data sets, notes, saved queries/);
   expect(dialog).toHaveTextContent(/kept under Earlier states/);
   expect(dialog).toHaveTextContent(/original files are not touched/);
   expect(f.mock.calls.some((c) => String(c[0]) === "/api/v1/restore")).toBe(false); // nothing yet
