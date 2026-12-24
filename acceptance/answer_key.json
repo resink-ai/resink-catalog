@@ -1318,6 +1318,152 @@
    "payee_column": "Counterparty"
   }
  },
+ "excel": {
+  "orders_2026-10.xlsx": {
+   "rows": 71,
+   "first_last": [
+    "#1138",
+    "#1208"
+   ],
+   "sum_Subtotal": "2062.60",
+   "sum_Shipping": "310.00",
+   "sum_Tax": "165.01",
+   "sum_Total": "2537.61",
+   "postcodes_with_leading_zero": 60,
+   "same_orders_as": "stage1/shopify/orders_export_2026-10.csv"
+  },
+  "sales_2026.xlsx": {
+   "days": 92,
+   "orders": 213,
+   "sum_Total": "7996.32",
+   "by_month": {
+    "2026-08": {
+     "days": 31,
+     "orders": 68,
+     "sum_Total": "2646.71"
+    },
+    "2026-09": {
+     "days": 30,
+     "orders": 69,
+     "sum_Total": "2689.26"
+    },
+    "2026-10": {
+     "days": 31,
+     "orders": 76,
+     "sum_Total": "2660.35"
+    }
+   },
+   "products": 14,
+   "product_skus_with_leading_zero": [
+    "00412",
+    "00418",
+    "00733",
+    "01095",
+    "02210",
+    "03307",
+    "04450",
+    "05012",
+    "08800"
+   ],
+   "not_tables": {
+    "Cover": "a cover sheet: text only",
+    "Lists": "a hidden sheet",
+    "Targets": "two tables side by side on one sheet"
+   }
+  },
+  "stock.xlsx": {
+   "rows": 14,
+   "on_hand_total": 355,
+   "stock_value_total": "1803.40",
+   "skus_with_leading_zero": [
+    "00412",
+    "00418",
+    "00733",
+    "01095",
+    "02210",
+    "03307",
+    "04450",
+    "05012",
+    "08800"
+   ],
+   "categories": {
+    "Tea": 9,
+    "Teaware": 5
+   },
+   "reorder_level_total": 161,
+   "reorder_level_empty": [
+    "05012"
+   ],
+   "supplier_empty": [
+    "02210"
+   ],
+   "margin_00412": "0.672",
+   "restock_seconds_total": 1791000,
+   "restock_shown": {
+    "00412": "27:30",
+    "10233": "50:00"
+   },
+   "supplier_account": {
+    "00412": "4000123412341230",
+    "10233": "4000567856785680"
+   },
+   "weight_kg_00412": "0.3",
+   "counted": "2026-10-31"
+  },
+  "stock_1904.xlsx": {
+   "rows": 14,
+   "on_hand_total": 355,
+   "stock_value_total": "1803.40",
+   "skus_with_leading_zero": [
+    "00412",
+    "00418",
+    "00733",
+    "01095",
+    "02210",
+    "03307",
+    "04450",
+    "05012",
+    "08800"
+   ],
+   "categories": {
+    "Tea": 9,
+    "Teaware": 5
+   },
+   "reorder_level_total": 161,
+   "reorder_level_empty": [
+    "05012"
+   ],
+   "supplier_empty": [
+    "02210"
+   ],
+   "margin_00412": "0.672",
+   "restock_seconds_total": 1791000,
+   "restock_shown": {
+    "00412": "27:30",
+    "10233": "50:00"
+   },
+   "supplier_account": {
+    "00412": "4000123412341230",
+    "10233": "4000567856785680"
+   },
+   "weight_kg_00412": "0.3",
+   "counted": "2026-10-31"
+  },
+  "refused": {
+   "stock_truncated.xlsx": "a truncated file",
+   "stock_doctype.xlsx": "XML an Excel file never holds",
+   "stock_encrypted.xlsx": "a password-protected file",
+   "~$stock.xlsx": "Excel's lock file, not a workbook"
+  },
+  "prices_not_calculated.xlsx": {
+   "Prices": "formulas without a saved result: this sheet only waits",
+   "Suppliers": 2
+  },
+  "libreoffice_copies": {
+   "sales_2026_libreoffice.xlsx": "sales_2026.xlsx",
+   "orders_2026-10_libreoffice.xlsx": "orders_2026-10.xlsx"
+  }
+ },
  "questions": [
   {
    "id": 1,

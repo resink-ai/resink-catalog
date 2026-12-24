@@ -34,6 +34,9 @@
 
 ### Fixed
 
+- **Rows that start with `#` are data.** DuckDB's sniffer could take `#` for a comment sign when many rows start with
+  it (Shopify order names, `#1001`) and drop those rows without a word: an orders file whose Total row had an empty
+  cell came back as the Total row alone. No line is a comment now, in CSV files and sheets.
 - **Long whole numbers in CSV files keep every digit on Python 3.10.** DuckDB 1.5, which Python 3.10 gets, read a
   column of whole numbers larger than a 64-bit integer as a double and lost digits without a word; such a column is
   now `decimal(38,0)`, or text beyond 38 digits, as with DuckDB 2.

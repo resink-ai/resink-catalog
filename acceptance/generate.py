@@ -1,4 +1,5 @@
-"""Generate the shop's export folders (stage 1 and stage 2), the answer key and a flat dump of the ledger.
+"""Generate the shop's export folders (stage 1 and stage 2), its own Excel workbooks (`excel/`), the answer key and a
+flat dump of the ledger.
 
     python3 acceptance/generate.py OUT_DIR
 
@@ -19,6 +20,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from shop.answer_key import build_key  # noqa: E402
+from shop.excel import write_excel  # noqa: E402
 from shop.exports import write_stage  # noqa: E402
 from shop.ledger import build  # noqa: E402
 
@@ -99,6 +101,8 @@ def generate(out: Path) -> dict:
         root = out / f"stage{stage}" / "exports"
         for f in write_stage(ledger, root, stage):
             hashes[str(f.relative_to(out))] = hashlib.sha256(f.read_bytes()).hexdigest()
+    for f in write_excel(ledger, out / "excel"):
+        hashes[f.relative_to(out).as_posix()] = hashlib.sha256(f.read_bytes()).hexdigest()
     key = build_key(ledger)
     (out / "answer_key.json").write_text(json.dumps(key, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
     with (out / "ledger.jsonl").open("w", encoding="utf-8") as f:

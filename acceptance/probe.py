@@ -30,7 +30,8 @@ def main() -> None:
                 entry["types"] = res.get("types")  # a decimal comes as text; its type says it is one
             out["tables"][name] = entry
         out["sources"] = [
-            {k: s.get(k) for k in ("path", "target_table", "mode", "status", "error", "rows")} for s in cat.sources()
+            {k: s.get(k) for k in ("path", "member", "target_table", "mode", "status", "error", "rows")}
+            for s in cat.sources()
         ]
         for qname, sql in spec.get("queries", {}).items():
             try:

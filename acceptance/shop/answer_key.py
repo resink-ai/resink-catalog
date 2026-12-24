@@ -561,6 +561,89 @@ def questions(ledger: Ledger, m: dict, top: list, low: list, stripe: dict, bank:
     ]
 
 
+# The shop's own workbooks (the Excel stage), restated from the story, not from `excel.py`: which cells the shop
+# broke, and what the owner says about them.
+EXCEL_NOT_AVAILABLE = "02210"  # its Supplier cell shows #N/A: no supplier known, so empty
+EXCEL_BROKEN_REFERENCE = "05012"  # its Reorder level cell shows #REF!: the owner answers "leave it empty"
+EXCEL_RESTOCK_SECONDS = {"Teehaus Müller GmbH": 27 * 3600 + 30 * 60, "Céramique Dupré SARL": 50 * 3600}
+EXCEL_ACCOUNT = {"Teehaus Müller GmbH": "4000123412341230", "Céramique Dupré SARL": "4000567856785680"}  # 15 digits
+
+
+def excel(ledger: Ledger) -> dict:
+    """What each of the shop's workbooks holds, and what must not become a table."""
+    orders, _ = _window(ledger, "stage1/shopify/orders_export_2026-10.csv")
+    daily_rows = {}
+    d = date(2026, 8, 1)
+    while d < date(2026, 11, 1):
+        daily_rows[str(d)] = [o for o in ledger.orders if o.created_local.date() == d]
+        d = date.fromordinal(d.toordinal() + 1)
+    level = stock_at(ledger, STOCK_COUNT_AT)
+    tea = [p for p in ledger.products if p.supplier == "Teehaus Müller GmbH"]
+    stock = {
+        "rows": len(ledger.products),
+        "on_hand_total": sum(level.values()),
+        "stock_value_total": s(sum((p.unit_cost * level[p.sku] for p in ledger.products), Z)),
+        "skus_with_leading_zero": [p.sku for p in ledger.products if p.sku.startswith("0")],
+        "categories": {"Tea": len(tea), "Teaware": len(ledger.products) - len(tea)},
+        "reorder_level_total": sum(p.reorder_level for p in ledger.products if p.sku != EXCEL_BROKEN_REFERENCE),
+        "reorder_level_empty": [EXCEL_BROKEN_REFERENCE],
+        "supplier_empty": [EXCEL_NOT_AVAILABLE],
+        "margin_00412": str((BY_SKU["00412"].price - BY_SKU["00412"].unit_cost) / BY_SKU["00412"].price),
+        "restock_seconds_total": sum(EXCEL_RESTOCK_SECONDS[p.supplier] for p in ledger.products),
+        "restock_shown": {"00412": "27:30", "10233": "50:00"},
+        "supplier_account": {p.sku: EXCEL_ACCOUNT[p.supplier] for p in ledger.products if p.sku in ("00412", "10233")},
+        "weight_kg_00412": "0.3",  # =0.1+0.2, which Excel shows and adds as 0.3
+        "counted": "2026-10-31",
+    }
+    by_month = defaultdict(lambda: [0, 0, Z])
+    for day, os_ in daily_rows.items():
+        b = by_month[day[:7]]
+        b[0] += 1
+        b[1] += len(os_)
+        b[2] += sum((o.total for o in os_), Z)
+    return {
+        "orders_2026-10.xlsx": {
+            "rows": len(orders),
+            "first_last": [f"#{min(o.number for o in orders)}", f"#{max(o.number for o in orders)}"],
+            "sum_Subtotal": s(sum((o.subtotal for o in orders), Z)),
+            "sum_Shipping": s(sum((o.shipping for o in orders), Z)),
+            "sum_Tax": s(sum((o.tax for o in orders), Z)),
+            "sum_Total": s(sum((o.total for o in orders), Z)),
+            "postcodes_with_leading_zero": sum(1 for o in orders if o.customer.zip.startswith("0")),
+            "same_orders_as": "stage1/shopify/orders_export_2026-10.csv",
+        },
+        "sales_2026.xlsx": {
+            "days": len(daily_rows),
+            "orders": sum(len(v) for v in daily_rows.values()),
+            "sum_Total": s(sum((o.total for v in daily_rows.values() for o in v), Z)),
+            "by_month": {m: {"days": n, "orders": k, "sum_Total": s(t)} for m, (n, k, t) in sorted(by_month.items())},
+            "products": len(ledger.products),
+            "product_skus_with_leading_zero": [p.sku for p in ledger.products if p.sku.startswith("0")],
+            "not_tables": {
+                "Cover": "a cover sheet: text only",
+                "Lists": "a hidden sheet",
+                "Targets": "two tables side by side on one sheet",
+            },
+        },
+        "stock.xlsx": stock,
+        "stock_1904.xlsx": stock,  # the same workbook in the 1904 date system: the same answers
+        "refused": {
+            "stock_truncated.xlsx": "a truncated file",
+            "stock_doctype.xlsx": "XML an Excel file never holds",
+            "stock_encrypted.xlsx": "a password-protected file",
+            "~$stock.xlsx": "Excel's lock file, not a workbook",
+        },
+        "prices_not_calculated.xlsx": {
+            "Prices": "formulas without a saved result: this sheet only waits",
+            "Suppliers": len({p.supplier for p in ledger.products}),
+        },
+        "libreoffice_copies": {
+            "sales_2026_libreoffice.xlsx": "sales_2026.xlsx",
+            "orders_2026-10_libreoffice.xlsx": "orders_2026-10.xlsx",
+        },
+    }
+
+
 def build_key(ledger: Ledger) -> dict:
     m = monthly(ledger)
     top = top_products(ledger)
@@ -586,5 +669,6 @@ def build_key(ledger: Ledger) -> dict:
         "keys_and_links": keys_and_links(ledger),
         "november": november(ledger, m),
         "files": files(ledger),
+        "excel": excel(ledger),
         "questions": questions(ledger, m, top, low, stripe, bank, cust),
     }
