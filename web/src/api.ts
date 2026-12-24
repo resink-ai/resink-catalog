@@ -196,6 +196,11 @@ export type ImportResult = {
   notes?: string[]; // what was changed to make the file importable
   question?: Question | null; // outcome "waiting"
 };
+export type LastBackup = { at: string; folder: string; files: number; size_bytes: number };
+export type SetAside = { name: string; replaced_at: string; size_bytes: number; data_sets: number | null };
+export type BackupState = { last: LastBackup | null; set_aside: SetAside[]; home: string };
+export type BackupCheck = { created_at: string; data_sets: number | null; files: number; size_bytes: number };
+export type Restored = { restored: BackupCheck; moved_aside: SetAside | null };
 export type QueryResult = { columns: string[]; rows: unknown[][]; truncated: boolean };
 
 export const TYPE_NAMES = ["string", "long", "double", "boolean", "date", "timestamp"] as const;
@@ -240,6 +245,12 @@ const imported = (p: Promise<ImportResult[]>) =>
 
 export const api = {
   info: () => call<{ name: string; version: string }>("GET", "/api/v1/info"),
+  backupState: () => call<BackupState>("GET", "/api/v1/backup"),
+  backup: (path: string) => call<LastBackup>("POST", "/api/v1/backup", { path }),
+  checkBackup: (path: string) => call<BackupCheck>("POST", "/api/v1/restore/check", { path }),
+  restore: (path: string) => call<Restored>("POST", "/api/v1/restore", { path }),
+  goBack: (name: string) => call<Restored>("POST", `/api/v1/restore/set-aside/${enc(name)}`),
+  deleteSetAside: (name: string) => call<{ set_aside: SetAside[] }>("DELETE", `/api/v1/restore/set-aside/${enc(name)}`),
   claude: () => call<ClaudeStatus>("GET", "/api/v1/connect/claude"),
   connectClaude: (replace = false) => call<ClaudeStatus>("POST", "/api/v1/connect/claude", { replace }),
   disconnectClaude: () => call<ClaudeStatus>("DELETE", "/api/v1/connect/claude"),

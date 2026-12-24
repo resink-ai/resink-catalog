@@ -138,7 +138,7 @@ test("the sidebar has Home, Data, Queries and Settings; Data holds Data sets and
   expect(screen.queryByRole("navigation", { name: "Data" })).not.toBeInTheDocument();
   await userEvent.click(within(main).getByRole("link", { name: "Settings" }));
   expect(await screen.findByRole("heading", { name: "Settings" })).toBeInTheDocument();
-  expect(await screen.findByText(/version 9\.9\.9/)).toBeInTheDocument();
+  expect(await screen.findByText(/Resink Local Catalog 9\.9\.9/)).toBeInTheDocument();
   history.pushState(null, "", "/");
 });
 
