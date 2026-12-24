@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import decimal
 import hashlib
 import io
 import json
@@ -27,7 +28,7 @@ from . import columns as cm
 from . import repeats as rp
 from .home import default_home, ensure_home, init_db
 from .lock import CatalogLock
-from .query import cancel_query, query_arrow, run_query
+from .query import cancel_query, column_types, json_value, query_arrow, run_query
 from .readers import (
     Decisions,
     NeedsAnswer,
@@ -44,6 +45,7 @@ from .readers import (
     type_name,
 )
 from .restore_journal import recover as recover_interrupted_restore
+from .schema_rules import push_under_new_name
 from .sqlite_reader import list_objects, read_table
 from .store import DEFAULT_NAMESPACE, open_iceberg, slug, split_name
 
@@ -265,12 +267,24 @@ class Catalog:
             sources = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT id, path, member, format, status, last_import, root_id FROM data_sources "
+                    "SELECT id, path, member, format, status, last_import, root_id, last_notes FROM data_sources "
                     "WHERE target_table = ? AND status NOT IN ('skipped', 'forgotten') ORDER BY path, member",
                     (f"{ns}.{tbl}",),
                 )
             ]
         imports = [x["last_import"] for x in sources if x["last_import"]]
+        last_notes = [
+            {
+                "source_id": x["id"],
+                "file": Path(x["path"]).name + (f" ({x['member']})" if x["member"] else ""),
+                "at": x["last_import"],
+                "notes": json.loads(x["last_notes"]),
+            }
+            for x in sources
+            if x["last_notes"] is not None
+        ]
+        for x in sources:
+            del x["last_notes"]
         kinds = ", ".join(sorted({f.file_format.name for f in files})) or "no data files"
         return {
             "namespace": ns,
@@ -285,6 +299,7 @@ class Catalog:
             "last_import": max(imports) if imports else None,
             "sources": sources,
             "superseded": self.superseded().get(f"{ns}.{tbl}"),
+            "last_import_notes": last_notes,  # each file's last import that wrote it: [{source_id, file, at, notes}]
         }
 
     def push_blockers(self, name: str) -> list[str]:
@@ -300,7 +315,33 @@ class Catalog:
             blockers.append("non-Parquet data files")
         if t.metadata.format_version not in (1, 2):
             blockers.append(f"format version {t.metadata.format_version}")
+        local = ".".join(split_name(name))
+        for ws, cloud, since in self._left_behind(local):
+            blockers.append(
+                f"kept on this computer only since {since}: its cloud copy {cloud} (workspace {ws}) is no longer "
+                f"updated; {push_under_new_name(local)}"
+            )
+        blockers += self._pushed_conflicts(t, local)
         return blockers
+
+    def _pushed_conflicts(self, t, name: str) -> list[str]:
+        """A change since a push that the cloud refuses (a first push starts after such a change instead)."""
+        from .schema_rules import last_refused
+
+        history, snap = [], t.current_snapshot()
+        while snap is not None:
+            history.append(snap)
+            snap = t.snapshot_by_id(snap.parent_snapshot_id) if snap.parent_snapshot_id is not None else None
+        history.reverse()
+        ids = [s.snapshot_id for s in history]
+        out = []
+        for _, cloud, last in self._cloud_copies(name):
+            if last in ids and (refused := last_refused(t, history[ids.index(last) :])):
+                out.append(
+                    f"since the last push to {cloud}, {refused[1]}, which the cloud refuses; "
+                    + push_under_new_name(name)
+                )
+        return sorted(set(out))
 
     # -------------------------------------------------------------- tags and notes (design section 5)
 
@@ -469,8 +510,7 @@ class Catalog:
             table = self.iceberg.create_table((ns, tbl), schema=data.schema)
             created = True
         if not created:
-            with table.update_schema() as update:
-                update.union_by_name(data.schema)
+            _union(table, data.schema)
             table = self.iceberg.load_table((ns, tbl))
             data = _align(data, table)
         with warnings.catch_warnings():
@@ -646,7 +686,10 @@ class Catalog:
         data = t.scan(limit=limit).to_arrow()
         return {
             "columns": data.column_names,
-            "rows": json.loads(json.dumps([list(r.values()) for r in data.to_pylist()], default=str)),
+            "types": column_types(data.schema),
+            "rows": json.loads(
+                json.dumps([[json_value(v) for v in r.values()] for r in data.to_pylist()], default=str)
+            ),
         }
 
     def add_folder(self, folder: Path | str) -> list[dict]:
@@ -873,16 +916,32 @@ class Catalog:
             return [Path(p) for p in sorted(paths, reverse=True) if Path(p).is_file()]
 
         text_columns: dict = {}  # a column that is text in the table stays text (its type cannot change)
+        table_types: dict = {}
         target = src["target_table"]
         if target and self._exists(target):
             try:
                 schema = self.iceberg.load_table(split_name(target)).schema().as_arrow()
+                table_types = {f.name: f.type for f in schema}
+                text = [f.name for f in schema if pa.types.is_string(f.type) or pa.types.is_large_string(f.type)]
+                # a column without any value is text only by default: it is no proof that the column is text, and it
+                # takes the type of the first values (`_retype_empty`), unless the table was pushed
+                empty = self._empty_columns(target, [c for c in text if c != SOURCE_COLUMN])
+                pushed = self._pushed(target)
                 text_columns = {
-                    f.name: target for f in schema if pa.types.is_string(f.type) or pa.types.is_large_string(f.type)
+                    c: (
+                        f"{target} (which has no value in it yet, but was pushed to the cloud, and the cloud would "
+                        "refuse a type change)"
+                        if c in empty
+                        else target
+                    )
+                    for c in text
+                    if c not in empty or pushed
                 }
             except Exception:  # an unreadable table is reported by the import itself
                 pass
-        return Decisions(answers=answers, siblings=siblings, ask=ask, text_columns=text_columns)
+        return Decisions(
+            answers=answers, siblings=siblings, ask=ask, text_columns=text_columns, table_types=table_types
+        )
 
     def questions(self) -> list[dict]:
         """Every source waiting for an answer, with its question."""
@@ -922,6 +981,8 @@ class Catalog:
             return self._answer_columns(src, q, choice)
         if q["kind"] == "join":
             return self._answer_join(src, q, choice)
+        if q["kind"] == "type_change":
+            return self._answer_type(src, q, choice)
         if choice in q.get("for_export", []):  # "keep both", "no key": may hold for the export's later files
             self._store_answer(_scope(src["path"], src["member"]), q["kind"], q.get("column") or "", choice, source_id)
             return [self.import_source(source_id)]
@@ -1067,8 +1128,13 @@ class Catalog:
                 data, column_notes = self._columns(src, data, decisions)
             except NeedsAnswer as e:  # the file waits; the table keeps its content, the other files still import
                 return self._finish(src, "waiting", error=str(e), status="waiting", question=e.question)
+            try:
+                data, retype_notes = self._change_types(src, data)
+            except NeedsAnswer as e:  # the file waits; the table keeps its content, the other files still import
+                return self._finish(src, "waiting", error=str(e), status="waiting", question=e.question)
+            notes = [*notes, *column_notes, *retype_notes]
             data, time_notes, fills = self._times(src, data, dict(zip(before, data.schema.names, strict=True)), moments)
-            notes = [*notes, *column_notes, *time_notes]
+            notes = [*notes, *time_notes]
             if self._exists(target):
                 data = _empty_as_table(data, self.iceberg.load_table(split_name(target)).schema().as_arrow())
             if src["format"] == "sqlite":
@@ -1108,6 +1174,7 @@ class Catalog:
             date_basis=decisions.used,
         )
         result.notes += self._after_import(src, decisions.used)
+        self._keep_notes(src["id"], result.notes)
         return result
 
     # -------------------------------------------------------------- files of an export whose columns differ
@@ -1258,6 +1325,159 @@ class Catalog:
                 f"{'it' if len(free_gone) == 1 else 'them'} empty"
             )
         return data, notes
+
+    def _empty_columns(self, target: str, names: list[str]) -> set[str]:
+        """The columns of a table that have no value in any row."""
+        if not names:
+            return set()
+        rows = self.iceberg.load_table(split_name(target)).scan(selected_fields=tuple(names)).to_arrow()
+        return {n for n in names if rows.column(n).null_count == rows.num_rows}
+
+    def _pushed(self, target: str) -> bool:
+        """Whether the table has a cloud copy that is still updated (one left as it was, by "keep this table on this
+        computer only", is not)."""
+        return bool(self._cloud_copies(target))
+
+    def _cloud_copies(self, name: str) -> list[tuple[str, str, int]]:
+        """(workspace, cloud name, last pushed snapshot) of each cloud copy of a table that is still updated."""
+        with closing(self._conn()) as conn:
+            rows = conn.execute(
+                "SELECT p.workspace_id, p.target, p.last_pushed_snapshot_id FROM push_state p WHERE p.table_name = ? "
+                "AND p.last_pushed_snapshot_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM local_only l WHERE "
+                "l.table_name = p.table_name AND l.workspace_id = p.workspace_id AND l.target = p.target)",
+                (name,),
+            ).fetchall()
+        return [tuple(r) for r in rows]
+
+    def local_only(self, name: str, workspace: str | None = None, target: str | None = None) -> str | None:
+        """Since when a cloud copy of a table is left as it was, the table kept on this computer only (answered for
+        one of its files), or None. Without `workspace` and `target`: any copy of the table."""
+        sql, args = "SELECT min(since) AS since FROM local_only WHERE table_name = ?", [name]
+        if workspace is not None and target is not None:
+            sql, args = sql + " AND workspace_id = ? AND target = ?", [name, workspace, target]
+        with closing(self._conn()) as conn:
+            return conn.execute(sql, args).fetchone()["since"]
+
+    def _left_behind(self, name: str) -> list[tuple[str, str, str]]:
+        """(workspace, cloud name, since) of each cloud copy of a table that is no longer updated."""
+        with closing(self._conn()) as conn:
+            rows = conn.execute(
+                "SELECT workspace_id, target, since FROM local_only WHERE table_name = ? ORDER BY 2, 1", (name,)
+            ).fetchall()
+        return [tuple(r) for r in rows]
+
+    def _change_types(self, src, data: pa.Table) -> tuple[pa.Table, list[str]]:
+        """A column of the table takes another type when every value already in it stays exactly the same: an empty
+        column takes the type of the first values (`Cancelled at` of an export whose first file had no cancelled
+        order), whole numbers become decimals (an August with whole amounts, a September with cents), a decimal gets
+        more digits after the point or in all. So the order files are imported in does not change the table. Only a
+        larger precision changes the type in place; any other change replaces the column (its values converted
+        exactly, in its place), which the cloud refuses after a push: a pushed table gets a larger precision only, and
+        a file that needs more waits (`_type_question`). Returns the file with the table's types, and notes."""
+        target, name = src["target_table"], Path(src["path"]).name
+        if not self._exists(target):
+            return data, []
+        table = self.iceberg.load_table(split_name(target))
+        schema = table.schema().as_arrow()
+        ours = added_columns(schema)
+        differ = [
+            f
+            for f in data.schema
+            if f.name in schema.names
+            and f.name != SOURCE_COLUMN
+            and f.name not in ours
+            and data.column(f.name).null_count < data.num_rows
+            and not _same_arrow_type(f.type, schema.field(f.name).type)
+        ]
+        if not differ:
+            return data, []
+        rows = table.scan(selected_fields=tuple(f.name for f in differ)).to_arrow()
+        pushed = self._pushed(target)
+        notes, needs, approx = [], [], []
+        for f in differ:
+            old = schema.field(f.name).type
+            empty = rows.column(f.name).null_count == rows.num_rows
+            new = f.type if empty else _exact_type(old, f.type, rows.column(f.name), data.column(f.name))
+            if new is None and pa.types.is_decimal(old) and pa.types.is_floating(f.type):
+                approx.append((f.name, old))  # never rounded into the decimal column: the file waits
+                continue
+            if new is None:
+                continue  # no type keeps every value: as before (text stays text, with a note)
+            i = data.schema.get_field_index(f.name)
+            if _same_arrow_type(new, old):  # the file's values fit the table's type
+                data = data.set_column(i, pa.field(f.name, old, metadata=f.metadata), _cast_exact(data.column(i), old))
+                continue
+            in_place = _wider_precision(old, new)
+            if pushed and not in_place:
+                if empty and (pa.types.is_string(old) or pa.types.is_large_string(old)):
+                    data = data.set_column(i, pa.field(f.name, pa.string()), data.column(i).cast(pa.string()))
+                    notes.append(
+                        f"column {f.name}: kept as text, as it is in the table {target}, which has no value in it yet "
+                        f"but was pushed to the cloud, and the cloud would refuse a type change; its values are "
+                        f"{type_name(f.type)} values"
+                    )
+                    continue
+                needs.append((f.name, old, new))
+                continue
+            if in_place:
+                with table.update_schema() as update:
+                    update.update_column(f.name, field_type=_iceberg_type(new))
+            else:
+                self._replace_column(target, f.name, new, convert=not empty)
+            table = self.iceberg.load_table(split_name(target))
+            data = data.set_column(i, pa.field(f.name, new, metadata=f.metadata), _cast_exact(data.column(i), new))
+            notes.append(
+                f"column {f.name} of {target} had no value in any row, so it takes the type of the values in {name} "
+                f"({type_name(f.type)}) instead of {type_name(old)}"
+                if empty
+                else f"column {f.name} of {target} is now {_type_text(new)} instead of {_type_text(old)}, for the "
+                f"values of {name}; every value already in it is exactly the same"
+            )
+        if approx:
+            raise NeedsAnswer(_approximate_question(name, target, approx, data))
+        if needs:
+            raise NeedsAnswer(_type_question(name, target, needs))
+        return data, notes
+
+    def _replace_column(self, target: str, col: str, new: pa.DataType, convert: bool) -> None:
+        """Replace a column by one of type `new` in its place; with `convert`, its values are written again, exactly
+        converted (`_exact_type` checked that they fit). The schema change and the rows are one Iceberg commit (one
+        transaction), so a reader, or a catalog stopped half way, sees the old table or the new one, never the column
+        without its values."""
+        table = self.iceberg.load_table(split_name(target))
+        rows = table.scan().to_arrow() if convert else None
+        names = table.schema().as_arrow().names
+        doc = table.schema().find_field(col).doc
+        before = names[names.index(col) - 1] if names.index(col) else None
+        with table.transaction() as tx:
+            with tx.update_schema() as update:
+                update.delete_column(col)
+            with tx.update_schema() as update:
+                update.add_column(col, _iceberg_type(new), doc=doc)
+                if before is None:
+                    update.move_first(col)
+                else:
+                    update.move_after(col, before)
+            if rows is not None and rows.num_rows:
+                rows = rows.set_column(
+                    rows.schema.get_field_index(col), pa.field(col, new), _cast_exact(rows.column(col), new)
+                )
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", message="Delete operation did not match any records")
+                    tx.overwrite(_align(rows, tx.table_metadata))
+
+    def _answer_type(self, src, q: dict, choice: str) -> list[ImportResult]:
+        """ "Keep this table on this computer only": the cloud copy stays as it was at the last push, push refuses the
+        table from now on, and its types may change again. "A table of its own": as for columns."""
+        if choice == "own_table":
+            return self._answer_columns(src, q, "own_table")
+        target = src["target_table"]
+        with closing(self._conn()) as conn, conn:
+            conn.executemany(
+                "INSERT OR IGNORE INTO local_only (table_name, workspace_id, target, since) VALUES (?, ?, ?, ?)",
+                [(target, ws, cloud, _now()) for ws, cloud, _ in self._cloud_copies(target)],
+            )
+        return [self.import_source(src["id"])]
 
     def _times(self, src, data: pa.Table, renamed: dict, moments: dict) -> tuple[pa.Table, list[str], dict]:
         """Put back the moment columns the reader added (`Created at (UTC)` beside `Created at`), named as the table
@@ -1912,8 +2132,7 @@ class Catalog:
         """Write a file's rows and the changes to the other files' rows, in one commit, copy-on-write (no delete
         files, so push keeps accepting the table)."""
         table = self.iceberg.load_table(split_name(name))
-        with table.update_schema() as update:
-            update.union_by_name(plan.keep.schema)
+        _union(table, plan.keep.schema)
         table = self.iceberg.load_table(split_name(name))
         target = table.schema().as_arrow()
         keep = _align(plan.keep, table)
@@ -1979,6 +2198,11 @@ class Catalog:
                 ),
             )
         return ImportResult(src["id"], src["path"], src["target_table"], outcome, rows, error, notes or [], question)
+
+    def _keep_notes(self, source_id: int, notes: list[str]) -> None:
+        """The notes of a file's last import that wrote it, kept with the source (returned by `details`)."""
+        with closing(self._conn()) as conn, conn:
+            conn.execute("UPDATE data_sources SET last_notes = ? WHERE id = ?", (json.dumps(notes), source_id))
 
     def scan(self, apply: bool = False, dropped: str | None = None) -> dict:
         """Re-check every source and every added folder. Marks changed and missing files, and proposes new ones.
@@ -2514,6 +2738,138 @@ def _about(doc: str | None) -> str | None:
         if doc
         else None
     )
+
+
+def _union(table, schema: pa.Schema) -> None:
+    """Add the columns the table does not have yet; a column the import added goes beside its column, as in a table
+    made from the file."""
+    have = table.schema().as_arrow().names
+    with table.update_schema() as update:
+        update.union_by_name(schema)
+        for added, col in added_columns(schema).items():
+            if added not in have and col in schema.names:
+                update.move_after(added, col)
+
+
+def _same_arrow_type(a: pa.DataType, b: pa.DataType) -> bool:
+    """The same type for the table (a time zone's name aside: every moment is stored in UTC)."""
+    if pa.types.is_timestamp(a) and pa.types.is_timestamp(b):
+        return bool(a.tz) == bool(b.tz)
+    if pa.types.is_string(a) or pa.types.is_large_string(a):
+        return pa.types.is_string(b) or pa.types.is_large_string(b)
+    return a == b
+
+
+MAX_PRECISION = 38  # Iceberg's largest decimal
+
+
+def _digits(col) -> tuple[int, int]:
+    """The most digits before and after the point among a column's values (integers or decimals)."""
+    whole = frac = 0
+    for v in col.to_pylist():
+        if v is None:
+            continue
+        sign, digits, exp = decimal.Decimal(v).as_tuple()
+        frac = max(frac, -exp if exp < 0 else 0)
+        whole = max(whole, len(digits) + exp if exp < 0 else len(digits) + exp)
+    return whole, frac
+
+
+def _exact_type(old: pa.DataType, new: pa.DataType, have, coming) -> pa.DataType | None:
+    """The type that keeps every value of the table (`have`) and of the file (`coming`) exactly, when the table's
+    type must change for the file: integers and decimals become a decimal with enough digits before and after the
+    point (at most 38 in all). None when no such type exists (text and numbers, times and dates)."""
+    numeric = (pa.types.is_integer, pa.types.is_decimal)
+    if not any(k(old) for k in numeric) or not any(k(new) for k in numeric):
+        return None
+    if pa.types.is_integer(old) and pa.types.is_integer(new):
+        return old if old.bit_width >= new.bit_width else new
+    w1, f1 = _digits(have)
+    w2, f2 = _digits(coming)
+    scale = max(f1, f2, old.scale if pa.types.is_decimal(old) else 0, new.scale if pa.types.is_decimal(new) else 0)
+    whole = max(w1, w2)
+    same_scale = pa.types.is_decimal(old) and old.scale == scale
+    precision = max(whole + scale, 18 if scale else 0, old.precision if same_scale else 0)
+    if precision > MAX_PRECISION:
+        return None
+    if pa.types.is_decimal(old) and scale == old.scale and precision <= old.precision:
+        return old
+    return pa.decimal128(precision, scale)
+
+
+def _cast_exact(col, t: pa.DataType):
+    """`col` as type `t`, every value exactly (Arrow refuses integers to a decimal whose precision is below 19 plus
+    the scale, whatever the values; these were checked to fit, and a value that does not fit raises here)."""
+    if pa.types.is_decimal(t) and pa.types.is_integer(col.type):
+        return pa.array([None if v is None else decimal.Decimal(v) for v in col.to_pylist()], t)
+    return col.cast(t)
+
+
+def _wider_precision(old: pa.DataType, new: pa.DataType) -> bool:
+    """A change Iceberg makes in place and the cloud accepts: a larger precision, the same scale (or int to long)."""
+    if pa.types.is_decimal(old) and pa.types.is_decimal(new):
+        return old.scale == new.scale and new.precision >= old.precision
+    return pa.types.is_integer(old) and pa.types.is_integer(new) and new.bit_width >= old.bit_width
+
+
+def _iceberg_type(t: pa.DataType):
+    from pyiceberg.io.pyarrow import pyarrow_to_schema
+
+    return pyarrow_to_schema(pa.schema([pa.field("x", t, metadata={b"PARQUET:field_id": b"1"})])).fields[0].field_type
+
+
+def _type_text(t: pa.DataType) -> str:
+    return f"decimal({t.precision},{t.scale})" if pa.types.is_decimal(t) else type_name(t)
+
+
+def _type_question(name: str, target: str, needs: list) -> dict:
+    what = "; ".join(f"column {c} as {_type_text(n)} instead of {_type_text(o)}" for c, o, n in needs)
+    return {
+        "kind": "type_change",
+        "column": needs[0][0],
+        "text": f"{name} needs {what}, to keep every value exactly. {target} was pushed to the cloud, which refuses "
+        "that change (only more digits in all, with the same digits after the point, are accepted). Which is it?",
+        "examples": [f"{c}: {_type_text(o)} in {target}, {_type_text(n)} needed" for c, o, n in needs][:3],
+        "choices": [
+            {"id": "own_table", "label": f"a table of its own: do not add {name} to {target}"},
+            {
+                "id": "local_only",
+                "label": f"keep {target} on this computer only from now on: its cloud copy stays as it was at the "
+                "last push and is no longer updated, and push refuses it. To push the table again later, push it "
+                f"under a new name (resink-catalog push {target} --to NAMESPACE.NAME): a new cloud copy",
+            },
+        ],
+        "recommended": None,
+        "why": "values are never rounded, and a change the cloud refuses would only fail at the next push",
+    }
+
+
+def _approximate_question(name: str, target: str, approx: list, data: pa.Table) -> dict:
+    """A file whose column could only be read as an approximate number (a double: more than 38 digits, or a number
+    the reader could not take as written) for a column that holds exact amounts in the table. Its values are never
+    rounded into the table, so the file waits; its own table keeps them as they were read."""
+    what = "; ".join(f"column {c} is {_type_text(t)} in {target}" for c, t in approx)
+    examples = []
+    for c, _ in approx[:3]:
+        v = next((x for x in data.column(c).to_pylist() if x is not None), None)
+        examples.append(f"{c}: {v!r} in {name}")
+    return {
+        "kind": "type_change",
+        "column": approx[0][0],
+        "text": f"{what}, where every amount is exact, but {name} has values that no decimal of at most 38 digits, "
+        "with the table's digits after the point, holds exactly, so they were read as approximate numbers. They are "
+        "never rounded into the table. Which is it?",
+        "examples": examples,
+        "choices": [
+            {
+                "id": "own_table",
+                "label": f"a table of its own: do not add {name} to {target}; there the column is an approximate "
+                "number (a double), as read",
+            },
+        ],
+        "recommended": None,
+        "why": "an approximate number in an exact column would change its values, and the app never rounds amounts",
+    }
 
 
 def _empty_as_table(data: pa.Table, schema: pa.Schema) -> pa.Table:

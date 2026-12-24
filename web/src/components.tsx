@@ -1,8 +1,10 @@
 import type { ReactNode } from "react";
-import { formatCell } from "./api";
+import { formatCell, isNumberType } from "./api";
 import { Icon, type IconName } from "./icons";
 
-export function DataTable({ columns, rows, caption }: { columns: string[]; rows: unknown[][]; caption?: string }) {
+/** A table of rows. A cell is right aligned when it is a number, or when `types` says its column is one (an exact amount
+ * comes as text). */
+export function DataTable({ columns, rows, caption, types }: { columns: string[]; rows: unknown[][]; caption?: string; types?: string[] }) {
   if (columns.length === 0) return <p className="muted">No columns.</p>;
   return (
     <div className="table-wrap">
@@ -21,7 +23,7 @@ export function DataTable({ columns, rows, caption }: { columns: string[]; rows:
           {rows.map((r, i) => (
             <tr key={i}>
               {r.map((v, j) => (
-                <td key={j} className={typeof v === "number" ? "num" : undefined}>
+                <td key={j} className={typeof v === "number" || isNumberType(types?.[j]) ? "num" : undefined}>
                   {formatCell(v)}
                 </td>
               ))}
@@ -95,7 +97,13 @@ const TYPE_WORDS: Record<string, string> = {
   varchar: "text",
   bool: "yes or no",
 };
-export const typeWords = (t: string): string => TYPE_WORDS[t.toLowerCase()] ?? (t.toLowerCase().startsWith("decimal") ? "number" : t);
+/** A decimal is an exact number (an amount), told apart from a double, which is also a number. */
+const DECIMAL = /^decimal\(\s*\d+\s*,\s*(\d+)\s*\)$/i;
+export const typeWords = (t: string): string => {
+  const d = DECIMAL.exec(t.trim());
+  if (d) return d[1] === "0" ? "exact whole number" : `exact number, ${d[1]} ${d[1] === "1" ? "decimal" : "decimals"}`;
+  return TYPE_WORDS[t.toLowerCase()] ?? (t.toLowerCase().startsWith("decimal") ? "exact number" : t);
+};
 
 /**
  * A page outside this app: an ordinary link that opens a new browser tab (the desktop app opens it in the system

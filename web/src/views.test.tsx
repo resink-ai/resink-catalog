@@ -588,3 +588,11 @@ test("Folders marks a file that changed after it was imported, and the Home link
   await userEvent.click(within(b).getByRole("button", { name: "Import b.csv again" }));
   await waitFor(() => expect(f.mock.calls.some((c) => String(c[0]).endsWith("/sources/import"))).toBe(true));
 });
+
+test("an exact number is told apart from a number in the words for a type", async () => {
+  const { typeWords } = await import("./components");
+  expect(typeWords("decimal(18,2)")).toBe("exact number, 2 decimals");
+  expect(typeWords("decimal(18,1)")).toBe("exact number, 1 decimal");
+  expect(typeWords("decimal(38,0)")).toBe("exact whole number");
+  expect(typeWords("double")).toBe("number");
+});

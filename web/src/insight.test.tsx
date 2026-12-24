@@ -1,6 +1,7 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Chart, points, ticks } from "./Chart";
+import { DataTable } from "./components";
 import { Home } from "./Home";
 import { ProfilePanel } from "./ProfilePanel";
 import { SqlView } from "./SqlView";
@@ -200,6 +201,23 @@ test("a chart never draws more than 2000 points and says how many it left out", 
   const r = points(big, "i", "v", "line");
   expect(r.pts).toHaveLength(2000);
   expect(r.skipped).toBe(3000);
+});
+
+test("exact amounts come as text: their type makes them numbers, right aligned and charted; a code made of digits is not", () => {
+  const money = {
+    columns: ["day", "total", "zip"],
+    types: ["date", "decimal(18,2)", "string"],
+    rows: [["2026-10-01", "1234.50", "02134"], ["2026-10-02", "10.00", "10001"]],
+    truncated: false,
+  };
+  render(<Chart result={money} />);
+  expect(screen.getByRole("img", { name: /bar chart of total by day, 2 points/ })).toBeInTheDocument();
+  expect(within(screen.getByLabelText("Y")).queryByRole("option", { name: "zip" })).toBeNull();
+  expect(points(money, "day", "total", "bar").pts.map((p) => p.y)).toEqual([1234.5, 10]);
+  render(<DataTable caption="Money" columns={money.columns} types={money.types} rows={money.rows} />);
+  const cells = within(screen.getByRole("table", { name: "Money" })).getAllByRole("cell");
+  expect(cells.map((c) => c.className)).toEqual(["", "num", "", "", "num", ""]);
+  expect(cells[1]).toHaveTextContent("1234.50"); // as exact as it came
 });
 
 test("ticks are round numbers inside the range", () => {

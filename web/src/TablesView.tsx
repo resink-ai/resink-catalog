@@ -161,7 +161,7 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
         {info.details && <span>Updated <b>{when(info.details.last_updated_ms)}</b></span>}
       </p>
       <TableActions name={info.name} go={go} />
-      <ImportNote table={info.name} />
+      <ImportNote table={info.name} details={info.details} />
       <div className="obj-body">
       <div className="obj-main">
       <div role="tablist" aria-label="Data set views" className="tabs">
@@ -175,7 +175,7 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
         {tab === "rows" &&
           (sample ? (
             <>
-              <DataTable caption="Rows" columns={sample.columns} rows={sample.rows} />
+              <DataTable caption="Rows" columns={sample.columns} types={sample.types} rows={sample.rows} />
               <p className="muted small">
                 Showing {plural(sample.rows.length, "row")}
                 {current ? ` of ${current.total_records.toLocaleString()}` : ""}. To see, filter or add up all rows, {link(`/queries?table=${encodeURIComponent(info.name)}`, "open it in Queries")}.
@@ -204,8 +204,33 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
   );
 }
 
-/** What the last import of this data set said, such as rows it left out; shown on the data set, not only in Folders. */
-export function ImportNote({ table }: { table: string }) {
+/** What the last import of this data set said, such as rows it left out; shown on the data set, not only in Folders.
+ * The catalog keeps each file's notes, so every browser shows them; this browser's own copy is the fallback for an
+ * engine that does not send them. */
+export function ImportNote({ table, details }: { table: string; details?: Details | null }) {
+  const kept = (details?.last_import_notes ?? []).filter((x) => x.notes.length > 0);
+  if (kept.length) {
+    const at = kept.map((x) => x.at).filter((x): x is string => !!x).sort().at(-1);
+    return (
+      <div className="import-note" role="note" aria-label="From the last import">
+        <Icon name="info" />
+        <div>
+          <strong>From the last import</strong> {at && <span className="muted small">{new Date(at).toLocaleString()}</span>}
+          <ul aria-label="Notes of the last import">
+            {kept.map((x) =>
+              x.notes.map((n, i) => (
+                <li key={`${x.source_id}-${i}`}>
+                  {kept.length > 1 && <code>{x.file}</code>}
+                  {kept.length > 1 && ": "}
+                  {n}
+                </li>
+              )),
+            )}
+          </ul>
+        </div>
+      </div>
+    );
+  }
   const n = importNotes(table);
   if (!n) return null;
   return (

@@ -19,7 +19,7 @@ def test_csv_becomes_an_iceberg_table(tmp_path, catalog):
     t = catalog.iceberg.load_table(("sales", "monthly"))
     assert [f.name for f in t.schema().fields] == ["id", "name", "amount"]
     assert str(t.schema().find_field("id").field_type) == "long"
-    assert str(t.schema().find_field("amount").field_type) == "double"
+    assert str(t.schema().find_field("amount").field_type) == "decimal(18, 2)"  # amounts are exact
     assert catalog.read_table("sales.monthly")["name"].tolist() == ["Ann", "Bo"]
     # push compatibility: unpartitioned, Parquet data files, no delete files (push protocol v0)
     assert t.spec().is_unpartitioned()

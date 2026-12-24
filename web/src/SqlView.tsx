@@ -318,7 +318,7 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
           </button>
         )}
         {result && showChart && result.rows.length > 0 && <Chart result={result} />}
-        {result && <DataTable caption="Query result" columns={result.columns} rows={result.rows} />}
+        {result && <DataTable caption="Query result" columns={result.columns} types={result.types} rows={result.rows} />}
       </div>
     </div>
   );

@@ -59,11 +59,14 @@ def test_a_null_inside_a_list_is_typed_too(tmp_path, catalog):
     assert any("tags" in n for n in r.notes)
 
 
-def test_a_later_file_with_real_values_for_that_column_is_reported_not_corrupted(tmp_path, catalog):
+def test_a_later_file_with_real_values_for_that_column_gives_it_their_type(tmp_path, catalog):
     catalog.import_file(write(tmp_path / "a.parquet", pd.DataFrame({"id": [1], "v": [None]})), "d.t")
     r = catalog.import_file(write(tmp_path / "b.parquet", pd.DataFrame({"id": [2], "v": [5]})), "d.t")
-    assert r.outcome == "error" and "type" in r.error  # a clear refusal, the table is untouched
-    assert catalog.read_table("d.t")["id"].tolist() == [1]
+    assert r.outcome == "updated", r.error  # the column had no value: nothing to convert, so it takes the type
+    assert any("column v of d.t had no value in any row" in n for n in r.notes)
+    t = catalog.iceberg.load_table(("d", "t"))
+    assert str(t.schema().find_field("v").field_type) == "long"
+    assert catalog.read_table("d.t")["v"].dropna().tolist() == [5]
 
 
 def test_every_table_of_a_folder_of_pandas_exports_imports(tmp_path, catalog):

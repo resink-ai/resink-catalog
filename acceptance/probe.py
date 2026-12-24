@@ -27,6 +27,7 @@ def main() -> None:
                 res = cat.query_json(f"SELECT * FROM {name}", limit=1_000_000)
                 entry["columns"] = res["columns"]
                 entry["rows"] = res["rows"]
+                entry["types"] = res.get("types")  # a decimal comes as text; its type says it is one
             out["tables"][name] = entry
         out["sources"] = [
             {k: s.get(k) for k in ("path", "target_table", "mode", "status", "error", "rows")} for s in cat.sources()
@@ -34,7 +35,12 @@ def main() -> None:
         for qname, sql in spec.get("queries", {}).items():
             try:
                 res = cat.query_json(sql, limit=100_000)
-                out["queries"][qname] = {"ok": True, "columns": res["columns"], "rows": res["rows"]}
+                out["queries"][qname] = {
+                    "ok": True,
+                    "columns": res["columns"],
+                    "types": res.get("types"),
+                    "rows": res["rows"],
+                }
             except Exception as e:  # what the user sees
                 out["queries"][qname] = {"ok": False, "error": f"{type(e).__name__}: {str(e).splitlines()[0][:300]}"}
     finally:

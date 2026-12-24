@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import type { QueryResult } from "./api";
+import { isNumberType, type QueryResult } from "./api";
 
 export type Kind = "bar" | "line" | "scatter";
 const MAX_POINTS = 2000;
@@ -49,7 +49,10 @@ const fmt = (v: number) => (Math.abs(v) >= 1e6 || (v !== 0 && Math.abs(v) < 1e-3
 
 /** Bar, line and scatter charts of a query result, drawn as SVG (no chart library). The result stays a table below. */
 export function Chart({ result }: { result: QueryResult }) {
-  const numeric = result.columns.filter((_, i) => result.rows.some((r) => num(r[i]) !== null));
+  // the types say which columns are numbers (an exact amount comes as text); without them, the values decide
+  const numeric = result.types
+    ? result.columns.filter((_, i) => isNumberType(result.types?.[i]))
+    : result.columns.filter((_, i) => result.rows.some((r) => num(r[i]) !== null));
   const [kind, setKind] = useState<Kind>("bar");
   const [x, setX] = useState(result.columns[0] ?? "");
   const [y, setY] = useState(numeric.find((c) => c !== result.columns[0]) ?? numeric[0] ?? "");
