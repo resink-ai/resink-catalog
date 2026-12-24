@@ -355,6 +355,11 @@ def api(port: int, token: str, path: str, body: dict | None = None, timeout: flo
 
 class App:
     def __init__(self, home: Path, tag: str):
+        # a previous app still exiting (Windows takes a moment after a kill) would take this launch as its second
+        # instance and only focus itself: start from a clean slate, before the clock starts
+        end = time.time() + 15
+        while ours_left() and time.time() < end:
+            time.sleep(0.25)
         self.home = home
         self.tag = tag
         self.t_ms = time.time() * 1000
