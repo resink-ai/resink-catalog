@@ -31,3 +31,9 @@
   their numbers prove it, with a note; otherwise the file waits.
 - A date column whose new file has times becomes a timestamp, every value unchanged, in either order of import.
 - MCP `list_sources` and `describe_table` give each source's `member` (a sheet, or a SQLite table).
+
+### Fixed
+
+- **Long whole numbers in CSV files keep every digit on Python 3.10.** DuckDB 1.5, which Python 3.10 gets, read a
+  column of whole numbers larger than a 64-bit integer as a double and lost digits without a word; such a column is
+  now `decimal(38,0)`, or text beyond 38 digits, as with DuckDB 2.
