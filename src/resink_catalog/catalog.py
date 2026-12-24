@@ -490,9 +490,21 @@ class Catalog:
         namespace: str | None = None,
         query_id: str | None = None,
         as_of: dict[str, int] | None = None,
+        timeout: float | None = None,
+        memory_limit: str | None = None,
     ) -> dict:
-        """`as_of` maps 'namespace.table' to a snapshot id: the query then reads that table as it was then."""
-        return run_query(self.iceberg, sql, limit=limit, namespace=namespace, query_id=query_id, as_of=as_of)
+        """`as_of` maps 'namespace.table' to a snapshot id: the query then reads that table as it was then.
+        `timeout` and `memory_limit` bound a query from an AI tool (see query.py)."""
+        return run_query(
+            self.iceberg,
+            sql,
+            limit=limit,
+            namespace=namespace,
+            query_id=query_id,
+            as_of=as_of,
+            timeout=timeout,
+            memory_limit=memory_limit,
+        )
 
     def query_csv(
         self,

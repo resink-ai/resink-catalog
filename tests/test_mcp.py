@@ -207,7 +207,7 @@ async def test_list_sources(mcp, cat, tmp_path):
     assert (s["target_table"], s["status"], s["rows"], s["question"]) == ("main.a", "imported", 1, None)
     assert data(await mcp.call_tool("list_sources", {"status": "error"})) == []
     d = data(await mcp.call_tool("describe_table", {"table": "main.a"}))
-    assert d["sources"][0]["path"] == str(f.resolve())
+    assert d["sources"][0]["path"] == "a.csv"  # a file imported alone: its name, never a path of the computer
 
 
 # ---------------------------------------------------------------------------------- the real transports

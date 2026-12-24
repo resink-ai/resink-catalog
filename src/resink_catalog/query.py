@@ -26,6 +26,20 @@ class QueryError(Exception):
     """The query was refused or failed; the message is shown to the user."""
 
 
+def timeout_text(seconds: float) -> str:
+    return (
+        f"The query was stopped after {seconds:g} seconds, the limit for questions from AI tools. "
+        "Ask for fewer rows or columns, or filter the data first."
+    )
+
+
+def memory_text(limit: str) -> str:
+    return (
+        f"The query needed more than {limit} of memory, the limit for questions from AI tools, and was stopped. "
+        "Ask for fewer rows or columns, or add them up first."
+    )
+
+
 def check_read_only(con: duckdb.DuckDBPyConnection, sql: str) -> None:
     try:
         statements = con.extract_statements(sql)
@@ -199,9 +213,12 @@ def query_arrow(
     namespace: str | None = None,
     query_id: str | None = None,
     as_of: dict[str, int] | None = None,
+    timeout: float | None = None,
+    memory_limit: str | None = None,
 ) -> pa.Table:
     """Run a read-only query; `limit` (if given) is pushed into the SQL. `namespace` is the default namespace for
-    names written without one (a leading `USE ns;` does the same)."""
+    names written without one (a leading `USE ns;` does the same). `timeout` (seconds) and `memory_limit` (DuckDB's
+    words, "2GB") bound a query from an AI tool: past them it is interrupted and refused with a plain sentence."""
     sql, namespace = _split_use(sql, namespace)
     # No file, network or extension access, whatever the SQL says: external access off, extensions neither
     # auto-installed nor auto-loaded, and the settings locked so a statement cannot switch them back on.
@@ -210,8 +227,23 @@ def query_arrow(
             "enable_external_access": False,
             "autoinstall_known_extensions": False,
             "autoload_known_extensions": False,
+            **({"memory_limit": memory_limit, "threads": 4} if memory_limit else {}),
         }
     )
+    timed_out = threading.Event()
+    timer = None
+    if timeout:
+
+        def stop() -> None:
+            timed_out.set()
+            try:
+                con.interrupt()  # stops DuckDB's work, also in the middle of a long scan or join
+            except duckdb.Error:
+                pass
+
+        timer = threading.Timer(timeout, stop)
+        timer.daemon = True
+        timer.start()
     if query_id:
         with _registry:
             if query_id in _cancelled:
@@ -223,6 +255,8 @@ def query_arrow(
     def stop_if_cancelled() -> None:
         """A cancel can land at any step, also while tables are being read (nothing runs on the connection then, so
         `interrupt` does nothing): every step asks, and the query stops at the next one."""
+        if timed_out.is_set():
+            raise QueryError(timeout_text(timeout))
         if query_id:
             with _registry:
                 if query_id in _cancelled:
@@ -260,10 +294,14 @@ def query_arrow(
             stop_if_cancelled()  # a cancel that landed between the last check and the start is still reported
             return result
         except duckdb.InterruptException as e:
-            raise QueryError("query cancelled") from e
+            raise QueryError(timeout_text(timeout) if timed_out.is_set() else "query cancelled") from e
+        except duckdb.OutOfMemoryException as e:
+            raise QueryError(memory_text(memory_limit) if memory_limit else str(e).splitlines()[0]) from e
         except duckdb.Error as e:
             raise QueryError(_explain(catalog, str(e).splitlines()[0], namespace)) from e
     finally:
+        if timer is not None:
+            timer.cancel()
         if query_id:
             with _registry:
                 _running.pop(query_id, None)
@@ -278,9 +316,12 @@ def run_query(
     namespace: str | None = None,
     query_id: str | None = None,
     as_of: dict[str, int] | None = None,
+    timeout: float | None = None,
+    memory_limit: str | None = None,
 ) -> dict[str, Any]:
     """JSON-friendly result for the HTTP API: at most `limit` rows, `truncated` says if there were more."""
-    table = query_arrow(catalog, sql, limit + 1, namespace, query_id, {k.lower(): v for k, v in (as_of or {}).items()})
+    as_of = {k.lower(): v for k, v in (as_of or {}).items()}
+    table = query_arrow(catalog, sql, limit + 1, namespace, query_id, as_of, timeout, memory_limit)
     rows = table.to_pylist()
     return {
         "columns": table.column_names,
