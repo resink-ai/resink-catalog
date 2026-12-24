@@ -2,7 +2,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { App } from "./App";
 import { FoldersView, SourceReview } from "./FoldersView";
-import { TableDetail } from "./TablesView";
+import { DetailsPanel, TableDetail } from "./TablesView";
 
 type Route = (url: string, init?: RequestInit) => unknown;
 function routes(map: Record<string, Route | unknown>) {
@@ -50,6 +50,22 @@ test("table detail shows schema, sample rows and snapshot history", async () => 
   expect(await screen.findByRole("cell", { name: "ann" })).toBeInTheDocument();
   await userEvent.click(screen.getByRole("tab", { name: "Snapshot history" }));
   expect(screen.getAllByRole("row")).toHaveLength(3); // header + two snapshots
+});
+
+test("the schema says in plain words what a column the import added holds", async () => {
+  const about = "the exact moment, in UTC, of the time in Created at; Created at keeps the clock as written in the file (the shop's own time, which gives its day). (added by the import)";
+  routes({
+    "GET /api/v1/tables/shop.orders": {
+      ...info,
+      schema: [
+        { name: "Created at", type: "timestamp", required: false, about: null },
+        { name: "Created at (UTC)", type: "timestamptz", required: false, about },
+      ],
+    },
+  });
+  render(<TableDetail name="shop.orders" />);
+  expect(await screen.findByRole("columnheader", { name: "about" })).toBeInTheDocument();
+  expect(screen.getByRole("cell", { name: about })).toBeInTheDocument();
 });
 
 test("a table that cannot be pushed says why", async () => {
@@ -284,6 +300,31 @@ test("a question without a recommendation says why, and an unchecked export can 
   await waitFor(() => expect(f.mock.calls.some((c) => String(c[0]).endsWith("/sources/9/answer"))).toBe(true));
   const call = f.mock.calls.find((c) => String(c[0]).endsWith("/sources/9/answer"))!;
   expect(JSON.parse(String(call[1]?.body))).toEqual({ choice: "recheck" });
+});
+
+test("matched columns can be checked again, and a table that no longer receives files says so", async () => {
+  const sources = [
+    { id: 9, root_id: 1, path: "/d/bank_2026-11.csv", format: "csv", target_table: "d.bank", mode: "append", status: "imported", error: null, rows: 2, column_types: {}, question: null, columns_remembered: ["Counterparty is Payee"] },
+  ];
+  const f = routes({
+    "GET /api/v1/roots": [{ id: 1, path: "/d", name: "d", last_scan: null, counts: { imported: 1 } }],
+    "GET /api/v1/sources": () => sources,
+    "POST /api/v1/sources/9/answer": () => [{ source_id: 9, path: "/d/bank_2026-11.csv", table: "d.bank", outcome: "waiting", rows: null, error: null, notes: [], question: null }],
+  });
+  const { unmount } = render(<FoldersView go={() => {}} />);
+  expect(await screen.findByText(/Columns matched for this export: Counterparty is Payee/)).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Check columns again" }));
+  await waitFor(() => expect(f.mock.calls.some((c) => String(c[0]).endsWith("/sources/9/answer"))).toBe(true));
+  const call = f.mock.calls.find((c) => String(c[0]).endsWith("/sources/9/answer"))!;
+  expect(JSON.parse(String(call[1]?.body))).toEqual({ choice: "recheck_columns" });
+  unmount();
+  const d = {
+    namespace: "d", table: "bank_2026_11", size_bytes: 10, data_files: 1, location: "file:///w", metadata_location: "m",
+    format: "Iceberg v2, PARQUET", created_ms: 0, last_updated_ms: 0, last_import: null, sources: [],
+    superseded: "no longer updated since 2026-12-23; its files now go to d.bank",
+  };
+  render(<DetailsPanel d={d} />);
+  expect(screen.getByRole("status")).toHaveTextContent("This table is no longer updated since 2026-12-23; its files now go to d.bank.");
 });
 
 test("what was changed to make a file importable is shown in the preview and after the import", async () => {

@@ -124,6 +124,8 @@ class _InterruptAt:
         return self.con.register(*a)
 
     def execute(self, *a):
+        if str(a[0]).lstrip().upper().startswith("SET "):  # a setting, not one of the profile's queries
+            return self.con.execute(*a)
         self.calls += 1
         if self.where == self.calls:
             raise duckdb.InterruptException("INTERRUPT Error: Interrupted!")

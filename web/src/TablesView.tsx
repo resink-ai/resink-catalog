@@ -141,8 +141,8 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
         {tab === "schema" && (
           <DataTable
             caption="Schema"
-            columns={["column", "type", "required"]}
-            rows={info.schema.map((f) => [f.name, f.type, f.required ? "yes" : "no"])}
+            columns={["column", "type", "required", "about"]}
+            rows={info.schema.map((f) => [f.name, f.type, f.required ? "yes" : "no", f.about ?? ""])}
           />
         )}
         {tab === "sample" && (sample ? <DataTable caption="Sample rows" columns={sample.columns} rows={sample.rows} /> : <p className="muted">Loading…</p>)}
@@ -171,6 +171,11 @@ export function DetailsPanel({ d, go }: { d: Details; go?: (to: string) => void 
   ];
   return (
     <div>
+      {d.superseded && (
+        <p className="badge warn" role="status">
+          This table is {d.superseded}.
+        </p>
+      )}
       <dl className="facts" aria-label="Details">
         {rows.map(([k, v]) => (
           <div key={k}>
