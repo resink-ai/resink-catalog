@@ -1,0 +1,11 @@
+# Clean runtime for the Linux checks: what a Debian 12 desktop has, plus a virtual display (Xvfb), a session D-Bus
+# (the single-instance plugin uses it on Linux), a small window manager (so a window close is a real WM close),
+# WebKitWebDriver (for tauri-driver) and Python with Selenium. The app itself is installed by the test, from its .deb.
+FROM debian:bookworm
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 \
+      xvfb xauth dbus dbus-x11 openbox wmctrl xdotool imagemagick webkit2gtk-driver \
+      python3 python3-selenium procps psmisc sqlite3 fonts-dejavu-core ca-certificates sudo \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -m -s /bin/bash tester \
+    && echo 'tester ALL=(root) NOPASSWD: /usr/bin/dpkg, /usr/bin/apt-get' > /etc/sudoers.d/tester

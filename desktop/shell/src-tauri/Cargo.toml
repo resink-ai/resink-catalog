@@ -1,0 +1,18 @@
+[package]
+name = "resink-catalog-desktop"
+version = "0.0.0" # the app's version comes from tauri.conf.json, set at build time from pyproject.toml
+description = "Resink Catalog desktop app: the window and the engine's lifecycle"
+license = "Apache-2.0"
+edition = "2021"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-single-instance = "2"
+
+[profile.release]
+strip = true
+opt-level = "s"

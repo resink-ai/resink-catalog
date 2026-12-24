@@ -1,0 +1,93 @@
+# Resink Catalog desktop app
+
+The Local Catalog as one desktop app: one installer, one icon, no service to manage. The window is a small
+[Tauri v2](https://v2.tauri.app/) app (Rust) that shows the existing web UI (`web/`) in the system's own webview. The
+catalog itself is the existing Python engine (`resink-catalog serve`), packaged by PyInstaller as a folder inside the
+app.
+
+## Platforms
+
+| System | Chip | Installer |
+| --- | --- | --- |
+| macOS 11 or later | Apple chips (arm64) | `.dmg` |
+| Windows 10 / 11 | x64 | NSIS `-setup.exe`, installed for the current user |
+| Linux (Debian 12, Ubuntu 22.04 or later) | x64 | `.deb` |
+
+**Intel Macs are not supported.** The engine is built from `uv.lock` with wheels only, and one of its libraries
+(cryptography, needed by `mcp`) has no wheel for macOS on Intel at the locked version. Supporting Intel Macs would mean
+compiling it from source, which broke the engine in an earlier test (two OpenSSL copies). Intel Mac users can install
+the command line (`pip install resink-catalog`).
+
+The builds are **unsigned**. macOS and Windows warn before opening an unsigned app downloaded from the internet. No
+build is published: CI keeps them 3 days as workflow artifacts, for testing.
+
+## How it works
+
+1. The app starts the engine: `<engine> serve --port 0 --no-browser`, with its stdin a pipe that the app holds open.
+2. The engine prints `resink-catalog <version> listening on http://127.0.0.1:<port>/#token=<token>` as its first line.
+   The app reads the port and the access token from it and never writes that line anywhere.
+3. When `/healthz` answers, the app opens the UI window on `http://127.0.0.1:<port>/`. The URL has no token: the
+   window's initialization script, held in memory only, puts the token into `sessionStorage` for exactly that origin,
+   where the web UI looks for it (`web/src/token.ts`). A token in the URL would end up in the webview's disk cache.
+4. Quitting the app closes the engine's stdin; the engine stops gracefully (and releases the catalog lock), and is
+   killed if it has not stopped after 6 seconds. If the app itself is killed, the pipe closes too and the engine stops
+   on its own.
+
+Other things the app does:
+
+- **Single instance.** Opening the app a second time focuses the first window; there is only ever one engine.
+- **The same catalog as the command line.** The app uses the default catalog folder (`~/.resink-catalog`, or
+  `RESINK_CATALOG_HOME`), so `resink-catalog` commands and MCP clients see the same tables.
+- **MCP.** The engine inside the app is also the MCP server: for Claude Code,
+  `claude mcp add resink-catalog -- "<engine>" mcp`, where `<engine>` is the path below.
+- **Logs.** `desktop.log` (start-up timings and lifecycle, never a URL or the token) and `engine.log` (the engine's
+  output after its first line), in the app's log folder: `~/Library/Logs/ai.resink.catalog` (macOS),
+  `%LOCALAPPDATA%\ai.resink.catalog\logs` (Windows), `~/.local/share/ai.resink.catalog/logs` (Linux).
+
+Where the engine is installed:
+
+| System | Engine |
+| --- | --- |
+| macOS | `/Applications/Resink Catalog.app/Contents/Resources/engine/resink-catalog-engine` |
+| Windows | `%LOCALAPPDATA%\Resink Catalog\engine\resink-catalog-engine.exe` |
+| Linux | `/usr/lib/Resink Catalog/engine/resink-catalog-engine` |
+
+## Layout
+
+```
+desktop/
+  engine/build.sh          the engine folder: product wheel + uv.lock libraries (wheels only) -> PyInstaller
+  engine/build-tools.txt   the PyInstaller version
+  engine/entry.py          the engine's entry point: the CLI, plus "stop when stdin closes" and a self-check
+  shell/                   the Tauri app (Rust in src-tauri/, the start page in ui/)
+  build-app.sh             the app around an engine folder: .deb, .app + .dmg, or NSIS
+  linux/                   Docker build and test environment for Linux (also used by CI)
+  ci/install-mac.sh        installs a .dmg as a user does (drag to /Applications)
+  tests/checks.py          the checks: install, start, import, MCP, quit, killed app or engine, upgrade, token, sizes
+```
+
+## Build
+
+Needs Node 24, uv, Rust (stable) and the
+[Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) of your system.
+
+```sh
+desktop/engine/build.sh /tmp/engine-out                         # the engine folder, then its self-check
+desktop/build-app.sh /tmp/engine-out app,dmg /tmp/app-out       # macOS; nsis on Windows (Git Bash), deb on Linux
+```
+
+On Linux everything runs in Docker instead (no Rust or WebKitGTK on the machine):
+
+```sh
+desktop/linux/run.sh            # build in Debian 12, then install the .deb in a clean Debian 12 desktop and check
+desktop/linux/run.sh clean      # remove this script's containers, images and volumes (resink-desktop-*)
+```
+
+## Checks
+
+`.github/workflows/desktop.yml` builds and checks the app on all three systems when `desktop/`, the engine's
+dependencies (`uv.lock`, `pyproject.toml`) or the server start code change, and by hand (workflow_dispatch). It has
+read-only permissions, uses no secrets, and every job and step has a timeout. Apple chip runners are sometimes
+scarce; a job that is not picked up is rerun at most twice.
+
+`desktop/tests/checks.py` never touches your own catalog: every run uses a fresh `RESINK_CATALOG_HOME`.
