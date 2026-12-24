@@ -314,37 +314,31 @@ def _scan_sheet(r: _Reader, s: SheetScan, empty_strings: set[int]) -> None:
     areas = [x for x in (range_of(t.ref) for t in s.tables) if x]
     first_table_row = min((a[0] for a in areas), default=None)
     outside: dict[int, int] = {}  # row -> filled cells outside the tables
-    state = {
-        "row": 0,
-        "row_filled": 0,
-        "cell": None,
-        "value": False,
-        "formula": False,
-        "text": [],
-        "in_v": False,
-        "in_t": False,
-        "t": "",
-    }
-    seen_rows = [0]
+    # the state of the parse, in local variables: millions of cells go through these handlers
+    row = row_filled = seen_row = 0
+    cell: str | None = None
+    value = formula = in_v = in_t = False
+    written: list[str] = []
+    cell_type = ""
 
     def start(tag, attrs):
+        nonlocal row, row_filled, seen_row, cell, value, formula, in_v, in_t, written, cell_type
         t = _local(tag)
-        if t == "row":
-            state["row"] = int(attrs.get("r", seen_rows[0] + 1))
-            seen_rows[0] = state["row"]
-            state["row_filled"] = 0
-            if attrs.get("hidden") in ("1", "true"):
-                s.hidden_rows.append(state["row"])
-        elif t == "c":
-            state.update(cell=attrs.get("r"), value=False, formula=False, text=[], t=attrs.get("t", "n"))
-        elif t == "f":
-            state["formula"] = True
+        if t == "c":
+            cell, value, formula, written, cell_type = attrs.get("r"), False, False, [], attrs.get("t", "n")
         elif t == "v":
-            state["in_v"], state["value"] = True, True  # a <v>, even empty (`=IF(A2="","",A2)`), is a saved result
+            in_v = value = True  # a <v>, even empty (`=IF(A2="","",A2)`), is a saved result
+        elif t == "row":
+            row = seen_row = int(attrs.get("r", seen_row + 1))
+            row_filled = 0
+            if attrs.get("hidden") in ("1", "true"):
+                s.hidden_rows.append(row)
+        elif t == "f":
+            formula = True
         elif t == "is":
-            state["value"] = True
+            value = True
         elif t == "t":
-            state["in_t"] = True
+            in_t = True
         elif t == "mergeCell":
             s.merged.append(attrs.get("ref", ""))
         elif t == "dimension":
@@ -353,37 +347,39 @@ def _scan_sheet(r: _Reader, s: SheetScan, empty_strings: set[int]) -> None:
             s.hidden_cols.append((int(attrs.get("min", 0)), int(attrs.get("max", 0))))
 
     def text(data):
-        if state["in_v"] or state["in_t"]:
-            state["text"].append(data)
+        if in_v or in_t:
+            written.append(data)
 
     def end(tag):
+        nonlocal row_filled, in_v, in_t
         t = _local(tag)
         if t == "v":
-            state["in_v"] = False
-        elif t == "t":
-            state["in_t"] = False
+            in_v = False
         elif t == "c":
-            ref = state["cell"]
-            if state["formula"] and not state["value"]:
+            ref = cell
+            if formula and not value:
                 s.no_result.append(ref or "?")
-            written = "".join(state["text"])
-            filled = state["value"] and written != ""
-            if filled and state["t"] == "s" and written.strip().isdigit():
-                filled = int(written) not in empty_strings
+            content = "".join(written)
+            filled = value and content != ""
+            if filled and cell_type == "s" and content.strip().isdigit():
+                filled = int(content) not in empty_strings
             if filled:
                 s.cells += 1
-                state["row_filled"] += 1
-                s.widest_row = max(s.widest_row, state["row_filled"])
-                if state["t"] not in ("s", "inlineStr", "str"):
+                row_filled += 1
+                if row_filled > s.widest_row:
+                    s.widest_row = row_filled
+                if cell_type not in ("s", "inlineStr", "str"):
                     s.text_only = False
                 if len(s.first_cells) <= COVER_CELLS:
                     at = cell_at(ref) if ref else None
-                    s.first_cells.append(at[:2] if at else (state["row"], 0))
+                    s.first_cells.append(at[:2] if at else (row, 0))
                 if areas:
                     at = cell_at(ref) if ref else None
                     if at is None or not any(a[0] <= at[0] <= a[2] and a[1] <= at[1] <= a[3] for a in areas):
-                        outside[state["row"]] = outside.get(state["row"], 0) + 1
-        elif t == "row" and state["row_filled"]:
+                        outside[row] = outside.get(row, 0) + 1
+        elif t == "t":
+            in_t = False
+        elif t == "row" and row_filled:
             s.rows += 1
 
     r.parse(s.part, start=start, end=end, text=text)
