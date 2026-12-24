@@ -214,6 +214,7 @@ async function call<T>(method: string, path: string, body?: unknown, signal?: Ab
 const enc = encodeURIComponent;
 
 export const api = {
+  info: () => call<{ name: string; version: string }>("GET", "/api/v1/info"),
   tables: () => call<TableSummary[]>("GET", "/api/v1/tables"),
   cloud: () => call<CloudStatus>("GET", "/api/v1/cloud"),
   cloudLogin: (workspace?: string) => call<CloudStatus["login"]>("POST", "/api/v1/cloud/login", workspace ? { workspace } : undefined),
@@ -239,6 +240,8 @@ export const api = {
   removeNote: (id: number) => call<unknown>("DELETE", `/api/v1/notes/${id}`),
   roots: () => call<Root[]>("GET", "/api/v1/roots"),
   sources: () => call<Source[]>("GET", "/api/v1/sources"),
+  /** The files that wait for an answer before they import. */
+  questions: () => call<Source[]>("GET", "/api/v1/questions"),
   addFolder: (path: string) => call<Source[]>("POST", "/api/v1/roots", { path }),
   preview: (id: number) => call<Preview>("GET", `/api/v1/sources/${id}/preview`),
   setTypes: (id: number, column_types: Record<string, string>) =>

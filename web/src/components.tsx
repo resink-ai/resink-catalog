@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { formatCell } from "./api";
+import { Icon, type IconName } from "./icons";
 
 export function DataTable({ columns, rows, caption }: { columns: string[]; rows: unknown[][]; caption?: string }) {
   if (columns.length === 0) return <p className="muted">No columns.</p>;
@@ -41,8 +42,17 @@ export function ErrorNote({ error }: { error: string | null }) {
   ) : null;
 }
 
-export function Badge({ tone, children }: { tone: "ok" | "warn" | "bad" | "info"; children: ReactNode }) {
-  return <span className={`badge ${tone}`}>{children}</span>;
+const TONE_ICON: Partial<Record<string, IconName>> = { ok: "check", warn: "warn", bad: "xcircle" };
+
+/** A state as a word with its icon: amber and red are never the only sign of a problem, green never the only sign that all is well. */
+export function Badge({ tone, children }: { tone: "ok" | "warn" | "bad" | "info" | "plain"; children: ReactNode }) {
+  const icon = TONE_ICON[tone];
+  return (
+    <span className={`badge ${tone}`}>
+      {icon && <Icon name={icon} />}
+      {children}
+    </span>
+  );
 }
 
 export const statusTone = (s: string): "ok" | "warn" | "bad" | "info" =>

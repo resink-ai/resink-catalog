@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api, changedTypes, TYPE_NAMES, type ImportResult, type Preview, type Question, type Root, type Source } from "./api";
 import { Badge, DataTable, ErrorNote, statusTone } from "./components";
 import { fileName, plural } from "./format";
+import { dataChanged } from "./Health";
 
 /** `?source=ID` (from a link on Home) marks that file and scrolls to it. */
 export function FoldersView({ go, search = "" }: { go: (to: string) => void; search?: string }) {
@@ -19,6 +20,7 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
       const [r, s] = await Promise.all([api.roots(), api.sources()]);
       setRoots(r);
       setSources(s);
+      dataChanged();
     } catch (e) {
       setError((e as Error).message);
     }
@@ -276,13 +278,17 @@ export function SourceReview({ source, onDone }: { source: Source; onDone: (r: I
       setBusy(false);
     }
   };
+  // Import waits until the preview has been read again: the server reads one file at a time.
   const refreshPreview = async (next: Record<string, string>) => {
     setTypes(next);
+    setBusy(true);
     try {
       await api.setTypes(source.id, changedTypes(preview.columns.map((c) => ({ ...c, type: next[c.name] ?? c.type }))));
       setPreview(await api.preview(source.id));
     } catch (e) {
       setError((e as Error).message);
+    } finally {
+      setBusy(false);
     }
   };
 

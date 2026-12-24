@@ -209,7 +209,7 @@ export function AuthorBadge({ author }: { author: Author }) {
       <span aria-label="written by ai">ai</span>
     </Badge>
   ) : (
-    <Badge tone="ok">
+    <Badge tone="plain">
       <span aria-label="written by you">you</span>
     </Badge>
   );
