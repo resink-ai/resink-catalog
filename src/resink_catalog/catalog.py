@@ -1141,17 +1141,35 @@ class Catalog:
         fday = None if (tkey or fkey) else _day_column(data.schema)
         compared = (tkey is not None and tkey == fkey) or (day is not None and day == fday)
 
+        by_day: list = []
+
+        def grouped() -> list:  # the rows of the table and of the file by day, once
+            if not by_day:
+                by_day.extend([cm.ByDay(others, day), cm.ByDay(mine, day)])
+            return by_day
+
         def evidence(old: str, nw: str) -> cm.Evidence:
             if not compared or not _same_type(tschema.field(old).type, data.schema.field(nw).type):
                 return cm.Evidence()
             if tkey is not None:
                 return cm.compare_by_key(others, mine, tkey, old, nw)
-            return cm.compare_by_day(others, mine, day, old, nw)
+            return cm.compare_by_day(grouped()[0], grouped()[1], day, old, nw)
 
         mapping: dict[str, str] = {}  # file column -> table column
         why: dict[str, str] = {}
         contradicted: list[str] = []
+        unit = "day" if day else "record"
         for nw in list(new):  # remembered for the export: proven or answered earlier
+            here = decisions.answers.get(("rename_here", nw))
+            if here and here in gone and here not in fcols:
+                # answered by a person for this file, after seeing the question: it holds for this file, also where
+                # shared records differ (a status that changed); the rules for repeated records then decide
+                ev = evidence(here, nw)
+                mapping[nw], why[nw] = here, "as you answered for this file"
+                if ev.disagree:
+                    differ = f"1 shared {unit} differs" if ev.disagree == 1 else f"{ev.disagree} shared {unit}s differ"
+                    why[nw] += f"; {differ}, for example {ev.example}"
+                continue
             old = decisions.answers.get(("rename", nw))
             said = "as answered for this export"
             if old is None:
@@ -1166,15 +1184,16 @@ class Catalog:
                 continue
             ev = evidence(old, nw)
             if ev.disagree:
-                contradicted.append(f"{nw} is not {old} on every shared record ({ev.example})")
+                contradicted.append(f"{nw} is not {old} on every shared {unit} (for example {ev.example})")
                 continue
             mapping[nw], why[nw] = old, said
         free_gone = [g for g in gone if g not in mapping.values()]
         free_new = [n for n in new if n not in mapping and n not in why]
-        proven = cm.one_to_one({(g, n): evidence(g, n) for g in free_gone for n in free_new})
+        pair_evidence = {(g, n): evidence(g, n) for g in free_gone for n in free_new}
+        proven = cm.one_to_one(pair_evidence)
         if proven and day is not None:  # rows without a key: the whole days must agree with the mapping applied
             cols = [c for c in tcols if c in fcols or c in proven.values()]
-            if not cm.whole_days_equal(others, mine, day, {**mapping, **proven}, cols):
+            if not cm.whole_days_equal(*grouped(), day, {**mapping, **proven}, cols):
                 proven = {}
         for nw, old in proven.items():
             ev = evidence(old, nw)
@@ -1187,7 +1206,18 @@ class Catalog:
         free_new = [n for n in new if n not in mapping and n not in why]
         if contradicted or (free_gone and free_new):
             raise NeedsAnswer(
-                _columns_question(name, target, free_gone, free_new, tschema, data.schema, tcols, fcols, contradicted)
+                _columns_question(
+                    name,
+                    target,
+                    free_gone,
+                    free_new,
+                    tschema,
+                    data.schema,
+                    tcols,
+                    fcols,
+                    contradicted,
+                    {p: ev.example for p, ev in pair_evidence.items() if ev.disagree},
+                )
             )
         key_gone = [c for c in free_gone if c in (tkey, day)]
         if key_gone and decisions.answers.get(("columns", "")) != "empty":
@@ -1215,8 +1245,10 @@ class Catalog:
         its own" moves this file out of the export."""
         scope = _scope(src["path"], src["member"])
         if choice == "rename":
+            here = _file_scope(src["path"], src["member"], file_hash(Path(src["path"])))
             for old, new in q["pairs"]:
                 self._store_answer(scope, "rename", new, old, src["id"])
+                self._store_answer(here, "rename_here", new, old, src["id"])  # holds for this file as it is
         elif choice == "different":
             for new in q["new"]:
                 self._store_answer(scope, "rename", new, "", src["id"])
@@ -1238,6 +1270,12 @@ class Catalog:
             gone = conn.execute(
                 "DELETE FROM answers WHERE scope = ? AND kind IN ('rename', 'rename_proven')", (scope,)
             ).rowcount
+            for s in self._scope_sources(src) + [src]:  # and what was answered for each file of the export
+                prefix = f"file:{s['path']}::{s['member']}@"
+                conn.execute(
+                    "DELETE FROM answers WHERE kind = 'rename_here' AND substr(scope, 1, ?) = ?",
+                    (len(prefix), prefix),
+                )
         if not gone:
             raise ImportErrorForUser(f"no renamed or added column is remembered for the export of {_label(src)}")
         why = "read again: its columns are matched with the table's again, as you asked"
@@ -2176,13 +2214,18 @@ def _same_type(a: pa.DataType, b: pa.DataType) -> bool:
     return type_name(a) == type_name(b)
 
 
-def _columns_question(name, target, gone, new, tschema, fschema, tcols, fcols, contradicted) -> dict:
+def _columns_question(name, target, gone, new, tschema, fschema, tcols, fcols, contradicted, differ=None) -> dict:
     types = {("old", g): type_name(tschema.field(g).type) for g in gone} | {
         ("new", n): type_name(fschema.field(n).type) for n in new
     }
     positions = {("old", g): tcols.index(g) for g in gone} | {("new", n): fcols.index(n) for n in new}
     pairs = cm.hinted_pairs(gone, new, types, positions)
-    lines = [f"{n} is {g} renamed ({', '.join(why)})" for g, n, why in pairs]
+    differ = differ or {}
+    lines = [
+        f"{n} is {g} renamed ({', '.join(why)})"
+        + (f"; but they differ on a shared record: {differ[(g, n)]}" if (g, n) in differ else "")
+        for g, n, why in pairs
+    ]
     text = (
         f"{name} has columns that {target} does not have ({', '.join(new)})"
         + (f", and lacks some it has ({', '.join(gone)}). " if gone else ". ")

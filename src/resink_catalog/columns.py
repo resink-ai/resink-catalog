@@ -109,18 +109,35 @@ def compare_by_key(old_rows: list[dict], new_rows: list[dict], key: str, old: st
     return ev
 
 
-def days_with_rows(old_rows: list[dict], new_rows: list[dict], day: str) -> list:
-    have_old = {r.get(day) for r in old_rows if r.get(day) is not None}
-    return sorted(have_old & {r.get(day) for r in new_rows if r.get(day) is not None}, key=str)
+class ByDay:
+    """Rows grouped by their day once, so that comparing several column pairs day by day does not go through all
+    rows again for every day and every pair."""
+
+    def __init__(self, rows: list[dict], day: str):
+        self.rows: dict = defaultdict(list)
+        for r in rows:
+            if r.get(day) is not None:
+                self.rows[r.get(day)].append(r)
+
+    def shared(self, other: ByDay) -> list:
+        return sorted(self.rows.keys() & other.rows.keys(), key=str)
 
 
-def compare_by_day(old_rows: list[dict], new_rows: list[dict], day: str, old: str, new: str) -> Evidence:
+def _grouped(rows, day: str) -> ByDay:
+    return rows if isinstance(rows, ByDay) else ByDay(rows, day)
+
+
+def days_with_rows(old_rows, new_rows, day: str) -> list:
+    return _grouped(old_rows, day).shared(_grouped(new_rows, day))
+
+
+def compare_by_day(old_rows, new_rows, day: str, old: str, new: str) -> Evidence:
     """Rows without a key: on every day both have rows, the old column's values (with their counts) equal the new
-    one's."""
+    one's. The rows may be given grouped by day already (`ByDay`)."""
+    a_by, b_by = _grouped(old_rows, day), _grouped(new_rows, day)
     ev = Evidence()
-    for d in days_with_rows(old_rows, new_rows, day):
-        a = [r for r in old_rows if r.get(day) == d]
-        b = [r for r in new_rows if r.get(day) == d]
+    for d in a_by.shared(b_by):
+        a, b = a_by.rows[d], b_by.rows[d]
         if _bag(a, old) != _bag(b, new):
             ev.disagree += 1
             ev.example = ev.example or f"{day} {d}"
@@ -132,12 +149,13 @@ def compare_by_day(old_rows: list[dict], new_rows: list[dict], day: str, old: st
     return ev
 
 
-def whole_days_equal(old_rows: list[dict], new_rows: list[dict], day: str, mapping: dict[str, str], cols) -> bool:
+def whole_days_equal(old_rows, new_rows, day: str, mapping: dict[str, str], cols) -> bool:
     """With the mapping applied ({new: old}), every overlapping day's rows and their counts are equal."""
     back = {o: n for n, o in mapping.items()}
-    for d in days_with_rows(old_rows, new_rows, day):
-        a = Counter(tuple(repr(r.get(c)) for c in cols) for r in old_rows if r.get(day) == d)
-        b = Counter(tuple(repr(r.get(back.get(c, c))) for c in cols) for r in new_rows if r.get(day) == d)
+    a_by, b_by = _grouped(old_rows, day), _grouped(new_rows, day)
+    for d in a_by.shared(b_by):
+        a = Counter(tuple(repr(r.get(c)) for c in cols) for r in a_by.rows[d])
+        b = Counter(tuple(repr(r.get(back.get(c, c))) for c in cols) for r in b_by.rows[d])
         if a != b:
             return False
     return True

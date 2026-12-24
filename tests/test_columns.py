@@ -331,3 +331,80 @@ def test_old_separate_tables_can_stay_separate(catalog, tmp_path):
     assert catalog.questions() == [] and all(t["superseded"] is None for t in catalog.list_tables())
     catalog.add_folder(d)
     assert catalog.questions() == []
+
+
+# ------------------------------------------------------------------ a rename answered although a shared value changed
+
+STATUS_OLD = "Name,Status,Total\n"
+STATUS_NEW = "Name,Fulfilment,Total\n"
+SEPT = ["#1003,pending,30.0", "#1004,fulfilled,40.0", "#1005,fulfilled,50.0"]
+OCT = ["#1003,fulfilled,30.0", "#1004,fulfilled,40.0", "#1005,fulfilled,50.0", "#1006,pending,60.0"]
+
+
+def status_export(tmp_path):
+    d = tmp_path / "shop"
+    d.mkdir()
+    put(d, "orders_2026-08.csv", STATUS_OLD, "#1001,fulfilled,10.0", "#1002,fulfilled,20.0")
+    put(d, "orders_2026-09.csv", STATUS_OLD, *SEPT)
+    return d
+
+
+def answer_all(cat, choice, limit=5):
+    """Answer every waiting question; fails when a question keeps coming back."""
+    asked = []
+    while qs := cat.questions():
+        assert len(asked) < limit, f"asked again and again: {asked}"
+        asked.append(qs[0]["question"]["kind"])
+        cat.answer(
+            qs[0]["id"], choice if qs[0]["question"]["kind"] == "columns" else qs[0]["question"]["choices"][0]["id"]
+        )
+    return asked
+
+
+def test_a_rename_answered_for_a_file_holds_although_a_shared_value_changed(catalog, tmp_path):
+    d = status_export(tmp_path)
+    load(catalog, d)
+    put(d, "orders_2026-10.csv", STATUS_NEW, *OCT)
+    r = load(catalog, d)["orders_2026-10.csv"]
+    assert r.outcome == "waiting" and "Name #1003" in " ".join(r.question["examples"])  # the differing example
+    [res] = catalog.answer(r.source_id, "rename")
+    assert catalog.questions() == [] and res.outcome == "updated"  # not asked again
+    notes = " ".join(res.notes)
+    assert "as you answered for this file" in notes and "1 shared record differs" in notes and "#1003" in notes
+    assert q(catalog, "SELECT Status FROM shop.orders WHERE Name = '#1006'") == [["pending"]]
+    # a later file of the export whose shared records differ asks again, once
+    put(d, "orders_2026-11.csv", STATUS_NEW, "#1006,fulfilled,60.0", "#1007,pending,70.0")
+    r = load(catalog, d)["orders_2026-11.csv"]
+    assert r.outcome == "waiting" and "does not hold here" in r.question["text"] and "#1006" in r.question["text"]
+    assert answer_all(catalog, "rename") == ["columns"]
+
+
+@pytest.mark.parametrize("choice", ["rename", "different", "own_table"])
+def test_every_choice_ends_the_waiting_when_a_remembered_rename_is_contradicted(catalog, tmp_path, choice):
+    d = status_export(tmp_path)
+    load(catalog, d)
+    put(d, "orders_2026-10.csv", STATUS_NEW, *OCT)
+    load(catalog, d)
+    assert answer_all(catalog, "rename") == ["columns"]
+    put(d, "orders_2026-11.csv", STATUS_NEW, "#1006,fulfilled,60.0", "#1007,pending,70.0")
+    assert load(catalog, d)["orders_2026-11.csv"].outcome == "waiting"
+    assert answer_all(catalog, choice) == ["columns"]
+
+
+def test_a_rename_answered_by_day_holds_although_a_pending_row_changed(catalog, tmp_path):
+    d = bank(tmp_path)
+    load(catalog, d)
+    put(
+        d,
+        "bank_2026-11.csv",
+        RENAMED,
+        "2026-10-05;Stripe;531",
+        "2026-10-20;Rent;-850",
+        "2026-10-21;PENDING Shop;12",
+        "2026-11-02;Stripe;610",
+    )
+    r = load(catalog, d)["bank_2026-11.csv"]
+    assert r.outcome == "waiting"
+    asked = answer_all(catalog, "rename")
+    assert asked[0] == "columns" and asked.count("columns") == 1
+    assert q(catalog, "SELECT count(*) FROM bank.bank WHERE _source_file = 'bank_2026-11.csv'")[0][0] >= 1
