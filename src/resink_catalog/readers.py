@@ -23,7 +23,6 @@ CSV_SUFFIXES = {".csv", ".tsv", ".txt"}
 PARQUET_SUFFIXES = {".parquet"}
 SQLITE_SUFFIXES = {".sqlite", ".sqlite3", ".db", ".db3"}
 SQLITE_MAGIC = b"SQLite format 3\x00"
-THOUSANDS = re.compile(r"^-?\d{1,3}(,\d{3})+(\.\d+)?$")
 GENERATED = re.compile(r"^column\d+$")
 
 
@@ -54,6 +53,7 @@ class Decisions:
     siblings: Callable[[], list[Path]] = lambda: []
     ask: bool = True
     used: dict = dc_field(default_factory=dict)  # filled while reading: {column: how its date order was decided}
+    text_columns: dict = dc_field(default_factory=dict)  # {column: table} text columns of the table it goes into
 
 
 def is_sqlite_file(path: Path) -> bool:
@@ -258,7 +258,7 @@ def read_csv_notes(
         # The sniffer gave up (for example rows with different numbers of fields) and read each line as one value.
         raise ReadError("could not detect the delimiter; check that every row has the same number of fields")
     table = _drop_empty_generated_columns(table)
-    table = _fix_thousands(table)
+    table = _numbers(table, path, notes, decisions)
     table = _empty_quoted_cells(table, notes)
     names = _clean_names(table.schema.names)
     return table.rename_columns(names), notes
@@ -721,16 +721,247 @@ def _drop_empty_generated_columns(table: pa.Table) -> pa.Table:
     return table.select(keep) if len(keep) != table.num_columns else table
 
 
-def _fix_thousands(table: pa.Table) -> pa.Table:
-    """'1,234.50' arrives as text because of the comma. Make it a number when every value looks like one."""
-    for i, field in enumerate(table.schema):
-        if not pa.types.is_string(field.type):
+# ------------------------------------------------------------------ numbers written for people
+
+CURRENCY = r"US\$|[$€£¥]|USD|EUR|GBP|CHF|CAD|AUD|NZD|JPY|SEK|NOK|DKK|PLN|CZK"
+PEOPLE_NUMBER = re.compile(
+    rf"^(?P<open>\()?\s*(?P<sign>[-+−])?\s*(?P<cur>{CURRENCY})?\s*(?P<sign2>[-+−])?\s*"
+    rf"(?P<body>\d(?:[\d.,' \u00a0\u202f]*\d)?)\s*(?P<cur2>{CURRENCY})?\s*(?P<trail>-)?\s*(?P<close>\))?$"
+)
+GROUPS = (",", ".", "'", " ", "\u00a0", "\u202f")
+IDENTIFIER_NAME = re.compile(
+    r"(^|[ _-])(id|code|sku|ean|upc|gtin|isbn|iban|bic|zip|postcode|postal|plz|phone|tel|telephone|mobile|fax|ref|"
+    r"reference)([ _-]|$)|(^|[ _-])(number|no\.?|nr|#)$",
+    re.IGNORECASE,
+)
+DECIMAL_MARKS = {"point": ".", "comma": ","}
+
+
+@dataclass
+class _Amount:
+    text: str
+    readings: dict  # decimal mark -> (thousands separator or "", Decimal)
+    currency: str | None
+    negative_style: str | None  # "brackets", "sign" or None
+    formatted: bool  # something DuckDB does not read: a currency, brackets, a separator, a trailing minus
+
+
+def _readings(body: str) -> dict:
+    out = {}
+    for mark in (".", ","):
+        whole, frac = body, ""
+        if mark in body and body.rfind(mark) == max(body.rfind(c) for c in (".", ",", "'", " ", "\u00a0", "\u202f")):
+            whole, frac = body[: body.rfind(mark)], body[body.rfind(mark) + 1 :]
+            if not frac.isdigit():
+                continue
+        seps = {c for c in whole if not c.isdigit()}
+        if not seps:
+            group = ""
+        elif (
+            len(seps) == 1
+            and (g := next(iter(seps))) != mark
+            and re.fullmatch(rf"\d{{1,3}}({re.escape(g)}\d{{3}})+", whole)
+        ):
+            group = g
+        else:
             continue
-        values = [v for v in table.column(i).to_pylist() if v not in (None, "")]
-        if values and all(THOUSANDS.match(v) for v in values):
-            cleaned = [None if v in (None, "") else v.replace(",", "") for v in table.column(i).to_pylist()]
-            numbers = pa.array(cleaned, pa.string()).cast(pa.float64())
-            table = table.set_column(i, field.name, numbers)
+        out[mark] = (group, decimal.Decimal(whole.replace(group, "") + ("." + frac if frac else "")))
+    return out
+
+
+def _amount(v: str) -> _Amount | None:
+    m = PEOPLE_NUMBER.match(v.strip())
+    if not m or bool(m.group("open")) != bool(m.group("close")):
+        return None
+    if m.group("cur") and m.group("cur2"):
+        return None
+    signs = [x for x in (m.group("sign"), m.group("sign2"), m.group("trail")) if x]
+    if len(signs) > 1 or (signs and m.group("open")):
+        return None
+    readings = _readings(m.group("body"))
+    if not readings:
+        return None
+    negative = bool(m.group("open")) or any(x in ("-", "−") for x in signs)
+    if negative:
+        readings = {k: (g, -n) for k, (g, n) in readings.items()}
+    body = m.group("body")
+    return _Amount(
+        text=v.strip(),
+        readings=readings,
+        currency=m.group("cur") or m.group("cur2"),
+        negative_style="brackets" if m.group("open") else "sign" if negative else None,
+        formatted=bool(
+            m.group("cur")
+            or m.group("cur2")
+            or m.group("open")
+            or m.group("trail")
+            or re.search(r"[,' \u00a0\u202f]", body)
+            or "−" in signs
+        ),
+    )
+
+
+def _identifier(name: str, values: list[str]) -> bool:
+    """Codes are never numbers: an id-like column name, a leading zero (`00412`), a phone number (`+44 20 ...`)."""
+    if IDENTIFIER_NAME.search(name):
+        return True
+    for v in values:
+        digits = re.match(r"^[(\s$€£¥A-Z]*([-+−]?)\s*(\d+)", v.strip())
+        if v.strip().startswith("+") and sum(c.isdigit() for c in v) >= 7:
+            return True
+        if (
+            digits
+            and len(digits.group(2)) > 1
+            and digits.group(2).startswith("0")
+            and not re.match(r"^0[.,]\d", v.strip().lstrip("($€£¥-−+ "))
+        ):
+            return True
+    return False
+
+
+def _marks(amounts: list[_Amount]) -> set[str]:
+    """The decimal marks every value can be read with, one thousands separator for the whole column."""
+    marks = set.intersection(*(set(a.readings) for a in amounts))
+    return {mark for mark in marks if len({a.readings[mark][0] for a in amounts if a.readings[mark][0]}) <= 1}
+
+
+def _column_marks(table: pa.Table) -> dict[str, set[str]]:
+    """For each text column whose every value is a number written for people: the decimal marks it can be read with."""
+    out = {}
+    for f in table.schema:
+        if not pa.types.is_string(f.type):
+            continue
+        values = [v for v in table.column(f.name).to_pylist() if v not in (None, "")]
+        amounts = [_amount(v) for v in values]
+        if values and all(amounts) and any(a.formatted for a in amounts) and not _identifier(f.name, values):
+            out[f.name] = _marks(amounts)
+    return out
+
+
+def raw_number_marks(path: Path) -> dict[str, set[str]]:
+    """The decimal marks of the number columns of another file of the export, to settle `1,234` in this one."""
+    try:
+        text = _decode(path.read_bytes())
+    except OSError:
+        return {}
+    with tempfile.TemporaryDirectory() as tmp:
+        utf8 = Path(tmp) / "data.csv"
+        utf8.write_text(text, encoding="utf-8", newline="")
+        try:
+            return _column_marks(_duck_csv(utf8, sample_size=-1, all_varchar=True))
+        except duckdb.Error:
+            return {}
+
+
+def _mark_question(name: str, values: list[str]) -> dict:
+    v = next((x for x in values if re.search(r"\d[.,]\d{3}(?!\d)", x)), values[0])
+    point, comma = (_amount(v).readings.get(m) for m in (".", ","))
+    say = lambda r: "not a number" if r is None else f"{r[1]:,}".replace(",", " ")  # noqa: E731
+    return {
+        "kind": "decimal_mark",
+        "column": name,
+        "text": f"Column {name}: every value can be read with a decimal point or a decimal comma, so {v} is "
+        f"{say(point)} or {say(comma)}. Which is it?",
+        "examples": values[:3],
+        "choices": [
+            {"id": "point", "label": f"decimal point: {v} is {say(point)}"},
+            {"id": "comma", "label": f"decimal comma: {v} is {say(comma)}"},
+            {"id": "text", "label": "keep the column as text"},
+        ],
+        "recommended": None,
+        "why": "nothing in the file or the other files of its export shows which; the computer's language settings "
+        "are not proof",
+    }
+
+
+def _numbers(table: pa.Table, path: Path, notes: list[str], decisions: Decisions) -> pa.Table:
+    """Text columns of numbers written for people: currency signs (`$1,234.50`, `12,00 €`), brackets or a trailing
+    minus for negatives, thousands separators, a decimal comma. A column is converted only when every filled value
+    fits one format; a column that holds several formats or currencies stays text, with a note. `1,234` and `1.234`
+    can be read two ways: the column's own values decide, then the other files of the export, then the file's other
+    number columns; otherwise the file asks. Codes (an id-like name, leading zeros, phone numbers) are never
+    converted, and neither is a column that is text in the table the file goes into."""
+    marks_of = _column_marks(table)
+    sibling_marks: list | None = None
+    for f in table.schema:
+        if not pa.types.is_string(f.type):
+            continue
+        name = f.name
+        values = [v for v in table.column(name).to_pylist() if v not in (None, "")]
+        if not values or _identifier(name, values):
+            continue
+        amounts = [_amount(v) for v in values]
+        parsed = [a for a in amounts if a]
+        if not any(a.formatted for a in parsed):
+            continue
+        if len(parsed) < len(values):
+            if len(parsed) * 2 >= len(values):
+                odd = next(v for v, a in zip(values, amounts, strict=True) if a is None)
+                notes.append(f"column {name}: kept as text: most values are numbers, but not all ({odd!r})")
+            continue
+        if name in decisions.text_columns:
+            notes.append(
+                f"column {name}: kept as text, as it is in the table {decisions.text_columns[name]}, although its "
+                f"values are numbers (for example {values[0]!r}); to store numbers, drop the table and import again"
+            )
+            continue
+        currencies = sorted({a.currency for a in parsed if a.currency})
+        if len(currencies) > 1:
+            example = next(a.text for a in parsed if a.currency == currencies[1])
+            notes.append(
+                f"column {name}: kept as text: it holds amounts in more than one currency ({', '.join(currencies)}; "
+                f"for example {example!r}), which are not one number"
+            )
+            continue
+        marks = marks_of.get(name, set())
+        if not marks:
+            styles = {tuple(sorted((m, g) for m, (g, _) in a.readings.items())): a.text for a in parsed}
+            a, b = list(styles.values())[:2]
+            notes.append(f"column {name}: kept as text: its values are written in more than one format ({a!r}, {b!r})")
+            continue
+        why = None
+        if len(marks) == 2:
+            answer = decisions.answers.get(("decimal_mark", name))
+            if answer == "text":
+                notes.append(f"column {name}: kept as text, as you answered")
+                continue
+            if answer in DECIMAL_MARKS:
+                marks, why = {DECIMAL_MARKS[answer]}, "as you answered"
+            else:
+                if sibling_marks is None:
+                    sibling_marks = [(p.name, raw_number_marks(p)) for p in decisions.siblings() if p != path]
+                seen = {m for _, ms in sibling_marks if len(ms.get(name, set())) == 1 for m in ms[name]}
+                if len(seen) == 1:
+                    source = next(n for n, ms in sibling_marks if ms.get(name) == seen)
+                    marks, why = seen, f"as {source} of the same export shows"
+                else:
+                    others = {m for c, ms in marks_of.items() if c != name and len(ms) == 1 for m in ms}
+                    if len(others) == 1 and not seen:
+                        marks, why = others, "as the file's other number columns show"
+                    elif not decisions.ask:
+                        continue
+                    else:
+                        raise NeedsAnswer(_mark_question(name, values))
+        mark = next(iter(marks))
+        numbers = [a.readings[mark][1] for a in parsed]
+        group = next((a.readings[mark][0] for a in parsed if a.readings[mark][0]), "")
+        it = iter(numbers)  # always a double, as before: a later file of the export may have decimals
+        out = [None if v in (None, "") else float(next(it)) for v in table.column(name).to_pylist()]
+        col = pa.array(out, pa.float64())
+        table = table.set_column(table.schema.get_field_index(name), name, col)
+        how = [f"decimal {'point' if mark == '.' else 'comma'}"]
+        if group:
+            how.append(
+                "thousands separator " + {" ": "space", "\u00a0": "space", "\u202f": "space"}.get(group, repr(group))
+            )
+        if currencies:
+            how.append(f"the currency {currencies[0]} removed")
+        if any(a.negative_style == "brackets" for a in parsed):
+            how.append("brackets read as minus")
+        if why:
+            how.append(why)
+        example = next((a.text for a in parsed if a.formatted), values[0])
+        notes.append(f"column {name}: read as numbers ({'; '.join(how)}), for example {example!r}")
     return table
 
 

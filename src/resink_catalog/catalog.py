@@ -844,7 +844,17 @@ class Catalog:
         def siblings() -> list[Path]:
             return [Path(p) for p in sorted(paths, reverse=True) if Path(p).is_file()]
 
-        return Decisions(answers=answers, siblings=siblings, ask=ask)
+        text_columns: dict = {}  # a column that is text in the table stays text (its type cannot change)
+        target = src["target_table"]
+        if target and self._exists(target):
+            try:
+                schema = self.iceberg.load_table(split_name(target)).schema().as_arrow()
+                text_columns = {
+                    f.name: target for f in schema if pa.types.is_string(f.type) or pa.types.is_large_string(f.type)
+                }
+            except Exception:  # an unreadable table is reported by the import itself
+                pass
+        return Decisions(answers=answers, siblings=siblings, ask=ask, text_columns=text_columns)
 
     def questions(self) -> list[dict]:
         """Every source waiting for an answer, with its question."""
@@ -866,9 +876,9 @@ class Catalog:
     def answer(self, source_id: int, choice: str, column: str | None = None) -> list[ImportResult]:
         """Answer a waiting source's question, or change the date order answered earlier for an imported one.
 
-        A date order holds for the file and the other files of its export: every file of the export waiting on it,
-        or read with the earlier answer, is read (again) with this one. An answer about a Total row holds for that
-        file, as it is now, only."""
+        A date order or a decimal mark holds for the file and the other files of its export: every file of the export
+        waiting on it, or read with the earlier answer, is read (again) with this one. An answer about a Total row
+        holds for that file, as it is now, only."""
         src = self.source(source_id)
         q = src["question"]
         if choice == "recheck" and not (src["status"] == "waiting" and q):
@@ -883,7 +893,7 @@ class Catalog:
             return [self.import_source(source_id)]
         if q.get("records") is not None:  # holds for these records of this file only
             choice = json.dumps({"choice": choice, "records": q["records"]})
-        if q["kind"] != "date_order":  # about this file's content only
+        if q["kind"] not in ("date_order", "decimal_mark"):  # about this file's content only
             digest = file_hash(Path(src["path"]))
             self._store_answer(
                 _file_scope(src["path"], src["member"], digest), q["kind"], q.get("column") or "", choice, source_id
