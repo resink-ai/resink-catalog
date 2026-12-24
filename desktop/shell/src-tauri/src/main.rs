@@ -88,6 +88,16 @@ struct State {
     // set once the start window exists: the engine may be ready before it (it starts first, and the first WebView2
     // start on Windows takes 5-7 s), and the UI window must replace the start window, not open beside it
     start_window_ready: (Mutex<bool>, Condvar),
+    upgrade_offered: AtomicBool, // the "newer version installed" question is asked once per run
+    installed: OnceLock<Installed>,
+}
+
+/// What the app knows at start about where it was installed from: its executable and its app-version.txt. After an
+/// upgrade over a running app (dpkg, a new bundle dragged to /Applications, an installer), the files at these paths
+/// belong to the new version, while this process keeps running the old one.
+struct Installed {
+    exe: PathBuf,
+    version_file: PathBuf,
 }
 
 impl State {
@@ -625,8 +635,99 @@ fn open_logs(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// The version installed at the path this app was started from, when it is not the running one.
+fn newer_installed(app: &AppHandle) -> Option<String> {
+    let state = app.state::<State>();
+    let installed = state.installed.get()?;
+    let v = std::fs::read_to_string(&installed.version_file).ok()?;
+    let v = v.trim();
+    (!v.is_empty() && v != app.package_info().version.to_string()).then(|| v.to_string())
+}
+
+/// After an upgrade while the app runs: say so once, and offer a restart into the new version.
+fn check_for_upgrade(app: &AppHandle) {
+    let Some(new) = newer_installed(app) else { return };
+    let state = app.state::<State>();
+    if state.quitting.load(Ordering::SeqCst) || state.upgrade_offered.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let running = app.package_info().version.to_string();
+    log(&format!("newer version installed: {new} (running {running}); restart offered"));
+    // test hook (desktop/tests/checks.py): answer without the dialog, which a test cannot click on every system
+    if let Ok(answer) = std::env::var("RESINK_DESKTOP_TEST_UPGRADE_ANSWER") {
+        log(&format!("test: upgrade answer {answer}"));
+        if answer == "restart" {
+            restart_into_new_version(app);
+        }
+        return;
+    }
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    let mut d = app
+        .dialog()
+        .message(format!(
+            "Resink Catalog {new} is installed. This window still runs version {running}.\n\n\
+             Restart to use the new version. Your tables stay as they are; a query or import that is running stops."
+        ))
+        .title("Resink Catalog was updated")
+        .kind(MessageDialogKind::Info)
+        .buttons(MessageDialogButtons::OkCancelCustom("Restart now".into(), "Later".into()));
+    if let Some(w) = current_window(app) {
+        d = d.parent(&w);
+    }
+    let app = app.clone();
+    d.show(move |restart| {
+        log(&format!("upgrade answer: {}", if restart { "restart" } else { "later" }));
+        if restart {
+            restart_into_new_version(&app);
+        }
+    });
+}
+
+/// Stop the engine, start the newly installed app (it waits until this process has exited, so the single-instance
+/// check does not send it back here), and exit.
+fn restart_into_new_version(app: &AppHandle) {
+    let state = app.state::<State>();
+    let Some(installed) = state.installed.get() else { return };
+    if !state.quitting.swap(true, Ordering::SeqCst) {
+        stop_child(&state);
+    }
+    match Command::new(&installed.exe).env(WAIT_FOR_PID_ENV, std::process::id().to_string()).spawn() {
+        Ok(c) => log(&format!("restarting into the new version (pid {})", c.id())),
+        Err(e) => log(&format!("could not start the new version: {e}")),
+    }
+    app.exit(0);
+}
+
+const UPGRADE_POLL: Duration = Duration::from_secs(10);
+const WAIT_FOR_PID_ENV: &str = "RESINK_DESKTOP_WAIT_FOR_PID";
+
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .creation_flags(0x0800_0000)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\"")))
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+    }
+}
+
 fn main() {
     T0.set(Instant::now()).ok();
+    // started by an older version that is restarting into this one: let it exit first (at most 20 s)
+    if let Some(pid) = std::env::var(WAIT_FOR_PID_ENV).ok().and_then(|v| v.parse::<u32>().ok()) {
+        std::env::remove_var(WAIT_FOR_PID_ENV);
+        let t = Instant::now();
+        while pid_alive(pid) && t.elapsed() < Duration::from_secs(20) {
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
     let app = tauri::Builder::default()
         // first plugin, so a second instance is detected before anything else starts (plugin docs)
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
@@ -636,6 +737,7 @@ fn main() {
                 let _ = w.show();
                 let _ = w.set_focus();
             }
+            check_for_upgrade(app); // opening the app after installing a new version lands here
         }))
         .manage(State {
             engine: Mutex::new(Engine::default()),
@@ -648,11 +750,25 @@ fn main() {
             start_page: Mutex::new(None),
             status: Mutex::new(Status { phase: "starting", message: String::new(), detail: String::new() }),
             start_window_ready: (Mutex::new(false), Condvar::new()),
+            upgrade_offered: AtomicBool::new(false),
+            installed: OnceLock::new(),
         })
+        .plugin(tauri_plugin_dialog::init()) // the native "Restart now / Later" question; no page may call it
         .invoke_handler(tauri::generate_handler![engine_status, restart_engine])
         .setup(|app| {
             let dir = open_logs(app.handle())?;
             log(&format!("shell {} starting, logs in {}", app.package_info().version, dir.display()));
+            if let (Ok(exe), Ok(version_file)) = (
+                std::env::current_exe(),
+                app.path().resolve("app-version.txt", BaseDirectory::Resource),
+            ) {
+                let _ = app.state::<State>().installed.set(Installed { exe, version_file });
+                let handle = app.handle().clone();
+                thread::spawn(move || loop {
+                    thread::sleep(UPGRADE_POLL);
+                    check_for_upgrade(&handle);
+                });
+            }
             // the engine first: its start (about 1.5 s) overlaps the webview's set-up
             begin_start(app.handle());
             // test hook: a slow webview set-up (the first WebView2 start on Windows takes 5-7 s), see checks.py

@@ -157,7 +157,7 @@ jobs:
             --app "$APP" --engine-dir "$ENGINE_DIR" --install-dir "$INSTALL_DIR" \
             --installers "$INSTALLER_A" --fixtures "$OUT/fixtures" --out "$OUT/results" \
             --scratch "$RUNNER_TEMP/scratch" --runs "$RUNS" --idle "$IDLE" \
-            --upgrade-to "$INSTALLER_B" --install-cmd "$INSTALL_CMD" ${ONLY:+--only "$ONLY"}
+            --upgrade-to "$INSTALLER_B" --downgrade-to "$INSTALLER_A" --install-cmd "$INSTALL_CMD" ${ONLY:+--only "$ONLY"}
       - name: Push and Parquet from the installed engine (fake cloud on 127.0.0.1)
         timeout-minutes: 10
         run: |
