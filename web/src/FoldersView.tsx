@@ -1,12 +1,31 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, changedTypes, TYPE_NAMES, type ImportResult, type Preview, type Question, type Root, type Source } from "./api";
 import { Badge, DataTable, ErrorNote, statusTone, statusWords, typeWords } from "./components";
-import { fileName, plural } from "./format";
+import { fileName, isWorkbook, memberWords, partsWords, plural, sourceName } from "./format";
 import { addPlace, useDroppedPaths } from "./desktop";
 import { dataChanged } from "./Health";
 import { PathChooser } from "./PathChooser";
 
 /** `?source=ID` (from a link on Home) marks that file and scrolls to it. */
+/**
+ * The rows of a folder's table, in order: a whole file (CSV, Parquet) is one entry; a workbook's sheets (or a
+ * database's tables) are one entry together, the file's own row with its parts under it.
+ */
+export function entries(sources: Source[]): { path: string; part: boolean; rows: Source[] }[] {
+  const out: { path: string; part: boolean; rows: Source[] }[] = [];
+  const files = new Map<string, Source[]>();
+  for (const s of sources) {
+    if (!s.member) out.push({ path: s.path, part: false, rows: [s] });
+    else if (files.has(s.path)) files.get(s.path)!.push(s);
+    else {
+      const rows = [s];
+      files.set(s.path, rows);
+      out.push({ path: s.path, part: true, rows });
+    }
+  }
+  return out;
+}
+
 /** A file belongs to the folder it was found in: "/d/reports2/a.csv" is not in the folder "/d/reports". */
 export function inFolder(s: Pick<Source, "path" | "root_id">, root: Pick<Root, "id" | "path">): boolean {
   if (s.root_id != null) return s.root_id === root.id;
@@ -72,8 +91,9 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
       for (const p of paths) {
         const a = await addPlace(p, kind);
         if (a.kind === "folder") {
-          const skipped = a.files.filter((s) => s.status === "skipped").length;
-          found.push(`${plural(a.files.length - skipped, "file")} found${skipped ? `, ${skipped} skipped (not data)` : ""}`);
+          const skipped = a.files.filter((s) => s.status === "skipped");
+          const data = a.files.filter((s) => s.status !== "skipped");
+          found.push(`${partsWords(data)} found${skipped.length ? `, ${partsWords(skipped)} left aside (see why below)` : ""}`);
         } else imported.push(...a.results);
       }
       if (imported.length) summarize(imported);
@@ -89,13 +109,103 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
       <PathChooser onPath={(p, kind) => addPaths([p], kind)} busy={busy} label="Folder on this computer" placeholder="/home/me/exports" submit="Find files" />
       {notice && <p role="status" className="notice" style={{ whiteSpace: "pre-line" }}>{notice}</p>}
       <ErrorNote error={error} />
-      {roots.length === 0 && <p className="muted">No folders added yet.</p>}
+      {roots.length === 0 && <p className="muted">No folders added yet. Add a folder of Excel, CSV, Parquet or SQLite files.</p>}
       {roots.map((root) => {
         const all = sources.filter((s) => inFolder(s, root));
         const mine = all.filter((s) => s.status !== "skipped");
         const aside = all.filter((s) => s.status === "skipped"); // skipped for a known reason: information, listed below
-        const pending = mine.filter((s) => ["proposed", "changed", "error"].includes(s.status)).length;
+        const pending = mine.filter((s) => ["proposed", "changed", "error"].includes(s.status));
         const waiting = mine.filter((s) => s.status === "waiting" && s.question);
+        const asideOf = (path: string) => aside.filter((s) => s.path === path).length;
+        /** One source's row; `part` is a sheet (or a database's table) shown under its file's own heading row. */
+        const row = (s: Source, part: boolean) => (
+          <tr
+            key={s.id}
+            className={s.id === focus ? "focused" : undefined}
+            aria-current={s.id === focus ? "location" : undefined}
+            ref={s.id === focus ? (el) => el?.scrollIntoView?.({ block: "center" }) : undefined}
+          >
+            <td>
+              {part ? (
+                <span className="part">{memberWords(s.member ?? "")}</span>
+              ) : (
+                <>
+                  {s.path.slice(root.path.length + 1)}
+                  {s.member && <span className="muted"> › {s.member}</span>}
+                </>
+              )}
+            </td>
+            <td>
+              {s.status === "imported" ? (
+                <a href={`/data/${s.target_table}`} onClick={(e) => { e.preventDefault(); go(`/data/${s.target_table}`); }}>{s.target_table}</a>
+              ) : s.status === "clash" ? (
+                <ChooseName source={s} onDone={() => void refresh()} />
+              ) : (
+                s.target_table
+              )}
+            </td>
+            <td>{s.status === "skipped" ? "" : s.mode === "append" ? "adds its rows (a repeated export)" : "replaces the data"}</td>
+            <td>
+              <Badge tone={statusTone(s.status)}>{statusWords(s.status)}</Badge>
+              {s.changed_since_import && <Badge tone="warn">Changed since import</Badge>}
+              {s.repeats_unchecked && (
+                <div className="muted small">
+                  Repeats are not checked for this export: {s.repeats_unchecked}.{" "}
+                  <button disabled={busy} onClick={() => void guard(async () => summarize(await api.answer(s.id, "recheck")))}>
+                    Check repeats again
+                  </button>
+                </div>
+              )}
+              {s.columns_remembered && s.columns_remembered.length > 0 && (
+                <div className="muted small">
+                  Columns matched for this export: {s.columns_remembered.join("; ")}.{" "}
+                  <button disabled={busy} onClick={() => void guard(async () => summarize(await api.answer(s.id, "recheck_columns")))}>
+                    Check columns again
+                  </button>
+                </div>
+              )}
+              {s.status === "waiting" && s.question ? (
+                <AnswerQuestion source={s} question={s.question} disabled={busy} onAnswer={(choice) => void guard(async () => summarize(await api.answer(s.id, choice)))} />
+              ) : (
+                s.error && <div className="muted small">{s.error}</div>
+              )}
+            </td>
+            <td>
+              {s.status === "imported" && s.changed_since_import && (
+                <button
+                  disabled={busy}
+                  onClick={() => void guard(async () => summarize(await api.importSource(s.id)))}
+                  aria-label={`Import ${fileName(s.path)} again`}
+                >
+                  Import again
+                </button>
+              )}
+              {s.status === "dropped" && (
+                <>
+                  <button
+                    disabled={busy}
+                    onClick={() => void guard(async () => summarize(await api.importSource(s.id)))}
+                    aria-label={`Import ${s.target_table} again`}
+                  >
+                    Import again
+                  </button>{" "}
+                  <button
+                    disabled={busy}
+                    onClick={() => void guard(async () => { await api.forgetSource(s.id); setNotice(`Stopped tracking ${s.member ? s.member + " of " : ""}${fileName(s.path)}.`); })}
+                    aria-label={`Forget ${s.member ? s.member + " of " : ""}${fileName(s.path)}`}
+                  >
+                    Forget
+                  </button>
+                </>
+              )}
+              {s.status !== "skipped" && s.status !== "dropped" && s.status !== "forgotten" && (
+                <button onClick={() => setOpen(open === s.id ? null : s.id)} aria-expanded={open === s.id}>
+                  {open === s.id ? "Close" : "Review"}
+                </button>
+              )}
+            </td>
+          </tr>
+        );
         return (
           <section key={root.id} aria-label={root.path} className="card">
             <header className="row between">
@@ -109,14 +219,14 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
                 )}
                 {waiting.length > 0 && (
                   <div role="note" className="warn-note">
-                    {waiting.length === 1 ? "1 file waits" : `${waiting.length} files wait`} for your answer before
-                    importing; the other files are not held up. Choose an answer in the Status column.
+                    {partsWords(waiting)} {waiting.length === 1 ? "waits" : "wait"} for your answer before importing; the
+                    others are not held up. Choose an answer in the Status column.
                   </div>
                 )}
               </div>
-              {pending > 0 && (
+              {pending.length > 0 && (
                 <button className="primary" disabled={busy} onClick={() => void guard(async () => summarize(await api.importFolder(root.path)))}>
-                  Import {plural(pending, "file")}
+                  Import {partsWords(pending)}
                 </button>
               )}
             </header>
@@ -132,90 +242,24 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
                     <th scope="col"><span className="sr-only">Actions</span></th>
                   </tr>
                 </thead>
-                <tbody>
-                  {mine.map((s) => (
-                    <tr
-                      key={s.id}
-                      className={s.id === focus ? "focused" : undefined}
-                      aria-current={s.id === focus ? "location" : undefined}
-                      ref={s.id === focus ? (el) => el?.scrollIntoView?.({ block: "center" }) : undefined}
-                    >
-                      <td>
-                        {s.path.slice(root.path.length + 1)}
-                        {s.member && <span className="muted"> › {s.member}</span>}
-                      </td>
-                      <td>
-                        {s.status === "imported" ? (
-                          <a href={`/data/${s.target_table}`} onClick={(e) => { e.preventDefault(); go(`/data/${s.target_table}`); }}>{s.target_table}</a>
-                        ) : s.status === "clash" ? (
-                          <ChooseName source={s} onDone={() => void refresh()} />
-                        ) : (
-                          s.target_table
-                        )}
-                      </td>
-                      <td>{s.status === "skipped" ? "" : s.mode === "append" ? "adds its rows (a repeated export)" : "replaces the data"}</td>
-                      <td>
-                        <Badge tone={statusTone(s.status)}>{statusWords(s.status)}</Badge>
-                        {s.changed_since_import && <Badge tone="warn">Changed since import</Badge>}
-                        {s.repeats_unchecked && (
-                          <div className="muted small">
-                            Repeats are not checked for this export: {s.repeats_unchecked}.{" "}
-                            <button disabled={busy} onClick={() => void guard(async () => summarize(await api.answer(s.id, "recheck")))}>
-                              Check repeats again
-                            </button>
-                          </div>
-                        )}
-                        {s.columns_remembered && s.columns_remembered.length > 0 && (
-                          <div className="muted small">
-                            Columns matched for this export: {s.columns_remembered.join("; ")}.{" "}
-                            <button disabled={busy} onClick={() => void guard(async () => summarize(await api.answer(s.id, "recheck_columns")))}>
-                              Check columns again
-                            </button>
-                          </div>
-                        )}
-                        {s.status === "waiting" && s.question ? (
-                          <AnswerQuestion source={s} question={s.question} disabled={busy} onAnswer={(choice) => void guard(async () => summarize(await api.answer(s.id, choice)))} />
-                        ) : (
-                          s.error && <div className="muted small">{s.error}</div>
-                        )}
-                      </td>
-                      <td>
-                        {s.status === "imported" && s.changed_since_import && (
-                          <button
-                            disabled={busy}
-                            onClick={() => void guard(async () => summarize(await api.importSource(s.id)))}
-                            aria-label={`Import ${fileName(s.path)} again`}
-                          >
-                            Import again
-                          </button>
-                        )}
-                        {s.status === "dropped" && (
-                          <>
-                            <button
-                              disabled={busy}
-                              onClick={() => void guard(async () => summarize(await api.importSource(s.id)))}
-                              aria-label={`Import ${s.target_table} again`}
-                            >
-                              Import again
-                            </button>{" "}
-                            <button
-                              disabled={busy}
-                              onClick={() => void guard(async () => { await api.forgetSource(s.id); setNotice(`Stopped tracking ${s.member ? s.member + " of " : ""}${fileName(s.path)}.`); })}
-                              aria-label={`Forget ${s.member ? s.member + " of " : ""}${fileName(s.path)}`}
-                            >
-                              Forget
-                            </button>
-                          </>
-                        )}
-                        {s.status !== "skipped" && s.status !== "dropped" && s.status !== "forgotten" && (
-                          <button onClick={() => setOpen(open === s.id ? null : s.id)} aria-expanded={open === s.id}>
-                            {open === s.id ? "Close" : "Review"}
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
+                {entries(mine).map((g) =>
+                  g.part ? (
+                    <tbody key={g.path} className="book">
+                      <tr>
+                        <th scope="rowgroup" colSpan={5}>
+                          {g.path.slice(root.path.length + 1)}{" "}
+                          <span className="muted small">
+                            {isWorkbook(g.path) ? "workbook" : "database"} · {partsWords(g.rows)}
+                            {asideOf(g.path) > 0 && `, ${asideOf(g.path)} not imported (see below)`}
+                          </span>
+                        </th>
+                      </tr>
+                      {g.rows.map((s) => row(s, true))}
+                    </tbody>
+                  ) : (
+                    <tbody key={g.path}>{g.rows.map((s) => row(s, false))}</tbody>
+                  ),
+                )}
               </table>
             </div>
             {aside.length > 0 && (
@@ -224,13 +268,28 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
                   Not imported: {aside.length}, and why
                 </summary>
                 <ul aria-label={`Not imported from ${root.name}`}>
-                  {aside.map((s) => (
-                    <li key={s.id} className={s.id === focus ? "focused" : undefined}>
-                      <code>{s.path.slice(root.path.length + 1)}</code>
-                      {s.member && <span className="muted"> › {s.member}</span>}
-                      {s.error && <span className="muted small">: {s.error}</span>}
-                    </li>
-                  ))}
+                  {entries(aside).map((g) =>
+                    g.part ? (
+                      <li key={g.path}>
+                        <code>{g.path.slice(root.path.length + 1)}</code>
+                        <ul aria-label={`Not imported from ${fileName(g.path)}`}>
+                          {g.rows.map((s) => (
+                            <li key={s.id} className={s.id === focus ? "focused" : undefined}>
+                              {isWorkbook(s.path) ? "Sheet" : "Table"} {memberWords(s.member ?? "")}
+                              {s.error && <span className="muted small">: {s.error}</span>}
+                            </li>
+                          ))}
+                        </ul>
+                      </li>
+                    ) : (
+                      g.rows.map((s) => (
+                        <li key={s.id} className={s.id === focus ? "focused" : undefined}>
+                          <code>{s.path.slice(root.path.length + 1)}</code>
+                          {s.error && <span className="muted small">: {s.error}</span>}
+                        </li>
+                      ))
+                    ),
+                  )}
                 </ul>
               </details>
             )}
@@ -247,7 +306,7 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
 /** A waiting file's question, its choices as buttons, the recommended one marked. Answering imports the file. */
 export function AnswerQuestion({ source, question, disabled, onAnswer }: { source: Source; question: Question; disabled: boolean; onAnswer: (choice: string) => void }) {
   return (
-    <div role="group" aria-label={`Question about ${fileName(source.path)}`} className="question">
+    <div role="group" aria-label={`Question about ${sourceName(source.path, source.member)}`} className="question">
       <p className="small">{question.text}</p>
       <div className="row">
         {question.choices.map((c) => (

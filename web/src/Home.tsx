@@ -5,7 +5,7 @@ import { importNotes } from "./importNotes";
 import { attention } from "./attention";
 import { attentionText } from "./Health";
 import { Badge, ErrorNote } from "./components";
-import { bytes, fileName } from "./format";
+import { bytes, fileName, partName, sourceName } from "./format";
 import { questionLink } from "./QuestionPanel";
 import { Welcome } from "./Welcome";
 
@@ -92,7 +92,8 @@ export function Home({ go }: { go: (to: string) => void }) {
                     {todo.waiting.map((w) => (
                       <li key={w.id} className="small">
                         <code>{fileName(w.path)}</code>
-                        {w.member ? ` (${w.member})` : ""} {link(questionLink(w.id), "Answer the question", `Answer the question about ${fileName(w.path)}`)}
+                        {w.member ? `, ${partName(w.path, w.member)}` : ""}{" "}
+                        {link(questionLink(w.id), "Answer the question", `Answer the question about ${sourceName(w.path, w.member)}`)}
                       </li>
                     ))}
                   </ul>
@@ -105,7 +106,7 @@ export function Home({ go }: { go: (to: string) => void }) {
                     {p.items.map((i) => (
                       <li key={i.id} className="small">
                         {link(`/data/folders?source=${i.id}`, <code>{fileName(i.path)}</code>, `Open ${fileName(i.path)} in Folders`)}
-                        {i.member ? ` (${i.member})` : ""} <span className="muted">{i.why ?? ""}</span>
+                        {i.member ? `, ${partName(i.path, i.member)}` : ""} <span className="muted">{i.why ?? ""}</span>
                       </li>
                     ))}
                     {p.count > p.items.length && <li className="muted small">and {p.count - p.items.length} more</li>}

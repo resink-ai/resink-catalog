@@ -2,7 +2,7 @@ import { useCallback, useState } from "react";
 import { api, type ImportResult } from "./api";
 import { ErrorNote } from "./components";
 import { addPlace, useDroppedPaths, type Added } from "./desktop";
-import { plural } from "./format";
+import { partsWords } from "./format";
 import { dataChanged } from "./Health";
 import { PathChooser } from "./PathChooser";
 import { AnswerResults } from "./QuestionPanel";
@@ -47,12 +47,12 @@ export function Welcome({ go }: { go: (to: string) => void }) {
 
   const files = folders.flatMap((f) => f.files);
   const data = files.filter((s) => s.status !== "skipped");
-  const skipped = files.length - data.length;
+  const skipped = files.filter((s) => s.status === "skipped");
   const waitingForImport = folders.length > 0 && !imported;
   return (
     <section className="welcome card" aria-labelledby="welcome-title">
       <h2 id="welcome-title">Add your files</h2>
-      <p>Bring in a folder of CSV, Parquet or SQLite files, or a single file. Your files stay on this computer; the app reads them and never changes them.</p>
+      <p>Bring in a folder of Excel, CSV, Parquet or SQLite files, or a single file. Your files stay on this computer; the app reads them and never changes them.</p>
       {!waitingForImport && results.length === 0 && (
         <PathChooser onPath={(p, kind) => add([p], kind)} busy={busy} label="Folder or file on this computer" placeholder="Paste the place of a folder or a file" submit="Add your files" primary />
       )}
@@ -60,8 +60,8 @@ export function Welcome({ go }: { go: (to: string) => void }) {
       {waitingForImport && (
         <div aria-label="Files found">
           <p>
-            {data.length === 0 ? "No data files here." : `${plural(data.length, "file")} found.`}
-            {skipped > 0 && ` ${plural(skipped, "file")} left aside (not data).`} Nothing is imported until you say so.
+            {data.length === 0 ? "No data files here." : `${partsWords(data)} found.`}
+            {skipped.length > 0 && ` ${partsWords(skipped)} left aside (not data).`} Nothing is imported until you say so.
           </p>
           <div className="row">
             {data.length > 0 && (
@@ -78,7 +78,7 @@ export function Welcome({ go }: { go: (to: string) => void }) {
                 }
                 aria-busy={busy || undefined}
               >
-                {busy ? "Importing…" : `Import ${plural(data.length, "file")}`}
+                {busy ? "Importing…" : `Import ${partsWords(data)}`}
               </button>
             )}
             <a href="/data/folders" onClick={(e) => { e.preventDefault(); go("/data/folders"); }}>

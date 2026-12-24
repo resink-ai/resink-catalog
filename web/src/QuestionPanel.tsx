@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type ImportResult, type Question, type Source } from "./api";
 import { Badge, ErrorNote } from "./components";
-import { fileName, plural } from "./format";
+import { fileName, plural, sourceName } from "./format";
 import { dataChanged } from "./Health";
 import { splitName } from "./TablesView";
 
@@ -61,7 +61,7 @@ export function QuestionForm({ source, question, onAnswered }: { source: Source;
   const [choice, setChoice] = useState<string>(question.recommended ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const name = fileName(source.path) + (source.member ? ` (${source.member})` : "");
+  const name = sourceName(source.path, source.member);
   return (
     <form
       className="question-panel card"
@@ -136,7 +136,7 @@ export function QuestionPage({ id, go }: { id: number; go: (to: string) => void 
   const back = (
     <nav aria-label="Where this is" className="crumbs">
       <a href="/data/folders" onClick={(e) => { e.preventDefault(); go("/data/folders"); }}>Folders</a> <span aria-hidden="true">›</span>{" "}
-      <span>{source ? fileName(source.path) : "Question"}</span>
+      <span>{source ? sourceName(source.path, source.member) : "Question"}</span>
     </nav>
   );
   if (error) return <ErrorNote error={error} />;
@@ -145,7 +145,7 @@ export function QuestionPage({ id, go }: { id: number; go: (to: string) => void 
     <div className="question-page">
       {back}
       <div className="obj-head">
-        <h2>{source ? `A question about ${fileName(source.path)}` : "This file is not known"}</h2>
+        <h2>{source ? `A question about ${sourceName(source.path, source.member)}` : "This file is not known"}</h2>
         {source?.status === "waiting" && !results && <Badge tone="warn">Waiting for you</Badge>}
       </div>
       {source && source.target_table && <p className="muted">It goes into {splitName(source.target_table).short}. The other files are not held up.</p>}

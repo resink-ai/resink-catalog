@@ -106,7 +106,7 @@ test("Data > Folders: choose a folder in the desktop app, or drop one on it", as
   });
   render(<FoldersView go={() => {}} />);
   await userEvent.click(await screen.findByRole("button", { name: "Choose a folder" }));
-  expect(await screen.findByRole("status")).toHaveTextContent("1 file found, 1 skipped (not data). Nothing is imported until you confirm.");
+  expect(await screen.findByRole("status")).toHaveTextContent("1 file found, 1 file left aside (see why below). Nothing is imported until you confirm.");
   act(() => {
     window.dispatchEvent(new CustomEvent(DROPPED, { detail: ["/d/more"] }));
   });
