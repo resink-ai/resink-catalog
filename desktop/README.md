@@ -21,6 +21,11 @@ the command line (`pip install resink-catalog`).
 The builds are **unsigned**. macOS and Windows warn before opening an unsigned app downloaded from the internet. No
 build is published: CI keeps them 3 days as workflow artifacts, for testing.
 
+The CI test builds of macOS are sealed ad hoc (`RESINK_ADHOC_SEAL=1`, `macos/sign.sh`): no certificate and no Apple
+account, but a complete seal, so a downloaded copy shows "Apple could not verify ..." with **Open Anyway** in System
+Settings, Privacy & Security, rather than "damaged". A CI step marks a copy of the DMG as downloaded and records what
+Gatekeeper says (`results/gatekeeper.txt`).
+
 ## How it works
 
 1. The app starts the engine first: `<engine> serve --port 0 --no-browser --exit-with-parent`, with its stdin a pipe
