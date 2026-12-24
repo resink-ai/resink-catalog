@@ -182,6 +182,23 @@ DATA_ERRORS = (
 )
 
 
+class Written:
+    """The values of a file as written, read a second time: the checks for dates, times with an offset and exact
+    amounts need them, whatever the file's format. `columns(names, **options)` gives the table with those columns as
+    text (the others as read); `everything(header)` gives every column as text. For a CSV file both read the file
+    again (`of_csv`); for a sheet they come from its cells."""
+
+    def __init__(self, columns: Callable[..., pa.Table], everything: Callable[..., pa.Table]):
+        self.columns, self.everything = columns, everything
+
+    @classmethod
+    def of_csv(cls, utf8: Path) -> Written:
+        return cls(
+            lambda names, **options: _duck_csv(utf8, sample_size=-1, dtype=dict.fromkeys(names, "VARCHAR"), **options),
+            lambda header: _duck_csv(utf8, sample_size=-1, all_varchar=True, header=header),
+        )
+
+
 def _duck_csv(path: Path, **options) -> pa.Table:
     """Read a CSV with a connection of its own: DuckDB's module-level functions share one default connection, and
     two reads at the same time (two requests of the web UI) would fail with "connection is busy"."""
@@ -300,16 +317,29 @@ def read_csv_notes(
                 table = parse(re.sub(r"\r{2,}\n", "\r\n", text))
             except duckdb.Error:
                 raise ReadError(f"not a readable CSV: {msg}") from e
-        table = _total_row(table, text, parse, notes, decisions)
-        table, moments = _offset_times(table, utf8, bool(header), notes, decisions)
-        table = _settle_dates(table, utf8, path, notes, decisions)
+
+        def without_last() -> pa.Table | None:
+            """The file read again without its last line (None when that cannot be done)."""
+            lines = text.rstrip("\r\n").rsplit("\n", 1)
+            if len(lines) != 2:
+                return None
+            try:
+                return parse(lines[0] + "\n")
+            except duckdb.Error:
+                return None
+
+        last_line = text.rstrip("\r\n").rsplit("\n", 1)[-1].strip()
+        table = _total_row(table, last_line, without_last, notes, decisions)
+        written = Written.of_csv(utf8)
+        table, moments = _offset_times(table, written, bool(header), notes, decisions)
+        table = _settle_dates(table, written, path, notes, decisions)
         numeric = [f.name for f in table.schema if pa.types.is_floating(f.type) or pa.types.is_integer(f.type)]
         texts, reread = None, ""
         if numeric or any(pa.types.is_string(f.type) for f in table.schema):
             # the values as written, read with the header the table was read with (DuckDB names the columns of a
             # file without one column0, column1, ...), so both reads have the same rows
             has_header = bool(header) or table.schema.names != [f"column{i}" for i in range(table.num_columns)]
-            texts = _duck_csv(utf8, sample_size=-1, all_varchar=True, header=has_header)
+            texts = written.everything(header=has_header)
             if texts.num_rows != table.num_rows or texts.schema.names != table.schema.names:
                 reread = (
                     f"the file read as text gave {texts.num_rows} rows and {texts.num_columns} columns instead of "
@@ -367,7 +397,7 @@ def _one_zone(offsets: set[timedelta]) -> bool:
 
 
 def _offset_times(
-    table: pa.Table, utf8: Path, header: bool, notes: list[str], decisions: Decisions
+    table: pa.Table, written: Written, header: bool, notes: list[str], decisions: Decisions
 ) -> tuple[pa.Table, dict[str, pa.Array]]:
     """Times with a UTC offset (`2026-10-01T23:30:00-04:00`, Shopify's `2026-08-31 21:15:53 -0400`). The moment must
     never change silently and the shop's own day must stay visible, so such a column keeps the clock as written in
@@ -383,7 +413,7 @@ def _offset_times(
     raw = None
     if zoned:
         options = {"header": True} if header else {}
-        raw = _duck_csv(utf8, sample_size=-1, dtype=dict.fromkeys(zoned, "VARCHAR"), **options)
+        raw = written.columns(zoned, **options)
         if raw.num_rows != table.num_rows:
             raw = None
     moments: dict[str, pa.Array] = {}
@@ -530,7 +560,17 @@ def _title_lines(text: str, notes: list[str], decisions) -> tuple[str, bool]:
             best = sep, width, rows
     if best is None:
         return text, False
-    sep, width, rows = best
+    _, width, rows = best
+    top = _header_row(rows, width, [line.rstrip("\r\n") for line in lines], notes, decisions)
+    if not top:
+        return text, False
+    return "".join(text.splitlines(keepends=True)[top:]), True
+
+
+def _header_row(rows: list[list[str]], width: int, shown_lines: list[str], notes: list[str], decisions) -> int:
+    """The core of `_title_lines`, on rows of cells as written (a CSV file's lines, or a sheet's rows): the index of
+    the header row below title lines, or 0 when the first row is the header. `shown_lines` are the rows as written,
+    for the question."""
 
     def filled(r: list[str]) -> int:
         return sum(1 for c in r if c.strip())
@@ -539,14 +579,14 @@ def _title_lines(text: str, notes: list[str], decisions) -> tuple[str, bool]:
     while top < len(rows) and (filled(rows[top]) <= 1 or filled(rows[top]) * 4 <= width):
         top += 1
     if top == 0 or top >= len(rows) - 1 or not any(filled(r) for r in rows[:top]):
-        return text, False  # no title line (only empty lines are left to the reader, as before)
+        return 0  # no title line (only empty lines are left to the reader, as before)
     head = rows[top]
     names = [c.strip() for c in head]
     if len(head) != width or not all(names) or len(set(names)) != len(names) or any(_typed(n) for n in names):
-        return text, False
+        return 0
     below = [r for r in rows[top + 1 :] if filled(r)]
     if not below or any(len(r) != width for r in below):
-        return text, False
+        return 0
     data = below[:-1] if TOTAL_LABEL.match(next((c.strip() for c in below[-1] if c.strip()), "")) else below
     proof = [
         names[i]
@@ -559,7 +599,7 @@ def _title_lines(text: str, notes: list[str], decisions) -> tuple[str, bool]:
         answer = decisions.answers.get(("header", ""))
         if answer is None:
             if not decisions.ask:
-                return text, False
+                return 0
             raise NeedsAnswer(
                 {
                     "kind": "header",
@@ -567,7 +607,7 @@ def _title_lines(text: str, notes: list[str], decisions) -> tuple[str, bool]:
                     "text": f"The file starts with {top} lines that look like a title ({shown}), then a row that "
                     f"could be the header (line {top + 1}: {', '.join(names[:6])}). The rows below are text only, so "
                     "nothing shows which row is the header. Which is it?",
-                    "examples": [line.rstrip("\r\n") for line in lines[: top + 2]],
+                    "examples": shown_lines[: top + 2],
                     "choices": [
                         {"id": "below", "label": f"line {top + 1} is the header: leave out the lines above it"},
                         {"id": "first", "label": "line 1 is the header: read the file as it is"},
@@ -577,12 +617,12 @@ def _title_lines(text: str, notes: list[str], decisions) -> tuple[str, bool]:
                 }
             )
         if answer != "below":
-            return text, False
+            return 0
         why = "as you answered"
     else:
         why = f"the rows below it fit its {width} columns and hold numbers or dates in {', '.join(proof[:3])}"
     notes.append(f"the header is line {top + 1} ({why}); the {top} lines above it were left out: {shown}")
-    return "".join(text.splitlines(keepends=True)[top:]), True
+    return top
 
 
 # ------------------------------------------------------------------ a Total row at the end of a report
@@ -635,10 +675,13 @@ def _total_check(table: pa.Table) -> tuple[str, str, list[str]] | None:
     return label, "match", seen
 
 
-def _total_row(table: pa.Table, text: str, parse: Callable[[str], pa.Table], notes: list[str], decisions) -> pa.Table:
+def _total_row(
+    table: pa.Table, last_line: str, without_last: Callable[[], pa.Table | None], notes: list[str], decisions
+) -> pa.Table:
     """A report's last row labelled `Total` is not data. It is left out when its numbers equal the sums of the rows
     above (and a note says so); when they do not, or cannot be checked, the file asks. The file is read again
-    without the row, so a column the label made text (a date column) gets its type."""
+    without the row (`without_last`), so a column the label made text (a date column) gets its type. `last_line`
+    is the row as written, shown in the question."""
     found = _total_check(table)
     if found is None:
         return table
@@ -655,7 +698,6 @@ def _total_row(table: pa.Table, text: str, parse: Callable[[str], pa.Table], not
         if answer != "drop":
             if not decisions.ask:
                 return table
-            line = text.rstrip("\r\n").rsplit("\n", 1)[-1].strip()
             raise NeedsAnswer(
                 {
                     "kind": "total_row",
@@ -667,7 +709,7 @@ def _total_row(table: pa.Table, text: str, parse: Callable[[str], pa.Table], not
                         else f"it cannot be checked ({what[0]})"
                     )
                     + ". Is it a total to leave out, or a row of data?",
-                    "examples": [line],
+                    "examples": [last_line],
                     "choices": [
                         {"id": "drop", "label": "a total: leave it out"},
                         {"id": "keep", "label": "data: keep it"},
@@ -677,13 +719,7 @@ def _total_row(table: pa.Table, text: str, parse: Callable[[str], pa.Table], not
                 }
             )
         why = "as you answered"
-    lines = text.rstrip("\r\n").rsplit("\n", 1)
-    shorter = None
-    if len(lines) == 2:
-        try:
-            shorter = parse(lines[0] + "\n")
-        except duckdb.Error:
-            shorter = None
+    shorter = without_last()
     if shorter is None or shorter.num_rows != table.num_rows - 1 or shorter.schema.names != table.schema.names:
         shorter = table.slice(0, table.num_rows - 1)  # the row spans lines: leave it out of what was read
     notes.append(f"the last row, labelled {word}, was left out: it is a total, not data; {why}")
@@ -755,7 +791,7 @@ def _span_days(values: list[str], order: str) -> int | None:
     return (max(days) - min(days)).days
 
 
-def _slash_columns(table: pa.Table, utf8: Path) -> tuple[dict, set[str], pa.Table]:
+def _slash_columns(table: pa.Table, written: Written) -> tuple[dict, set[str], pa.Table]:
     """The day/month date columns of a file: {column: (order, proof, separator, values)} (see `_date_order`),
     which of them DuckDB typed as dates, and the file with those columns read as text. A text column whose every
     value is such a date is included: DuckDB uses one date format per file, so a month-first column next to a
@@ -766,7 +802,7 @@ def _slash_columns(table: pa.Table, utf8: Path) -> tuple[dict, set[str], pa.Tabl
     text = [f.name for f in table.schema if pa.types.is_string(f.type) or pa.types.is_large_string(f.type)]
     if not typed and not text:
         return {}, set(), table
-    raw = _duck_csv(utf8, sample_size=-1, dtype=dict.fromkeys(typed, "VARCHAR")) if typed else table
+    raw = written.columns(sorted(typed)) if typed else table
     found = {}
     for c in [f.name for f in table.schema if f.name in typed or f.name in text]:
         values = [v for v in raw.column(c).to_pylist() if v not in (None, "")]
@@ -789,7 +825,7 @@ def raw_date_columns(path: Path) -> dict[str, tuple[str | None, str | None, str 
         utf8 = Path(tmp) / "data.csv"
         utf8.write_text(text, encoding="utf-8", newline="")
         try:
-            found, _, _ = _slash_columns(_duck_csv(utf8, sample_size=-1), utf8)
+            found, _, _ = _slash_columns(_duck_csv(utf8, sample_size=-1), Written.of_csv(utf8))
         except duckdb.Error:
             return {}
     return {c: f[:3] for c, f in found.items()}
@@ -832,14 +868,14 @@ def _date_question(column: str, values: list[str], sep: str, conflict: list[tupl
     }
 
 
-def _settle_dates(table: pa.Table, utf8: Path, path: Path, notes: list[str], decisions: Decisions) -> pa.Table:
+def _settle_dates(table: pa.Table, written: Written, path: Path, notes: list[str], decisions: Decisions) -> pa.Table:
     """DuckDB picks day first or month first for a column like `08/01/2026` even when every value can be read both
     ways. Such a column is read the way something proves: the user's earlier answer, the other files of the same
     export, or another date column of this file. Without proof, or when the proofs disagree, it asks (NeedsAnswer).
     A column whose own values prove the order (a day over 12) is always read that way, whatever other columns, other
     files or an earlier answer say; only an export answered `text` keeps it as text. `decisions.used` records, per
     column, the order used and what it was based on."""
-    every, typed, raw = _slash_columns(table, utf8)
+    every, typed, raw = _slash_columns(table, written)
     if not typed:
         return table
     found = {c: every[c] for c in typed}
