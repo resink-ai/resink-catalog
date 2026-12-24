@@ -231,16 +231,25 @@ def close_name(name: str, choices: list[str]) -> str | None:
 
 def plain_syntax(sql: str, error: str) -> str:
     """A parse error in plain words: where the SQL stops making sense, and a keyword it may have meant."""
+    # DuckDB's words differ by version: 2.0 says "unterminated string literal", 1.5 "unterminated quoted string at or
+    # near"; 2.0 points at the last word where 1.5 says "at end of input"
     first = error.splitlines()[0]
-    if "unterminated string" in first:
+    if "unterminated string" in first or "unterminated quoted string" in first:
         return "A text in quotes is not closed: add the closing quote (')."
     if "unterminated quoted identifier" in first:
         return 'A name in double quotes is not closed: add the closing quote (").'
+    words = re.findall(r"[A-Za-z_]+|\S", sql)
+    if "syntax error at end of input" in first:
+        last = words[-1] if words else ""
+        if last.isalpha() and last.upper() not in _KEYWORDS:
+            meant = next((k for k in _KEYWORDS if len(last) <= len(k) and close_name(last, [k])), None)
+            if meant:
+                return f'The SQL stops too early, after "{last}". Did you mean {meant} instead of "{last}"?'
+        return f'The SQL stops too early, after "{last}": something is missing at the end.'
     m = re.search(r'syntax error at or near "(.*)"', first)
     if not m:
         return "The SQL cannot be read: " + re.sub(r"^\w+ Error: ", "", first)
     near = m.group(1)
-    words = re.findall(r"[A-Za-z_]+|\S", sql)
     at = next((i for i, w in enumerate(words) if w.lower() == near.lower()), None)
     for word in [near] + ([words[at - 1]] if at else []):
         # a misspelt keyword is as long as the keyword or shorter ("frm", "limt"); "orders" is a name, not ORDER

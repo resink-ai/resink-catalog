@@ -38,7 +38,12 @@ def fails(cat, sql, **kw) -> QueryError:
         ("select * from shop.payments", 'There is no data set "payments".', "Catalog Error"),
         ("select * frm shop.orders", 'The SQL cannot be read at "shop". Did you mean FROM instead of "frm"?', "Parser"),
         ("select * from shop.orders limt 5", 'Did you mean LIMIT instead of "limt"?', "syntax error"),
-        ("select id, from shop.orders where", 'The SQL cannot be read at "where": a word may be', "syntax error"),
+        # DuckDB 2.0 points at the last word, 1.5 says "at end of input": either sentence names it
+        (
+            "select id, from shop.orders where",
+            ('The SQL cannot be read at "where": a word may be', 'The SQL stops too early, after "where"'),
+            "syntax error",
+        ),
         ("select 'abc from shop.orders", "A text in quotes is not closed", "unterminated"),
         (
             "select sum(customer) from shop.orders",
@@ -51,7 +56,7 @@ def fails(cat, sql, **kw) -> QueryError:
 )
 def test_common_mistakes_get_a_plain_sentence_and_keep_duckdbs_text(cat, sql, said, details):
     e = fails(cat, sql)
-    assert said in str(e), str(e)
+    assert any(x in str(e) for x in (said if isinstance(said, tuple) else (said,))), str(e)
     assert e.details and details in e.details, e.details
 
 
