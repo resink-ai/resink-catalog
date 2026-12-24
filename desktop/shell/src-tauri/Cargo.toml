@@ -1,0 +1,26 @@
+[package]
+name = "resink-catalog-desktop"
+version = "0.0.0" # the app's version comes from tauri.conf.json, set at build time from pyproject.toml
+description = "Resink Catalog desktop app: the window and the engine's lifecycle"
+license = "Apache-2.0"
+edition = "2021"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+
+# the same WebKitGTK binding Tauri uses (Cargo.lock), only to change one webview setting on Linux
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = "3.1"
+
+[profile.release]
+strip = true
+opt-level = "s"

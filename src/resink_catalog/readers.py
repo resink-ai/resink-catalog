@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+import csv
 import decimal
 import hashlib
 import re
@@ -10,7 +11,7 @@ import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from dataclasses import field as dc_field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import duckdb
@@ -22,7 +23,6 @@ CSV_SUFFIXES = {".csv", ".tsv", ".txt"}
 PARQUET_SUFFIXES = {".parquet"}
 SQLITE_SUFFIXES = {".sqlite", ".sqlite3", ".db", ".db3"}
 SQLITE_MAGIC = b"SQLite format 3\x00"
-THOUSANDS = re.compile(r"^-?\d{1,3}(,\d{3})+(\.\d+)?$")
 GENERATED = re.compile(r"^column\d+$")
 
 
@@ -53,6 +53,7 @@ class Decisions:
     siblings: Callable[[], list[Path]] = lambda: []
     ask: bool = True
     used: dict = dc_field(default_factory=dict)  # filled while reading: {column: how its date order was decided}
+    text_columns: dict = dc_field(default_factory=dict)  # {column: table} text columns of the table it goes into
 
 
 def is_sqlite_file(path: Path) -> bool:
@@ -163,10 +164,10 @@ def csv_columns(path: Path) -> list[str]:
     if len(raw) > HEAD_BYTES:  # cut at the last whole line (a decoding error in the cut part is ignored)
         raw = raw[: raw.rfind(b"\n") + 1] or raw[:HEAD_BYTES]
         try:
-            return read_csv_notes(path, _raw=raw, decisions=Decisions(ask=False))[0].schema.names
+            return _own_names(read_csv_notes(path, _raw=raw, decisions=Decisions(ask=False))[0].schema)
         except ReadError:
             pass
-    return read_csv_notes(path, decisions=Decisions(ask=False))[0].schema.names
+    return _own_names(read_csv_notes(path, decisions=Decisions(ask=False))[0].schema)
 
 
 # DuckDB errors that are about the file's content; any other (a busy connection, memory) is not the file's fault
@@ -190,7 +191,57 @@ def _duck_csv(path: Path, **options) -> pa.Table:
         con.close()
 
 
-ZERO_OFFSET = re.compile(r"(\+00(:?00)?|Z)\s*$")
+def _own_names(schema: pa.Schema) -> list[str]:
+    """The file's columns, without those the import adds (a `(UTC)` moment column): files are matched by these."""
+    added = added_columns(schema)
+    return [n for n in schema.names if n not in added]
+
+
+# A date and time with a UTC offset: ISO (`2026-10-01T23:30:00-04:00`, `...Z`) and Shopify's `2026-08-31 21:15:53 -0400`
+OFFSET_TIME = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?\s?(Z|[+-]\d{2}(?::?\d{2})?)$"
+)
+PLAIN_TIME = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$")
+MOMENT_DOC = (
+    "the exact moment, in UTC, of the time in {col}; {col} keeps the clock as written in the file (the shop's own "
+    "time, which gives its day). Added by the import, from the column: {col}"
+)
+LOCAL_DOC = (
+    "the clock as written in the file for {col}, which holds the exact moment; this column gives the shop's own "
+    "day. Added by the import, from the column: {col}"
+)
+ADDED_FROM = re.compile(r"Added by the import, from the column: (.*)$", re.DOTALL)
+
+
+def added_from(field: pa.Field) -> str | None:
+    """The column an added column was made from (`Created at` for `Created at (UTC)`), or None for a file's own."""
+    doc = (field.metadata or {}).get(b"doc")
+    m = ADDED_FROM.search(doc.decode("utf-8", "replace")) if doc else None
+    return m.group(1) if m else None
+
+
+def added_columns(schema: pa.Schema) -> dict[str, str]:
+    """{added column: the column it was made from}."""
+    return {f.name: src for f in schema if (src := added_from(f)) is not None}
+
+
+def free_name(base: str, taken) -> str:
+    """`Created at (UTC)`, or, when that name is taken, `Created at (UTC, added)`, then `... (UTC, added 2)`."""
+    if base not in taken:
+        return base
+    stem = base[:-1] if base.endswith(")") else base + " ("
+    n = 1
+    while (name := f"{stem}, added{'' if n == 1 else f' {n}'})") in taken:
+        n += 1
+    return name
+
+
+def moment_field(name: str, col: str) -> pa.Field:
+    return pa.field(name, pa.timestamp("us", tz="UTC"), metadata={b"doc": MOMENT_DOC.format(col=col).encode()})
+
+
+def local_field(name: str, col: str) -> pa.Field:
+    return pa.field(name, pa.timestamp("us"), metadata={b"doc": LOCAL_DOC.format(col=col).encode()})
 
 
 def read_csv(path: Path, _raw: bytes | None = None, decisions: Decisions | None = None) -> pa.Table:
@@ -217,6 +268,13 @@ def read_csv_notes(
             utf8.write_text(content, encoding="utf-8", newline="")
             return _duck_csv(utf8, sample_size=-1, ignore_errors=False)
 
+        text, header = _title_lines(text, notes, decisions)
+        if header:  # the header row was found below title lines: it is the header, whatever the sniffer thinks
+
+            def parse(content: str) -> pa.Table:
+                utf8.write_text(content, encoding="utf-8", newline="")
+                return _duck_csv(utf8, sample_size=-1, ignore_errors=False, header=True)
+
         try:
             table = parse(text)
         except duckdb.Error as e:
@@ -242,7 +300,7 @@ def read_csv_notes(
             except duckdb.Error:
                 raise ReadError(f"not a readable CSV: {msg}") from e
         table = _total_row(table, text, parse, notes, decisions)
-        table = _keep_offsets(table, utf8, notes)
+        table, moments = _offset_times(table, utf8, bool(header), notes, decisions)
         table = _settle_dates(table, utf8, path, notes, decisions)
     if table.num_columns == 0:
         raise ReadError("the file is empty")
@@ -250,10 +308,11 @@ def read_csv_notes(
         # The sniffer gave up (for example rows with different numbers of fields) and read each line as one value.
         raise ReadError("could not detect the delimiter; check that every row has the same number of fields")
     table = _drop_empty_generated_columns(table)
-    table = _fix_thousands(table)
+    table = _numbers(table, path, notes, decisions)
     table = _empty_quoted_cells(table, notes)
     names = _clean_names(table.schema.names)
-    return table.rename_columns(names), notes
+    renamed = dict(zip(table.schema.names, names, strict=True))
+    return _add_moments(table.rename_columns(names), moments, renamed, notes), notes
 
 
 def _empty_quoted_cells(table: pa.Table, notes: list[str]) -> pa.Table:
@@ -273,24 +332,241 @@ def _empty_quoted_cells(table: pa.Table, notes: list[str]) -> pa.Table:
     return table
 
 
-def _keep_offsets(table: pa.Table, utf8: Path, notes: list[str]) -> pa.Table:
-    """DuckDB reads `2017-09-10 09:50:00+03` as an instant and converts it to UTC, so the wall clock of the file is
-    lost. A column whose values carry an offset other than UTC keeps its text exactly instead."""
-    cols = [f.name for f in table.schema if pa.types.is_timestamp(f.type) and f.type.tz]
-    if not cols:
-        return table
-    raw = _duck_csv(utf8, sample_size=-1, dtype=dict.fromkeys(cols, "VARCHAR"))
-    for name in cols:
-        values = [v for v in raw.column(name).to_pylist() if v not in (None, "")]
-        if all(ZERO_OFFSET.search(v) for v in values):
-            continue  # every value is UTC: the instant is the wall clock
-        table = table.set_column(table.schema.get_field_index(name), name, raw.column(name))
-        example = next(v for v in values if not ZERO_OFFSET.search(v))
-        notes.append(
-            f"column {name}: the values carry a UTC offset (for example {example!r}), "
-            "which an Iceberg timestamp cannot keep; stored as text, exactly as in the file"
+def _offset(text: str) -> timedelta:
+    if text == "Z":
+        return timedelta(0)
+    sign = -1 if text[0] == "-" else 1
+    digits = text[1:].replace(":", "")
+    return sign * timedelta(hours=int(digits[:2]), minutes=int(digits[2:4] or 0))
+
+
+def _offset_text(d: timedelta) -> str:
+    minutes = int(d.total_seconds() // 60)
+    return f"{'-' if minutes < 0 else '+'}{abs(minutes) // 60:02d}:{abs(minutes) % 60:02d}"
+
+
+def _one_zone(offsets: set[timedelta]) -> bool:
+    """One place's offsets: a single one, or two an hour apart (summer and winter time)."""
+    return len(offsets) == 1 or (len(offsets) == 2 and abs(max(offsets) - min(offsets)) == timedelta(hours=1))
+
+
+def _offset_times(
+    table: pa.Table, utf8: Path, header: bool, notes: list[str], decisions: Decisions
+) -> tuple[pa.Table, dict[str, pa.Array]]:
+    """Times with a UTC offset (`2026-10-01T23:30:00-04:00`, Shopify's `2026-08-31 21:15:53 -0400`). The moment must
+    never change silently and the shop's own day must stay visible, so such a column keeps the clock as written in
+    the file (a timestamp: grouping by it gives the shop's days), and the moment goes into a column added beside it,
+    `<column> (UTC)`, returned here to be added after the names are cleaned. `+00:00` is an offset like any other
+    (a London shop gets the same two columns in January and in July); only a column where every value ends in `Z`
+    is one moment column, as DuckDB reads it. A column where only some values have an offset is kept as text: the
+    moment of the others is unknown. Returns the table and {column: its moments}."""
+    zoned = [f.name for f in table.schema if pa.types.is_timestamp(f.type) and f.type.tz]
+    text = [f.name for f in table.schema if pa.types.is_string(f.type)]
+    if not zoned and not text:
+        return table, {}
+    raw = None
+    if zoned:
+        options = {"header": True} if header else {}
+        raw = _duck_csv(utf8, sample_size=-1, dtype=dict.fromkeys(zoned, "VARCHAR"), **options)
+        if raw.num_rows != table.num_rows:
+            raw = None
+    moments: dict[str, pa.Array] = {}
+    for name in [*zoned, *text]:
+        column = raw.column(name) if name in zoned and raw is not None else table.column(name)
+        if name in zoned and raw is None:
+            continue  # cannot happen: the same file read twice; the column stays as DuckDB read it
+        values = column.to_pylist()
+        filled = [v.strip() for v in values if v not in (None, "") and v.strip()]
+        found = [OFFSET_TIME.match(v) for v in filled]
+        hits = sum(1 for m in found if m)
+        if not hits:
+            continue
+        index = table.schema.get_field_index(name)
+        if hits < len(filled):
+            if name in zoned:
+                table = table.set_column(index, name, column)
+            if all(m or PLAIN_TIME.match(v) for v, m in zip(filled, found, strict=True)):
+                with_offset = next(v for v, m in zip(filled, found, strict=True) if m)
+                without = next(v for v, m in zip(filled, found, strict=True) if not m)
+                notes.append(
+                    f"column {name}: {hits} of {len(filled)} times carry a UTC offset and the others do not (for "
+                    f"example {with_offset!r} and {without!r}), so the moment of those is unknown; stored as text, "
+                    "exactly as in the file"
+                )
+            continue
+        if name in decisions.text_columns:
+            if name in zoned:
+                table = table.set_column(index, name, column)
+            notes.append(
+                f"column {name}: kept as text, as it is in the table {decisions.text_columns[name]}, although its "
+                f"values are times with a UTC offset (for example {filled[0]!r}); to store the times, drop the "
+                "table and import again"
+            )
+            continue
+        bad = next((v for v, m in zip(filled, found, strict=True) if _moment(m) is None), None)
+        if bad is not None:  # `2026-02-30`, second 60, offset +99:00: not a time, whatever its form
+            if name in zoned:
+                table = table.set_column(index, name, column)
+            notes.append(
+                f"column {name}: kept as text: {bad!r} looks like a time with a UTC offset but is not a real one "
+                "(no such date, time or offset), so no value of the column is converted"
+            )
+            continue
+        if all(m.group(8) == "Z" for m in found):
+            if name in text:  # DuckDB did not read them as times: read them here, as one moment column
+                table = table.set_column(index, name, _moments(values)[1])
+            continue
+        walls, utc = _moments(values)
+        table = table.set_column(index, name, walls)
+        moments[name] = utc
+        offsets = {_offset(m.group(8)) for m in found}
+        listed = " and ".join(_offset_text(o) for o in sorted(offsets)[:4]) + (", ..." if len(offsets) > 4 else "")
+        note = (
+            f"column {name}: the times carry a UTC offset ({listed}); {name} keeps the clock as written in the file, "
+            f"which gives the shop's day, and the added column {name} (UTC) holds the exact moment"
         )
+        if not _one_zone(offsets):
+            note += "; times from more than one time zone; each day is the day where the sale was written down"
+        notes.append(note)
+    return table, moments
+
+
+MAX_OFFSET = timedelta(hours=14)  # the largest offset in use (Kiribati); -12:00 the smallest
+
+
+def _moment(m: re.Match) -> tuple[datetime, datetime] | None:
+    """The clock as written and the moment in UTC of a value matching OFFSET_TIME; None if it is no real time."""
+    y, mo, d, h, mi, sec, frac, off = m.groups()
+    if off != "Z" and len(off.replace(":", "")) == 5 and int(off.replace(":", "")[3:]) >= 60:
+        return None
+    offset = _offset(off)
+    if not -timedelta(hours=12) <= offset <= MAX_OFFSET:
+        return None
+    try:
+        wall = datetime(int(y), int(mo), int(d), int(h), int(mi), int(sec or 0), int((frac or "0").ljust(6, "0")))
+        return wall, (wall - offset).replace(tzinfo=timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _moments(values: list) -> tuple[pa.Array, pa.Array]:
+    """The clock as written and the moment in UTC of each value (every filled one is a real time, see `_moment`)."""
+    walls, utc = [], []
+    for v in values:
+        m = OFFSET_TIME.match(v.strip()) if v not in (None, "") and v.strip() else None
+        both = _moment(m) if m else None
+        walls.append(both[0] if both else None)
+        utc.append(both[1] if both else None)
+    return pa.array(walls, pa.timestamp("us")), pa.array(utc, pa.timestamp("us", tz="UTC"))
+
+
+def _add_moments(table: pa.Table, moments: dict[str, pa.Array], renamed: dict[str, str], notes: list[str]) -> pa.Table:
+    """Each moment column right after its column, named `<column> (UTC)` (another free name if the file has that)."""
+    for raw_name, utc in moments.items():
+        col = renamed.get(raw_name, raw_name)
+        if col not in table.schema.names:
+            continue
+        name = free_name(f"{col} (UTC)", table.schema.names)
+        if name != f"{col} (UTC)":
+            notes.append(f"column {col}: the file already has a column {col} (UTC), so the exact moment is in {name}")
+        table = table.add_column(table.schema.get_field_index(col) + 1, moment_field(name, col), utc)
     return table
+
+
+# ------------------------------------------------------------------ title lines above the table
+
+LOOK_LINES = 30  # the first lines looked at for title lines and the header
+DATE_TEXT = re.compile(r"^\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}([ T].*)?$")
+
+
+def _typed(v: str) -> bool:
+    """A cell that a header never is: a number, number-like text or a date."""
+    return _number(v) is not None or bool(DATE_TEXT.match(v.strip()))
+
+
+def _cells(line: str, sep: str) -> list[str] | None:
+    try:
+        rows = list(csv.reader([line.rstrip("\r\n")], delimiter=sep))
+    except csv.Error:
+        return None
+    return rows[0] if len(rows) == 1 else []
+
+
+def _title_lines(text: str, notes: list[str], decisions) -> tuple[str, bool]:
+    """A report saved from a spreadsheet often has title lines above its table (`Stock count - 31 Oct 2026,,,`).
+    A later row is taken as the header only when every line above it is clearly not data (empty, or a single filled
+    cell, or at most a quarter of the cells filled), it is all distinct text, and the rows below it have its width
+    and, in at least one column, values a header never has (numbers or dates). The skipped lines are quoted in a
+    note. When the rows below are text only, so that the first line could be the header as well, the file asks.
+    A file whose first line is its header is read as before. Returns the text from the header on, and whether a
+    header was found this way."""
+    lines = text.splitlines(keepends=True)[:LOOK_LINES]
+    if len(lines) < 3 or any('"' in line and line.count('"') % 2 for line in lines):  # a value over several lines
+        return text, False
+    best = None
+    for sep in ",;\t|":
+        rows = [_cells(line, sep) for line in lines]
+        if any(r is None for r in rows):
+            continue
+        widths = [len(r) for r in rows if any(c.strip() for c in r)]
+        width = max(set(widths), key=widths.count) if widths else 0
+        if width >= 2 and widths.count(width) * 5 >= len(widths) * 4 and (best is None or width > best[1]):
+            best = sep, width, rows
+    if best is None:
+        return text, False
+    sep, width, rows = best
+
+    def filled(r: list[str]) -> int:
+        return sum(1 for c in r if c.strip())
+
+    top = 0
+    while top < len(rows) and (filled(rows[top]) <= 1 or filled(rows[top]) * 4 <= width):
+        top += 1
+    if top == 0 or top >= len(rows) - 1 or not any(filled(r) for r in rows[:top]):
+        return text, False  # no title line (only empty lines are left to the reader, as before)
+    head = rows[top]
+    names = [c.strip() for c in head]
+    if len(head) != width or not all(names) or len(set(names)) != len(names) or any(_typed(n) for n in names):
+        return text, False
+    below = [r for r in rows[top + 1 :] if filled(r)]
+    if not below or any(len(r) != width for r in below):
+        return text, False
+    data = below[:-1] if TOTAL_LABEL.match(next((c.strip() for c in below[-1] if c.strip()), "")) else below
+    proof = [
+        names[i]
+        for i in range(width)
+        if any(r[i].strip() for r in data) and all(_typed(r[i]) for r in data if r[i].strip())
+    ]
+    skipped = [", ".join(c.strip() for c in r if c.strip()) for r in rows[:top]]
+    shown = "; ".join(repr(t) for t in skipped if t)
+    if not proof:
+        answer = decisions.answers.get(("header", ""))
+        if answer is None:
+            if not decisions.ask:
+                return text, False
+            raise NeedsAnswer(
+                {
+                    "kind": "header",
+                    "column": None,
+                    "text": f"The file starts with {top} lines that look like a title ({shown}), then a row that "
+                    f"could be the header (line {top + 1}: {', '.join(names[:6])}). The rows below are text only, so "
+                    "nothing shows which row is the header. Which is it?",
+                    "examples": [line.rstrip("\r\n") for line in lines[: top + 2]],
+                    "choices": [
+                        {"id": "below", "label": f"line {top + 1} is the header: leave out the lines above it"},
+                        {"id": "first", "label": "line 1 is the header: read the file as it is"},
+                    ],
+                    "recommended": None,
+                    "why": "the rows below have no numbers or dates that a header never has",
+                }
+            )
+        if answer != "below":
+            return text, False
+        why = "as you answered"
+    else:
+        why = f"the rows below it fit its {width} columns and hold numbers or dates in {', '.join(proof[:3])}"
+    notes.append(f"the header is line {top + 1} ({why}); the {top} lines above it were left out: {shown}")
+    return "".join(text.splitlines(keepends=True)[top:]), True
 
 
 # ------------------------------------------------------------------ a Total row at the end of a report
@@ -617,16 +893,247 @@ def _drop_empty_generated_columns(table: pa.Table) -> pa.Table:
     return table.select(keep) if len(keep) != table.num_columns else table
 
 
-def _fix_thousands(table: pa.Table) -> pa.Table:
-    """'1,234.50' arrives as text because of the comma. Make it a number when every value looks like one."""
-    for i, field in enumerate(table.schema):
-        if not pa.types.is_string(field.type):
+# ------------------------------------------------------------------ numbers written for people
+
+CURRENCY = r"US\$|[$€£¥]|USD|EUR|GBP|CHF|CAD|AUD|NZD|JPY|SEK|NOK|DKK|PLN|CZK"
+PEOPLE_NUMBER = re.compile(
+    rf"^(?P<open>\()?\s*(?P<sign>[-+−])?\s*(?P<cur>{CURRENCY})?\s*(?P<sign2>[-+−])?\s*"
+    rf"(?P<body>\d(?:[\d.,' \u00a0\u202f]*\d)?)\s*(?P<cur2>{CURRENCY})?\s*(?P<trail>-)?\s*(?P<close>\))?$"
+)
+GROUPS = (",", ".", "'", " ", "\u00a0", "\u202f")
+IDENTIFIER_NAME = re.compile(
+    r"(^|[ _-])(id|code|sku|ean|upc|gtin|isbn|iban|bic|zip|postcode|postal|plz|phone|tel|telephone|mobile|fax|ref|"
+    r"reference)([ _-]|$)|(^|[ _-])(number|no\.?|nr|#)$",
+    re.IGNORECASE,
+)
+DECIMAL_MARKS = {"point": ".", "comma": ","}
+
+
+@dataclass
+class _Amount:
+    text: str
+    readings: dict  # decimal mark -> (thousands separator or "", Decimal)
+    currency: str | None
+    negative_style: str | None  # "brackets", "sign" or None
+    formatted: bool  # something DuckDB does not read: a currency, brackets, a separator, a trailing minus
+
+
+def _readings(body: str) -> dict:
+    out = {}
+    for mark in (".", ","):
+        whole, frac = body, ""
+        if mark in body and body.rfind(mark) == max(body.rfind(c) for c in (".", ",", "'", " ", "\u00a0", "\u202f")):
+            whole, frac = body[: body.rfind(mark)], body[body.rfind(mark) + 1 :]
+            if not frac.isdigit():
+                continue
+        seps = {c for c in whole if not c.isdigit()}
+        if not seps:
+            group = ""
+        elif (
+            len(seps) == 1
+            and (g := next(iter(seps))) != mark
+            and re.fullmatch(rf"\d{{1,3}}({re.escape(g)}\d{{3}})+", whole)
+        ):
+            group = g
+        else:
             continue
-        values = [v for v in table.column(i).to_pylist() if v not in (None, "")]
-        if values and all(THOUSANDS.match(v) for v in values):
-            cleaned = [None if v in (None, "") else v.replace(",", "") for v in table.column(i).to_pylist()]
-            numbers = pa.array(cleaned, pa.string()).cast(pa.float64())
-            table = table.set_column(i, field.name, numbers)
+        out[mark] = (group, decimal.Decimal(whole.replace(group, "") + ("." + frac if frac else "")))
+    return out
+
+
+def _amount(v: str) -> _Amount | None:
+    m = PEOPLE_NUMBER.match(v.strip())
+    if not m or bool(m.group("open")) != bool(m.group("close")):
+        return None
+    if m.group("cur") and m.group("cur2"):
+        return None
+    signs = [x for x in (m.group("sign"), m.group("sign2"), m.group("trail")) if x]
+    if len(signs) > 1 or (signs and m.group("open")):
+        return None
+    readings = _readings(m.group("body"))
+    if not readings:
+        return None
+    negative = bool(m.group("open")) or any(x in ("-", "−") for x in signs)
+    if negative:
+        readings = {k: (g, -n) for k, (g, n) in readings.items()}
+    body = m.group("body")
+    return _Amount(
+        text=v.strip(),
+        readings=readings,
+        currency=m.group("cur") or m.group("cur2"),
+        negative_style="brackets" if m.group("open") else "sign" if negative else None,
+        formatted=bool(
+            m.group("cur")
+            or m.group("cur2")
+            or m.group("open")
+            or m.group("trail")
+            or re.search(r"[,' \u00a0\u202f]", body)
+            or "−" in signs
+        ),
+    )
+
+
+def _identifier(name: str, values: list[str]) -> bool:
+    """Codes are never numbers: an id-like column name, a leading zero (`00412`), a phone number (`+44 20 ...`)."""
+    if IDENTIFIER_NAME.search(name):
+        return True
+    for v in values:
+        digits = re.match(r"^[(\s$€£¥A-Z]*([-+−]?)\s*(\d+)", v.strip())
+        if v.strip().startswith("+") and sum(c.isdigit() for c in v) >= 7:
+            return True
+        if (
+            digits
+            and len(digits.group(2)) > 1
+            and digits.group(2).startswith("0")
+            and not re.match(r"^0[.,]\d", v.strip().lstrip("($€£¥-−+ "))
+        ):
+            return True
+    return False
+
+
+def _marks(amounts: list[_Amount]) -> set[str]:
+    """The decimal marks every value can be read with, one thousands separator for the whole column."""
+    marks = set.intersection(*(set(a.readings) for a in amounts))
+    return {mark for mark in marks if len({a.readings[mark][0] for a in amounts if a.readings[mark][0]}) <= 1}
+
+
+def _column_marks(table: pa.Table) -> dict[str, set[str]]:
+    """For each text column whose every value is a number written for people: the decimal marks it can be read with."""
+    out = {}
+    for f in table.schema:
+        if not pa.types.is_string(f.type):
+            continue
+        values = [v for v in table.column(f.name).to_pylist() if v not in (None, "")]
+        amounts = [_amount(v) for v in values]
+        if values and all(amounts) and any(a.formatted for a in amounts) and not _identifier(f.name, values):
+            out[f.name] = _marks(amounts)
+    return out
+
+
+def raw_number_marks(path: Path) -> dict[str, set[str]]:
+    """The decimal marks of the number columns of another file of the export, to settle `1,234` in this one."""
+    try:
+        text = _decode(path.read_bytes())
+    except OSError:
+        return {}
+    with tempfile.TemporaryDirectory() as tmp:
+        utf8 = Path(tmp) / "data.csv"
+        utf8.write_text(text, encoding="utf-8", newline="")
+        try:
+            return _column_marks(_duck_csv(utf8, sample_size=-1, all_varchar=True))
+        except duckdb.Error:
+            return {}
+
+
+def _mark_question(name: str, values: list[str]) -> dict:
+    v = next((x for x in values if re.search(r"\d[.,]\d{3}(?!\d)", x)), values[0])
+    point, comma = (_amount(v).readings.get(m) for m in (".", ","))
+    say = lambda r: "not a number" if r is None else f"{r[1]:,}".replace(",", " ")  # noqa: E731
+    return {
+        "kind": "decimal_mark",
+        "column": name,
+        "text": f"Column {name}: every value can be read with a decimal point or a decimal comma, so {v} is "
+        f"{say(point)} or {say(comma)}. Which is it?",
+        "examples": values[:3],
+        "choices": [
+            {"id": "point", "label": f"decimal point: {v} is {say(point)}"},
+            {"id": "comma", "label": f"decimal comma: {v} is {say(comma)}"},
+            {"id": "text", "label": "keep the column as text"},
+        ],
+        "recommended": None,
+        "why": "nothing in the file or the other files of its export shows which; the computer's language settings "
+        "are not proof",
+    }
+
+
+def _numbers(table: pa.Table, path: Path, notes: list[str], decisions: Decisions) -> pa.Table:
+    """Text columns of numbers written for people: currency signs (`$1,234.50`, `12,00 €`), brackets or a trailing
+    minus for negatives, thousands separators, a decimal comma. A column is converted only when every filled value
+    fits one format; a column that holds several formats or currencies stays text, with a note. `1,234` and `1.234`
+    can be read two ways: the column's own values decide, then the other files of the export, then the file's other
+    number columns; otherwise the file asks. Codes (an id-like name, leading zeros, phone numbers) are never
+    converted, and neither is a column that is text in the table the file goes into."""
+    marks_of = _column_marks(table)
+    sibling_marks: list | None = None
+    for f in table.schema:
+        if not pa.types.is_string(f.type):
+            continue
+        name = f.name
+        values = [v for v in table.column(name).to_pylist() if v not in (None, "")]
+        if not values or _identifier(name, values):
+            continue
+        amounts = [_amount(v) for v in values]
+        parsed = [a for a in amounts if a]
+        if not any(a.formatted for a in parsed):
+            continue
+        if len(parsed) < len(values):
+            if len(parsed) * 2 >= len(values):
+                odd = next(v for v, a in zip(values, amounts, strict=True) if a is None)
+                notes.append(f"column {name}: kept as text: most values are numbers, but not all ({odd!r})")
+            continue
+        if name in decisions.text_columns:
+            notes.append(
+                f"column {name}: kept as text, as it is in the table {decisions.text_columns[name]}, although its "
+                f"values are numbers (for example {values[0]!r}); to store numbers, drop the table and import again"
+            )
+            continue
+        currencies = sorted({a.currency for a in parsed if a.currency})
+        if len(currencies) > 1:
+            example = next(a.text for a in parsed if a.currency == currencies[1])
+            notes.append(
+                f"column {name}: kept as text: it holds amounts in more than one currency ({', '.join(currencies)}; "
+                f"for example {example!r}), which are not one number"
+            )
+            continue
+        marks = marks_of.get(name, set())
+        if not marks:
+            styles = {tuple(sorted((m, g) for m, (g, _) in a.readings.items())): a.text for a in parsed}
+            a, b = list(styles.values())[:2]
+            notes.append(f"column {name}: kept as text: its values are written in more than one format ({a!r}, {b!r})")
+            continue
+        why = None
+        if len(marks) == 2:
+            answer = decisions.answers.get(("decimal_mark", name))
+            if answer == "text":
+                notes.append(f"column {name}: kept as text, as you answered")
+                continue
+            if answer in DECIMAL_MARKS:
+                marks, why = {DECIMAL_MARKS[answer]}, "as you answered"
+            else:
+                if sibling_marks is None:
+                    sibling_marks = [(p.name, raw_number_marks(p)) for p in decisions.siblings() if p != path]
+                seen = {m for _, ms in sibling_marks if len(ms.get(name, set())) == 1 for m in ms[name]}
+                if len(seen) == 1:
+                    source = next(n for n, ms in sibling_marks if ms.get(name) == seen)
+                    marks, why = seen, f"as {source} of the same export shows"
+                else:
+                    others = {m for c, ms in marks_of.items() if c != name and len(ms) == 1 for m in ms}
+                    if len(others) == 1 and not seen:
+                        marks, why = others, "as the file's other number columns show"
+                    elif not decisions.ask:
+                        continue
+                    else:
+                        raise NeedsAnswer(_mark_question(name, values))
+        mark = next(iter(marks))
+        numbers = [a.readings[mark][1] for a in parsed]
+        group = next((a.readings[mark][0] for a in parsed if a.readings[mark][0]), "")
+        it = iter(numbers)  # always a double, as before: a later file of the export may have decimals
+        out = [None if v in (None, "") else float(next(it)) for v in table.column(name).to_pylist()]
+        col = pa.array(out, pa.float64())
+        table = table.set_column(table.schema.get_field_index(name), name, col)
+        how = [f"decimal {'point' if mark == '.' else 'comma'}"]
+        if group:
+            how.append(
+                "thousands separator " + {" ": "space", "\u00a0": "space", "\u202f": "space"}.get(group, repr(group))
+            )
+        if currencies:
+            how.append(f"the currency {currencies[0]} removed")
+        if any(a.negative_style == "brackets" for a in parsed):
+            how.append("brackets read as minus")
+        if why:
+            how.append(why)
+        example = next((a.text for a in parsed if a.formatted), values[0])
+        notes.append(f"column {name}: read as numbers ({'; '.join(how)}), for example {example!r}")
     return table
 
 
