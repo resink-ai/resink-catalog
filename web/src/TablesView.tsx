@@ -1,13 +1,30 @@
 import { useEffect, useState } from "react";
 import { api, type Author, type Details, type Explore, type Note, type Sample, type TableInfo } from "./api";
-import { Badge, DataTable, ErrorNote } from "./components";
-import { bytes } from "./format";
+import { Badge, DataTable, ErrorNote, statusTone, statusWords, typeWords } from "./components";
+import { bytes, fileName, plural } from "./format";
+import { Icon } from "./icons";
+import { importNotes } from "./importNotes";
 import { ProfilePanel } from "./ProfilePanel";
 import { PushPanel } from "./PushPanel";
 import { Versions } from "./Versions";
 import { Tree } from "./Tree";
 
-type Tab = "schema" | "sample" | "details" | "profile" | "snapshots" | "push" | "notes";
+type Tab = "rows" | "columns" | "notes" | "versions" | "profile" | "cloud";
+
+const TABS: [Tab, string][] = [
+  ["rows", "Rows"],
+  ["columns", "Columns"],
+  ["notes", "Notes"],
+  ["versions", "Versions"],
+  ["profile", "Data profile"],
+  ["cloud", "Cloud"],
+];
+
+/** "shop.orders" is shown as the data set "orders" in the folder "shop". */
+export const splitName = (name: string) => {
+  const i = name.indexOf(".");
+  return i < 0 ? { folder: "", short: name } : { folder: name.slice(0, i), short: name.slice(i + 1) };
+};
 
 export function TablesView({ selected, go }: { selected: string | null; go: (to: string) => void }) {
   const [data, setData] = useState<Explore | null>(null);
@@ -22,22 +39,22 @@ export function TablesView({ selected, go }: { selected: string | null; go: (to:
   const empty = data.namespaces.length === 0;
   return (
     <div className={`split${selected ? " has-selection" : ""}`}>
-      <section aria-label="Tables" className="list">
-        <h2>Tables</h2>
+      <section aria-label="Data sets" className="list">
+        <h2>Data sets</h2>
         {empty && (
           <p className="muted">
-            No tables yet. Add a folder of CSV or Parquet files under <a href="/folders" onClick={(e) => { e.preventDefault(); go("/folders"); }}>Folders</a>.
+            No data yet. Add a folder of CSV, Parquet or SQLite files under <a href="/data/folders" onClick={(e) => { e.preventDefault(); go("/data/folders"); }}>Folders</a>.
           </p>
         )}
         {!empty && <Tree data={data} selected={selected} go={go} />}
       </section>
-      <section aria-label="Table detail" className="detail">
+      <section aria-label="Data set" className="detail">
         {selected && (
-          <button className="ghost back" onClick={() => go("/tables")}>
-            ← All tables
+          <button className="ghost back" onClick={() => go("/data")}>
+            ← All data sets
           </button>
         )}
-        {selected ? <TableDetail key={selected} name={selected} go={go} /> : <p className="muted">Select a table.</p>}
+        {selected ? <TableDetail key={selected} name={selected} go={go} /> : <p className="muted">Choose a data set.</p>}
       </section>
     </div>
   );
@@ -61,11 +78,11 @@ function TableActions({ name, go }: { name: string; go?: (to: string) => void })
     }
   };
   return (
-    <div className="row" aria-label="Table actions">
+    <div className="row" aria-label="Data set actions">
       {mode === null && (
         <>
           <button onClick={() => { setMode("rename"); setTo(name); }}>Rename</button>
-          <button onClick={() => setMode("drop")}>Drop table</button>
+          <button className="danger" onClick={() => setMode("drop")}>Delete…</button>
         </>
       )}
       {mode === "rename" && (
@@ -73,7 +90,7 @@ function TableActions({ name, go }: { name: string; go?: (to: string) => void })
           className="row"
           onSubmit={(e) => {
             e.preventDefault();
-            void run(async () => `/tables/${(await api.renameTable(name, to.trim())).to}`);
+            void run(async () => `/data/${(await api.renameTable(name, to.trim())).to}`);
           }}
         >
           <label htmlFor="new-name">New name</label>
@@ -85,13 +102,13 @@ function TableActions({ name, go }: { name: string; go?: (to: string) => void })
         </form>
       )}
       {mode === "drop" && (
-        <div role="alertdialog" aria-label={`Drop ${name}`} className="row">
+        <div role="alertdialog" aria-label={`Delete ${splitName(name).short}`} className="row confirm">
           <span>
-            Drop <code>{name}</code> and delete its data? The files it came from stay and are marked dropped; scan offers to import
-            them again or to forget them.
+            Delete <strong>{splitName(name).short}</strong> from the app? The files it came from stay on your computer, untouched; Folders
+            offers to import them again or to forget them.
           </span>
-          <button className="danger" disabled={busy} onClick={() => void run(async () => { await api.dropTable(name); return "/tables"; })}>
-            Drop table
+          <button className="danger" disabled={busy} onClick={() => void run(async () => { await api.dropTable(name); return "/data"; })}>
+            Delete
           </button>
           <button onClick={() => setMode(null)}>Cancel</button>
         </div>
@@ -102,57 +119,155 @@ function TableActions({ name, go }: { name: string; go?: (to: string) => void })
 }
 
 export function TableDetail({ name, go }: { name: string; go?: (to: string) => void }) {
-  const [tab, setTab] = useState<Tab>("schema");
+  const [tab, setTab] = useState<Tab>("rows");
   const [info, setInfo] = useState<TableInfo | null>(null);
   const [sample, setSample] = useState<Sample | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [sampleError, setSampleError] = useState<string | null>(null); // the rows could not be read: the rest of the page still works
   const reload = () => api.table(name).then(setInfo).catch((e) => setError(e.message));
 
   useEffect(() => {
     api.table(name).then(setInfo).catch((e) => setError(e.message));
   }, [name]);
   useEffect(() => {
-    if (tab === "sample" && !sample) api.sample(name).then(setSample).catch((e) => setError(e.message));
-  }, [tab, sample, name]);
+    if (tab === "rows" && !sample && !sampleError) api.sample(name).then(setSample).catch((e) => setSampleError(e.message));
+  }, [tab, sample, sampleError, name]);
 
   if (error) return <ErrorNote error={error} />;
   if (!info) return <p className="muted">Loading…</p>;
+  const { folder, short } = splitName(info.name);
+  const current = info.snapshots.length ? info.snapshots[info.snapshots.length - 1] : null;
+  const link = (to: string, label: string) => (
+    <a href={to} onClick={(e) => { e.preventDefault(); go?.(to); }}>
+      {label}
+    </a>
+  );
   return (
     <div>
-      <h2>
-        {info.name}{" "}
-        {info.push_ready ? <Badge tone="ok">ready to push</Badge> : <Badge tone="warn">not pushable: {info.push_blockers.join(", ")}</Badge>}
-      </h2>
-      <div className="row">
-        <button className="primary" onClick={() => go?.(`/sql?table=${encodeURIComponent(info.name)}`)}>
-          Query this table
-        </button>
+      <nav aria-label="Where this is" className="crumbs">
+        {link("/data", "Data")} <span aria-hidden="true">›</span> <span>{folder || "Data sets"}</span> <span aria-hidden="true">›</span> <span>{short}</span>
+      </nav>
+      <div className="obj-head">
+        <h2>{short}</h2>
+        <div className="row">
+          <button className="primary" onClick={() => go?.(`/queries?table=${encodeURIComponent(info.name)}`)}>
+            Open in Queries
+          </button>
+        </div>
       </div>
+      <p className="obj-facts muted">
+        {current && <span><b>{current.total_records.toLocaleString()}</b> rows</span>}
+        <span><b>{info.schema.length}</b> {info.schema.length === 1 ? "column" : "columns"}</span>
+        {info.details && <span>Updated <b>{when(info.details.last_updated_ms)}</b></span>}
+      </p>
       <TableActions name={info.name} go={go} />
-      {info.tags.length > 0 && <TagList tags={info.tags} />}
-      <div role="tablist" aria-label="Table views" className="tabs">
-        {(["schema", "sample", "details", "profile", "snapshots", "push", "notes"] as Tab[]).map((t) => (
+      <ImportNote table={info.name} />
+      <div className="obj-body">
+      <div className="obj-main">
+      <div role="tablist" aria-label="Data set views" className="tabs">
+        {TABS.map(([t, label]) => (
           <button key={t} role="tab" aria-selected={tab === t} onClick={() => setTab(t)}>
-            {t === "schema" ? "Schema" : t === "sample" ? "Sample rows" : t === "details" ? "Details" : t === "profile" ? "Data profile" : t === "push" ? "Push" : t === "snapshots" ? "Snapshot history" : `Notes and tags (${info.notes_total + info.tags.length})`}
+            {t === "notes" ? `${label} (${info.notes_total})` : label}
           </button>
         ))}
       </div>
       <div role="tabpanel">
-        {tab === "schema" && (
-          <DataTable
-            caption="Schema"
-            columns={["column", "type", "required", "about"]}
-            rows={info.schema.map((f) => [f.name, f.type, f.required ? "yes" : "no", f.about ?? ""])}
-          />
+        {tab === "rows" &&
+          (sample ? (
+            <>
+              <DataTable caption="Rows" columns={sample.columns} rows={sample.rows} />
+              <p className="muted small">
+                Showing {plural(sample.rows.length, "row")}
+                {current ? ` of ${current.total_records.toLocaleString()}` : ""}. To see, filter or add up all rows, {link(`/queries?table=${encodeURIComponent(info.name)}`, "open it in Queries")}.
+              </p>
+            </>
+          ) : sampleError ? (
+            <ErrorNote error={sampleError} />
+          ) : (
+            <p className="muted">Loading…</p>
+          ))}
+        {tab === "columns" && (
+          <>
+            <DataTable caption="Columns" columns={["Column", "Holds", "About"]} rows={info.schema.map((f) => [f.name, typeWords(f.type), f.about ?? ""])} />
+            <ForDevelopers info={info} />
+          </>
         )}
-        {tab === "sample" && (sample ? <DataTable caption="Sample rows" columns={sample.columns} rows={sample.rows} /> : <p className="muted">Loading…</p>)}
-        {tab === "details" && <DetailsPanel d={info.details} go={go} />}
-        {tab === "push" && <PushPanel name={info.name} blockers={info.push_blockers} />}
+        {tab === "cloud" && <PushPanel name={info.name} blockers={info.push_blockers} />}
         {tab === "profile" && <ProfilePanel name={info.name} />}
-        {tab === "snapshots" && <Versions name={info.name} snapshots={info.snapshots} go={go} />}
+        {tab === "versions" && <Versions name={info.name} snapshots={info.snapshots} go={go} />}
         {tab === "notes" && <Annotations info={info} onChange={() => void reload()} />}
       </div>
+      </div>
+      <AboutPanel info={info} go={go} openNotes={() => setTab("notes")} />
+      </div>
     </div>
+  );
+}
+
+/** What the last import of this data set said, such as rows it left out; shown on the data set, not only in Folders. */
+export function ImportNote({ table }: { table: string }) {
+  const n = importNotes(table);
+  if (!n) return null;
+  return (
+    <div className="import-note" role="note" aria-label="From the last import">
+      <Icon name="info" />
+      <div>
+        <strong>From the last import</strong> <span className="muted small">{new Date(n.at).toLocaleString()}</span>
+        <ul>
+          {n.notes.map((x) => (
+            <li key={x}>{x}</li>
+          ))}
+        </ul>
+      </div>
+    </div>
+  );
+}
+
+const WORST = ["error", "missing", "waiting", "clash", "skipped", "changed"];
+
+/** About, beside the rows: its state, where it lives, what it was made from, and its notes. */
+export function AboutPanel({ info, go, openNotes }: { info: TableInfo; go?: (to: string) => void; openNotes: () => void }) {
+  const d = info.details;
+  const worst = d ? WORST.find((w) => d.sources.some((s) => s.status === w)) : undefined;
+  return (
+    <aside className="about-panel card" aria-label="About">
+      <h3>About</h3>
+      {d && (
+        <p>
+          {worst ? <Badge tone={statusTone(worst)}>{statusWords(worst)}</Badge> : <Badge tone="ok">{d.sources.length ? "Up to date" : "Not from a file"}</Badge>}
+        </p>
+      )}
+      {d && <DetailsPanel d={d} go={go} />}
+      <p>
+        {plural(info.notes_total, "note")}{" "}
+        <button className="ghost small" onClick={openNotes}>
+          {info.notes_total ? "Read the notes" : "Add a note"}
+        </button>
+      </p>
+    </aside>
+  );
+}
+
+/** The engine's words, for people who write SQL or use the catalog from other tools; folded away by default. */
+export function ForDevelopers({ info }: { info: TableInfo }) {
+  const d = info.details;
+  return (
+    <details className="dev">
+      <summary>For developers</summary>
+      <dl className="facts" aria-label="For developers">
+        <div><dt>SQL name</dt><dd><code>{info.name}</code></dd></div>
+        {d && (
+          <>
+            <div><dt>Namespace</dt><dd><code>{d.namespace}</code></dd></div>
+            <div><dt>Format</dt><dd>{d.format}</dd></div>
+            <div><dt>Location</dt><dd><code>{d.location}</code></dd></div>
+            <div><dt>Data files</dt><dd>{d.data_files.toLocaleString()}</dd></div>
+          </>
+        )}
+        <div><dt>Snapshots</dt><dd>{info.snapshots.length.toLocaleString()}</dd></div>
+      </dl>
+      <DataTable caption="Schema" columns={["column", "type", "required"]} rows={info.schema.map((f) => [f.name, f.type, f.required ? "yes" : "no"])} />
+    </details>
   );
 }
 
@@ -160,11 +275,8 @@ const when = (ms: number) => new Date(ms).toLocaleString();
 
 export function DetailsPanel({ d, go }: { d: Details; go?: (to: string) => void }) {
   const rows: [string, React.ReactNode][] = [
-    ["Namespace", d.namespace],
-    ["Size on disk", `${bytes(d.size_bytes)} (${d.size_bytes.toLocaleString()} bytes)`],
-    ["Data files", d.data_files.toLocaleString()],
-    ["Format", d.format],
-    ["Location", <code key="l">{d.location}</code>],
+    ["Folder", d.namespace],
+    ["Size on disk", bytes(d.size_bytes)],
     ["Created", when(d.created_ms)],
     ["Last changed", when(d.last_updated_ms)],
     ["Last import", d.last_import ? new Date(d.last_import).toLocaleString() : "never imported from a file"],
@@ -176,7 +288,7 @@ export function DetailsPanel({ d, go }: { d: Details; go?: (to: string) => void 
           This table is {d.superseded}.
         </p>
       )}
-      <dl className="facts" aria-label="Details">
+      <dl className="facts" aria-label="Facts">
         {rows.map(([k, v]) => (
           <div key={k}>
             <dt>{k}</dt>
@@ -184,16 +296,16 @@ export function DetailsPanel({ d, go }: { d: Details; go?: (to: string) => void 
           </div>
         ))}
       </dl>
-      <h3>Source files</h3>
+      <h4>Made from</h4>
       {d.sources.length === 0 ? (
-        <p className="muted">This table was not imported from a file.</p>
+        <p className="muted">This data set was not imported from a file.</p>
       ) : (
-        <ul aria-label="Source files">
+        <ul aria-label="Source files" className="sources">
           {d.sources.map((s) => (
             <li key={s.id}>
-              <code>{s.path}</code>
-              {s.member ? ` (table ${s.member})` : ""} <Badge tone={s.status === "imported" ? "ok" : "warn"}>{s.status}</Badge>{" "}
-              <a href="/folders" onClick={(e) => { e.preventDefault(); go?.("/folders"); }}>Open in Folders</a>
+              <code title={s.path}>{fileName(s.path)}</code>
+              {s.member ? ` (${s.member})` : ""} <Badge tone={statusTone(s.status)}>{statusWords(s.status)}</Badge>{" "}
+              <a href="/data/folders" onClick={(e) => { e.preventDefault(); go?.("/data/folders"); }}>Open in Folders</a>
             </li>
           ))}
         </ul>
@@ -206,30 +318,16 @@ export function DetailsPanel({ d, go }: { d: Details; go?: (to: string) => void 
 export function AuthorBadge({ author }: { author: Author }) {
   return author === "ai" ? (
     <Badge tone="info">
-      <span aria-label="written by ai">ai</span>
+      <span aria-label="written by ai">Written by AI</span>
     </Badge>
   ) : (
-    <Badge tone="ok">
-      <span aria-label="written by you">you</span>
+    <Badge tone="plain">
+      <span aria-label="written by you">Written by you</span>
     </Badge>
-  );
-}
-
-export function TagList({ tags }: { tags: { tag: string; source: Author }[] }) {
-  return (
-    <ul className="tag-list" aria-label="Tags">
-      {tags.map((t) => (
-        <li key={t.tag} className={`tag ${t.source}`}>
-          {t.tag}
-          {t.source === "ai" && <span className="tag-ai" aria-label="written by ai">ai</span>}
-        </li>
-      ))}
-    </ul>
   );
 }
 
 function Annotations({ info, onChange }: { info: TableInfo; onChange: () => void }) {
-  const [tag, setTag] = useState("");
   const [note, setNote] = useState("");
   const [target, setTarget] = useState(info.name);
   const [error, setError] = useState<string | null>(null);
@@ -249,30 +347,16 @@ function Annotations({ info, onChange }: { info: TableInfo; onChange: () => void
   return (
     <div>
       <ErrorNote error={error} />
-      <h3>Tags</h3>
-      <ul className="tag-list" aria-label="Tags (editable)">
-        {info.tags.map((t) => (
-          <li key={t.id} className={`tag ${t.source}`}>
-            {t.tag} <AuthorBadge author={t.source} />
-            <button className="ghost small" aria-label={`Remove tag ${t.tag}`} onClick={() => void run(() => api.removeTag(t.id))}>
-              ×
-            </button>
-          </li>
-        ))}
-      </ul>
-      <form className="row" onSubmit={(e) => { e.preventDefault(); if (tag.trim()) void run(async () => { await api.addTags(info.name, tag.split(",")); setTag(""); }); }}>
-        <label htmlFor="new-tag">Add tags (comma separated)</label>
-        <input id="new-tag" value={tag} onChange={(e) => setTag(e.target.value)} />
-        <button type="submit" disabled={!tag.trim()}>Add</button>
-      </form>
-      <h3>Notes</h3>
+      <p className="muted small">
+        Notes say what the data means: units, quirks, how it is used. Your AI reads them and can add its own, marked “Written by AI”.
+      </p>
       {notes.length === 0 && <p className="muted">No notes yet.</p>}
       <ul className="notes">
         {notes.map((n) => (
           <li key={n.id} className={`note ${n.author}`}>
             <div className="row between">
               <span>
-                <AuthorBadge author={n.author} /> <strong>{n.target === info.name ? "table" : n.target.slice(info.name.length + 1)}</strong>{" "}
+                <AuthorBadge author={n.author} /> <strong>{n.target === info.name ? "the data set" : `column ${n.target.slice(info.name.length + 1)}`}</strong>{" "}
                 <span className="muted small">{new Date(n.created_at).toLocaleString()}</span>
               </span>
               <button className="ghost small" aria-label={`Delete note ${n.id}`} onClick={() => void run(() => api.removeNote(n.id))}>
@@ -300,7 +384,7 @@ function Annotations({ info, onChange }: { info: TableInfo; onChange: () => void
         <div className="row">
           <label htmlFor="note-target">About</label>
           <select id="note-target" value={target} onChange={(e) => setTarget(e.target.value)}>
-            <option value={info.name}>the table</option>
+            <option value={info.name}>the data set</option>
             {info.schema.map((f) => (
               <option key={f.name} value={`${info.name}.${f.name}`}>
                 column {f.name}
