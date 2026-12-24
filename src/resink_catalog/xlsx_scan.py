@@ -25,6 +25,7 @@ ENCRYPTED = "EncryptionInfo".encode("utf-16-le")
 CHUNK = 1 << 16
 
 REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+STRICT = "http://purl.oclc.org/ooxml/"  # the namespaces of a "Strict Open XML Spreadsheet"
 KINDS = {
     "worksheet": "worksheet",
     "chartsheet": "chartsheet",
@@ -57,6 +58,7 @@ class SheetScan:
     no_result: list[str] = field(default_factory=list)  # formula cells without a saved result
     tables: list[TableScan] = field(default_factory=list)
     pivot: bool = False
+    missing: bool = False  # listed in the workbook, but its part is not in the file
     outside_tables: int = 0  # filled cells outside its Excel Tables, other than title lines above them
 
 
@@ -228,6 +230,13 @@ def _scan(z: zipfile.ZipFile, name: str) -> WorkbookScan:
         book = main[0].lstrip("/") if main else None
     if book is None or book not in r.names:
         raise ReadError(f"{name} has no workbook in it: it is not an Excel workbook")
+    root: list[str] = []
+    r.parse(book, start=lambda tag, attrs: root.append(tag) if not root else None)
+    if root and root[0].startswith(STRICT):
+        raise ReadError(
+            f"{name} is saved as a Strict Open XML Spreadsheet, which this version does not read: open it in Excel "
+            "and save it as an Excel Workbook (.xlsx) (File > Save As), then import it again"
+        )
     rels = r.rels(book)
     out = WorkbookScan(sheets=[], macros=any(p.lower().endswith("vbaproject.bin") for p in r.names))
     for tag, a in r.elements(book):
@@ -248,6 +257,8 @@ def _scan(z: zipfile.ZipFile, name: str) -> WorkbookScan:
     for s in out.sheets:
         if s.kind == "worksheet" and s.part in r.names:
             _scan_sheet(r, s, empty)
+        elif s.kind == "worksheet":
+            s.missing = True
     return out
 
 
@@ -377,6 +388,14 @@ def sheet_members(book: WorkbookScan) -> list[tuple[str, str | None]]:
             out.append((s.name, f"a {s.kind}: it holds macros or dialogs, not data"))
         elif s.state != "visible":
             out.append((s.name, "hidden in Excel: to import it, unhide it in Excel (right-click a sheet tab > Unhide)"))
+        elif s.missing:
+            out.append(
+                (
+                    s.name,
+                    "listed in the workbook, but its cells are not in the file (the file is damaged): open it in "
+                    "Excel or LibreOffice, save it, and import it again",
+                )
+            )
         elif s.pivot:
             out.append(
                 (

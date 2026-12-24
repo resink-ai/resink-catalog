@@ -220,3 +220,38 @@ def test_one_workbook_is_imported_by_its_folder(tmp_path, catalog, capsys):
         catalog.import_file(path)
     assert main(["import", str(path), "--home", str(tmp_path / "h")]) != 0
     assert "add its folder" in capsys.readouterr().err
+
+
+def test_a_strict_open_xml_workbook_is_refused_with_what_to_do(tmp_path):
+    book = Book().sheet("S", rows([["a"], [1]]))
+    parts = book.parts()
+    for name in ("xl/workbook.xml", "xl/worksheets/sheet1.xml"):
+        parts[name] = (
+            parts[name]
+            .replace(
+                "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+                "http://purl.oclc.org/ooxml/spreadsheetml/main",
+            )
+            .replace(
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+                "http://purl.oclc.org/ooxml/officeDocument/relationships",
+            )
+        )
+    f = tmp_path / "strict.xlsx"
+    with zipfile.ZipFile(f, "w") as z:
+        for name, body in parts.items():
+            z.writestr(name, body)
+    with pytest.raises(ReadError, match="Strict Open XML Spreadsheet.*save it as an Excel Workbook"):
+        scan(f)
+
+
+def test_a_sheet_whose_part_is_missing_is_not_called_empty(tmp_path):
+    parts = Book().sheet("A", rows([["a"], [1]])).sheet("B", rows([["b"], [2]])).parts()
+    del parts["xl/worksheets/sheet2.xml"]
+    f = tmp_path / "damaged.xlsx"
+    with zipfile.ZipFile(f, "w") as z:
+        for name, body in parts.items():
+            z.writestr(name, body)
+    m = members(f)
+    assert m["A"] == NOT_YET
+    assert m["B"].startswith("listed in the workbook, but its cells are not in the file (the file is damaged)")
