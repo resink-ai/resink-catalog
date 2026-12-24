@@ -1703,8 +1703,8 @@ def check_owner_path():
     """The path the owner cares about, with the fictional shop of the acceptance tests and its answer key: install,
     choose the shop folder (the system window's answer injected), import, answer the waiting questions, read the
     October total; the next month's files arrive (the corrected October export, November); quit, upgrade, the
-    same total. With the Excel stage, one month's workbook and a folder of monthly workbooks are dropped on the window first
-    (a real drop, handled by the page). The page's part goes through the engine's API, as the screens do."""
+    same total. With the Excel stage, one month's workbook and a folder of monthly workbooks are dropped on the window
+    first (a real drop, handled by the page). The page's part goes through the engine's API, as the screens do."""
     shop = Path(ARGS.fixtures) / "shop"
     if not (shop / "answer_key.json").exists():
         record("the owner's path", False, f"no shop fixture in {shop}")
@@ -1785,7 +1785,9 @@ def check_owner_path():
             kept["dropped workbook"] = total
             item(
                 "one workbook dropped on the window is imported at once, with the right total",
-                rows == want["rows"] and total == want["sum_Total"] and all(s["status"] == "imported" for s in got_file),
+                rows == want["rows"]
+                and total == want["sum_Total"]
+                and all(s["status"] == "imported" for s in got_file),
                 f"{workbook.name}: {[(s.get('member'), s['status'], s['target_table']) for s in got_file]}; {rows} "
                 f"orders, Total {total}; the answer key {want['rows']} orders, {want['sum_Total']}; questions {asked}; "
                 f"{time.time() - t:.1f}s after the window was ready",
