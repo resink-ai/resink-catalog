@@ -9,7 +9,7 @@ from contextlib import closing
 from pathlib import Path
 
 HOME_ENV = "RESINK_CATALOG_HOME"
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 
 # Our own tables (design section 5). Iceberg metadata lives in PyIceberg's SQL catalog tables in the same file.
@@ -57,6 +57,10 @@ CREATE TABLE IF NOT EXISTS superseded (  -- a table whose files now go to an exp
     table_name TEXT PRIMARY KEY,
     since TEXT NOT NULL,
     goes_to TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS local_only (  -- a pushed table kept on this computer only, as answered (schema version 11)
+    table_name TEXT PRIMARY KEY,
+    since TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS repeats_unconfirmed (
     table_name TEXT PRIMARY KEY

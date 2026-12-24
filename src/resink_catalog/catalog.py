@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import decimal
 import hashlib
 import io
 import json
@@ -300,7 +301,35 @@ class Catalog:
             blockers.append("non-Parquet data files")
         if t.metadata.format_version not in (1, 2):
             blockers.append(f"format version {t.metadata.format_version}")
+        if since := self.local_only(f"{split_name(name)[0]}.{split_name(name)[1]}"):
+            blockers.append(f"kept on this computer only since {since}")
+        blockers += self._pushed_conflicts(t, ".".join(split_name(name)))
         return blockers
+
+    def _pushed_conflicts(self, t, name: str) -> list[str]:
+        """A change since a push that the cloud refuses (a first push starts after such a change instead)."""
+        from .schema_rules import last_refused
+
+        with closing(self._conn()) as conn:
+            pushed = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT last_pushed_snapshot_id FROM push_state WHERE table_name = ? "
+                    "AND last_pushed_snapshot_id IS NOT NULL",
+                    (name,),
+                )
+            ]
+        history, snap = [], t.current_snapshot()
+        while snap is not None:
+            history.append(snap)
+            snap = t.snapshot_by_id(snap.parent_snapshot_id) if snap.parent_snapshot_id is not None else None
+        history.reverse()
+        ids = [s.snapshot_id for s in history]
+        out = []
+        for last in pushed:
+            if last in ids and (refused := last_refused(t, history[ids.index(last) :])):
+                out.append(f"since the last push, {refused[1]}, which the cloud refuses")
+        return sorted(set(out))
 
     # -------------------------------------------------------------- tags and notes (design section 5)
 
@@ -880,7 +909,7 @@ class Catalog:
                 # a column without any value is text only by default: it is no proof that the column is text, and it
                 # takes the type of the first values (`_retype_empty`), unless the table was pushed
                 empty = self._empty_columns(target, [c for c in text if c != SOURCE_COLUMN])
-                pushed = self._pushed(target)
+                pushed = self._pushed(target) and not self.local_only(target)
                 text_columns = {
                     c: (
                         f"{target} (which has no value in it yet, but was pushed to the cloud, and the cloud would "
@@ -933,6 +962,8 @@ class Catalog:
             return self._answer_columns(src, q, choice)
         if q["kind"] == "join":
             return self._answer_join(src, q, choice)
+        if q["kind"] == "type_change":
+            return self._answer_type(src, q, choice)
         if choice in q.get("for_export", []):  # "keep both", "no key": may hold for the export's later files
             self._store_answer(_scope(src["path"], src["member"]), q["kind"], q.get("column") or "", choice, source_id)
             return [self.import_source(source_id)]
@@ -1078,7 +1109,10 @@ class Catalog:
                 data, column_notes = self._columns(src, data, decisions)
             except NeedsAnswer as e:  # the file waits; the table keeps its content, the other files still import
                 return self._finish(src, "waiting", error=str(e), status="waiting", question=e.question)
-            data, retype_notes = self._retype_empty(src, data)
+            try:
+                data, retype_notes = self._change_types(src, data)
+            except NeedsAnswer as e:  # the file waits; the table keeps its content, the other files still import
+                return self._finish(src, "waiting", error=str(e), status="waiting", question=e.question)
             notes = [*notes, *column_notes, *retype_notes]
             data, time_notes, fills = self._times(src, data, dict(zip(before, data.schema.names, strict=True)), moments)
             notes = [*notes, *time_notes]
@@ -1288,11 +1322,20 @@ class Catalog:
                 is not None
             )
 
-    def _retype_empty(self, src, data: pa.Table) -> tuple[pa.Table, list[str]]:
-        """A column of the table with no value in any row takes the type of the first file that brings values of
-        another type (`Cancelled at` of an export whose first file had no cancelled order), so the order the files
-        are imported in does not change the table. The column is replaced (it holds nothing to convert), in its
-        place. Not for a table pushed to the cloud: the cloud would refuse the change."""
+    def local_only(self, name: str) -> str | None:
+        """Since when a pushed table is kept on this computer only (answered for one of its files), or None."""
+        with closing(self._conn()) as conn:
+            row = conn.execute("SELECT since FROM local_only WHERE table_name = ?", (name,)).fetchone()
+        return row["since"] if row else None
+
+    def _change_types(self, src, data: pa.Table) -> tuple[pa.Table, list[str]]:
+        """A column of the table takes another type when every value already in it stays exactly the same: an empty
+        column takes the type of the first values (`Cancelled at` of an export whose first file had no cancelled
+        order), whole numbers become decimals (an August with whole amounts, a September with cents), a decimal gets
+        more digits after the point or in all. So the order files are imported in does not change the table. Only a
+        larger precision changes the type in place; any other change replaces the column (its values converted
+        exactly, in its place), which the cloud refuses after a push: a pushed table gets a larger precision only, and
+        a file that needs more waits (`_type_question`). Returns the file with the table's types, and notes."""
         target, name = src["target_table"], Path(src["path"]).name
         if not self._exists(target):
             return data, []
@@ -1306,47 +1349,89 @@ class Catalog:
             and f.name != SOURCE_COLUMN
             and f.name not in ours
             and data.column(f.name).null_count < data.num_rows
-            and (
-                type_name(f.type) != type_name(schema.field(f.name).type)
-                or bool(getattr(f.type, "tz", None)) != bool(getattr(schema.field(f.name).type, "tz", None))
-            )
+            and not _same_arrow_type(f.type, schema.field(f.name).type)
         ]
-        empty = self._empty_columns(target, [f.name for f in differ])
-        if not empty:
+        if not differ:
             return data, []
-        notes = []
-        if self._pushed(target):  # the cloud would refuse the change: text, as the table has it
-            for f in differ:
-                t = schema.field(f.name).type
-                if f.name in empty and (pa.types.is_string(t) or pa.types.is_large_string(t)):
-                    i = data.schema.get_field_index(f.name)
+        rows = table.scan(selected_fields=tuple(f.name for f in differ)).to_arrow()
+        pushed = self._pushed(target) and not self.local_only(target)
+        notes, needs = [], []
+        for f in differ:
+            old = schema.field(f.name).type
+            empty = rows.column(f.name).null_count == rows.num_rows
+            new = f.type if empty else _exact_type(old, f.type, rows.column(f.name), data.column(f.name))
+            if new is None:
+                continue  # no type keeps every value: as before (text stays text, with a note)
+            i = data.schema.get_field_index(f.name)
+            if _same_arrow_type(new, old):  # the file's values fit the table's type
+                data = data.set_column(i, pa.field(f.name, old, metadata=f.metadata), _cast_exact(data.column(i), old))
+                continue
+            in_place = _wider_precision(old, new)
+            if pushed and not in_place:
+                if empty and (pa.types.is_string(old) or pa.types.is_large_string(old)):
                     data = data.set_column(i, pa.field(f.name, pa.string()), data.column(i).cast(pa.string()))
                     notes.append(
                         f"column {f.name}: kept as text, as it is in the table {target}, which has no value in it yet "
                         f"but was pushed to the cloud, and the cloud would refuse a type change; its values are "
                         f"{type_name(f.type)} values"
                     )
-            return data, notes
-        for f in differ:
-            if f.name not in empty:
+                    continue
+                needs.append((f.name, old, new))
                 continue
-            names = table.schema().as_arrow().names
-            before = names[names.index(f.name) - 1] if names.index(f.name) else None
-            with table.update_schema() as update:
-                update.delete_column(f.name)
+            if in_place:
+                with table.update_schema() as update:
+                    update.update_column(f.name, field_type=_iceberg_type(new))
+            else:
+                self._replace_column(target, f.name, new, convert=not empty)
             table = self.iceberg.load_table(split_name(target))
-            with table.update_schema() as update:
-                update.union_by_name(pa.schema([f.with_nullable(True)]))
-                if before is None:
-                    update.move_first(f.name)
-                else:
-                    update.move_after(f.name, before)
-            table = self.iceberg.load_table(split_name(target))
+            data = data.set_column(i, pa.field(f.name, new, metadata=f.metadata), _cast_exact(data.column(i), new))
             notes.append(
                 f"column {f.name} of {target} had no value in any row, so it takes the type of the values in {name} "
-                f"({type_name(f.type)}) instead of {type_name(schema.field(f.name).type)}"
+                f"({type_name(f.type)}) instead of {type_name(old)}"
+                if empty
+                else f"column {f.name} of {target} is now {_type_text(new)} instead of {_type_text(old)}, for the "
+                f"values of {name}; every value already in it is exactly the same"
             )
+        if needs:
+            raise NeedsAnswer(_type_question(name, target, needs))
         return data, notes
+
+    def _replace_column(self, target: str, col: str, new: pa.DataType, convert: bool) -> None:
+        """Replace a column by one of type `new` in its place; with `convert`, its values are written again, exactly
+        converted (`_exact_type` checked that they fit), in one copy-on-write overwrite."""
+        table = self.iceberg.load_table(split_name(target))
+        rows = table.scan().to_arrow() if convert else None
+        names = table.schema().as_arrow().names
+        doc = table.schema().find_field(col).doc
+        before = names[names.index(col) - 1] if names.index(col) else None
+        with table.update_schema() as update:
+            update.delete_column(col)
+        table = self.iceberg.load_table(split_name(target))
+        with table.update_schema() as update:
+            update.add_column(col, _iceberg_type(new), doc=doc)
+            if before is None:
+                update.move_first(col)
+            else:
+                update.move_after(col, before)
+        if rows is not None and rows.num_rows:
+            table = self.iceberg.load_table(split_name(target))
+            rows = rows.set_column(
+                rows.schema.get_field_index(col), pa.field(col, new), _cast_exact(rows.column(col), new)
+            )
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message="Delete operation did not match any records")
+                table.overwrite(_align(rows, table))
+
+    def _answer_type(self, src, q: dict, choice: str) -> list[ImportResult]:
+        """ "Keep this table on this computer only": the cloud copy stays as it was at the last push, push refuses the
+        table from now on, and its types may change again. "A table of its own": as for columns."""
+        if choice == "own_table":
+            return self._answer_columns(src, q, "own_table")
+        with closing(self._conn()) as conn, conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO local_only (table_name, since) VALUES (?, ?)", (src["target_table"], _now())
+            )
+        return [self.import_source(src["id"])]
 
     def _times(self, src, data: pa.Table, renamed: dict, moments: dict) -> tuple[pa.Table, list[str], dict]:
         """Put back the moment columns the reader added (`Created at (UTC)` beside `Created at`), named as the table
@@ -2613,6 +2698,98 @@ def _union(table, schema: pa.Schema) -> None:
         for added, col in added_columns(schema).items():
             if added not in have and col in schema.names:
                 update.move_after(added, col)
+
+
+def _same_arrow_type(a: pa.DataType, b: pa.DataType) -> bool:
+    """The same type for the table (a time zone's name aside: every moment is stored in UTC)."""
+    if pa.types.is_timestamp(a) and pa.types.is_timestamp(b):
+        return bool(a.tz) == bool(b.tz)
+    if pa.types.is_string(a) or pa.types.is_large_string(a):
+        return pa.types.is_string(b) or pa.types.is_large_string(b)
+    return a == b
+
+
+MAX_PRECISION = 38  # Iceberg's largest decimal
+
+
+def _digits(col) -> tuple[int, int]:
+    """The most digits before and after the point among a column's values (integers or decimals)."""
+    whole = frac = 0
+    for v in col.to_pylist():
+        if v is None:
+            continue
+        sign, digits, exp = decimal.Decimal(v).as_tuple()
+        frac = max(frac, -exp if exp < 0 else 0)
+        whole = max(whole, len(digits) + exp if exp < 0 else len(digits) + exp)
+    return whole, frac
+
+
+def _exact_type(old: pa.DataType, new: pa.DataType, have, coming) -> pa.DataType | None:
+    """The type that keeps every value of the table (`have`) and of the file (`coming`) exactly, when the table's
+    type must change for the file: integers and decimals become a decimal with enough digits before and after the
+    point (at most 38 in all). None when no such type exists (text and numbers, times and dates)."""
+    numeric = (pa.types.is_integer, pa.types.is_decimal)
+    if not any(k(old) for k in numeric) or not any(k(new) for k in numeric):
+        return None
+    if pa.types.is_integer(old) and pa.types.is_integer(new):
+        return old if old.bit_width >= new.bit_width else new
+    w1, f1 = _digits(have)
+    w2, f2 = _digits(coming)
+    scale = max(f1, f2, old.scale if pa.types.is_decimal(old) else 0, new.scale if pa.types.is_decimal(new) else 0)
+    whole = max(w1, w2)
+    same_scale = pa.types.is_decimal(old) and old.scale == scale
+    precision = max(whole + scale, 18 if scale else 0, old.precision if same_scale else 0)
+    if precision > MAX_PRECISION:
+        return None
+    if pa.types.is_decimal(old) and scale == old.scale and precision <= old.precision:
+        return old
+    return pa.decimal128(precision, scale)
+
+
+def _cast_exact(col, t: pa.DataType):
+    """`col` as type `t`, every value exactly (Arrow refuses integers to a decimal whose precision is below 19 plus
+    the scale, whatever the values; these were checked to fit, and a value that does not fit raises here)."""
+    if pa.types.is_decimal(t) and pa.types.is_integer(col.type):
+        return pa.array([None if v is None else decimal.Decimal(v) for v in col.to_pylist()], t)
+    return col.cast(t)
+
+
+def _wider_precision(old: pa.DataType, new: pa.DataType) -> bool:
+    """A change Iceberg makes in place and the cloud accepts: a larger precision, the same scale (or int to long)."""
+    if pa.types.is_decimal(old) and pa.types.is_decimal(new):
+        return old.scale == new.scale and new.precision >= old.precision
+    return pa.types.is_integer(old) and pa.types.is_integer(new) and new.bit_width >= old.bit_width
+
+
+def _iceberg_type(t: pa.DataType):
+    from pyiceberg.io.pyarrow import pyarrow_to_schema
+
+    return pyarrow_to_schema(pa.schema([pa.field("x", t, metadata={b"PARQUET:field_id": b"1"})])).fields[0].field_type
+
+
+def _type_text(t: pa.DataType) -> str:
+    return f"decimal({t.precision},{t.scale})" if pa.types.is_decimal(t) else type_name(t)
+
+
+def _type_question(name: str, target: str, needs: list) -> dict:
+    what = "; ".join(f"column {c} as {_type_text(n)} instead of {_type_text(o)}" for c, o, n in needs)
+    return {
+        "kind": "type_change",
+        "column": needs[0][0],
+        "text": f"{name} needs {what}, to keep every value exactly. {target} was pushed to the cloud, which refuses "
+        "that change (only more digits in all, with the same digits after the point, are accepted). Which is it?",
+        "examples": [f"{c}: {_type_text(o)} in {target}, {_type_text(n)} needed" for c, o, n in needs][:3],
+        "choices": [
+            {"id": "own_table", "label": f"a table of its own: do not add {name} to {target}"},
+            {
+                "id": "local_only",
+                "label": f"keep {target} on this computer only from now on: its cloud copy stays as it was at the "
+                "last push and is no longer updated, and push refuses the table",
+            },
+        ],
+        "recommended": None,
+        "why": "values are never rounded, and a change the cloud refuses would only fail at the next push",
+    }
 
 
 def _empty_as_table(data: pa.Table, schema: pa.Schema) -> pa.Table:

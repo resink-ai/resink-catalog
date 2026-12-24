@@ -44,6 +44,7 @@ from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
 from pyiceberg.manifest import DataFileContent, FileFormat, ManifestContent, ManifestEntryStatus
 
 from ..catalog import Catalog
+from ..schema_rules import last_refused
 from ..store import split_name
 from .http import Api, CloudError, fail
 from .signin import Device
@@ -83,6 +84,7 @@ class PushReport:
     cloud_name: str = ""  # the table's name in the cloud workspace, as the receiver names it
     sessions: list[str] = field(default_factory=list)
     planned_snapshots: int = 0  # how many snapshots this push set out to send (for a progress display)
+    history_from: int | None = None  # a first push that starts later than the table's history: at this snapshot
 
 
 DEFAULT_NAMESPACES = ("main", "default")  # dropped from cloud names: `main` is ours, `default` PyIceberg's/Spark's
@@ -151,8 +153,14 @@ def ancestry(table) -> tuple[list, bool]:
 
 
 def new_snapshots(table, cloud_last: int | None) -> list:
+    """The snapshots to send, oldest first. A first push of a table whose history has a change the cloud refuses (a
+    column replaced while it held nothing, or changed to a type that keeps every value exactly) starts at the last
+    such change: that snapshot is sent whole (`snapshot_delta(full=True)`), the ones before it stay local only."""
     history, complete = ancestry(table)
     if cloud_last is None:
+        refused = last_refused(table, history)
+        if refused is not None:
+            return history[refused[0] :]
         if not complete:
             # The oldest retained snapshot's delta would leave out every file added before it that is still live:
             # the cloud table would silently miss data. v0 sends deltas only, so refuse.
@@ -183,7 +191,36 @@ def new_snapshots(table, cloud_last: int | None) -> list:
                 ],
             },
         )
-    return history[ids.index(cloud_last) + 1 :]
+    todo = history[ids.index(cloud_last) + 1 :]
+    refused = last_refused(table, history[ids.index(cloud_last) :])
+    if refused is not None:
+        raise schema_conflict_problem(refused[1])
+    return todo
+
+
+def local_only_problem(local: str, since: str) -> CloudError:
+    return CloudError(
+        "kept on this computer only",
+        {
+            "title": "Kept on this computer only",
+            "code": "local_only",
+            "detail": f"{local} is kept on this computer only since {since}, as answered for one of its files: its "
+            "cloud copy stays as it was at the last push and is no longer updated. Nothing was sent.",
+            "resolution": [{"action": "use_new_table_name", "detail": "push to a new name with --to NAMESPACE.NAME"}],
+        },
+    )
+
+
+def schema_conflict_problem(why: str) -> CloudError:
+    return CloudError(
+        "schema conflict",
+        {
+            "title": "A column changed in a way the cloud refuses",
+            "code": "schema_conflict",
+            "detail": f"since the last push, {why}; the cloud table cannot follow. Nothing was sent.",
+            "resolution": [{"action": "use_new_table_name", "detail": "push to a new name with --to NAMESPACE.NAME"}],
+        },
+    )
 
 
 def unsupported_features(table, snapshots) -> list[str]:
@@ -247,11 +284,16 @@ class Hasher:
         return self.cache[path]
 
 
-def snapshot_delta(table, snap, hasher: Hasher) -> tuple[dict, list[LocalFile]]:
-    """The data files the snapshot ADDED and DELETED (entries of its own manifests that carry its id), its schema."""
+def snapshot_delta(table, snap, hasher: Hasher, full: bool = False) -> tuple[dict, list[LocalFile]]:
+    """The data files the snapshot ADDED and DELETED (entries of its own manifests that carry its id), its schema.
+    `full`: every live file of the snapshot as added, for the first snapshot of a pushed history that starts later
+    than the table's (see `new_snapshots`)."""
     added: list[LocalFile] = []
     removed: list[str] = []
-    for manifest in snap.manifests(table.io):
+    if full:
+        for task in table.scan(snapshot_id=snap.snapshot_id).plan_files():
+            added.append(hasher(task.file.file_path, task.file.record_count))
+    for manifest in [] if full else snap.manifests(table.io):
         if manifest.added_snapshot_id != snap.snapshot_id:
             continue
         for entry in manifest.fetch_manifest_entry(table.io, discard_deleted=False):
@@ -451,8 +493,13 @@ class Pusher:
             raise other_source_problem(local, report.cloud_name)
         cloud_last = state.get("last_pushed_source_snapshot_id") if state.get("exists") else None
         report.cloud_table_id = state.get("cloud_table_id")
+        if self.cat.local_only(local):
+            raise local_only_problem(local, self.cat.local_only(local))
         todo = new_snapshots(table, cloud_last)
         report.planned_snapshots = len(todo)
+        first_full = cloud_last is None and bool(todo) and todo[0].parent_snapshot_id is not None
+        if first_full:
+            report.history_from = todo[0].snapshot_id
         if not todo:
             if state.get("exists"):
                 record_push_state(self.cat, local, ws, report.target, cloud_last, report.cloud_table_id)
@@ -466,7 +513,7 @@ class Pusher:
         for batch in batches(todo, caps, lambda s: int(s.summary.additional_properties.get("added-data-files", 1))):
             deltas, files = [], {}
             for snap in batch:
-                delta, added = snapshot_delta(table, snap, hasher)
+                delta, added = snapshot_delta(table, snap, hasher, full=first_full and snap is todo[0])
                 deltas.append(delta)
                 files.update({f.file_id: f for f in added})
             too_big = [f for f in files.values() if f.size > caps["max_file_bytes"]]
