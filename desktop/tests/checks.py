@@ -826,8 +826,14 @@ def check_mcp():
 
 def after_stop(label: str, home: Path, engine_pid: int | None, grace: float = 10):
     gone = wait_gone(engine_pid, grace) if engine_pid else None
+    # the webview's own processes notice a killed host by themselves; WebView2 can take a few seconds for it
+    t0 = time.time()
     time.sleep(0.5)
     left = ours_left()
+    while left and time.time() - t0 < grace:
+        time.sleep(0.5)
+        left = ours_left()
+    webview_s = round(time.time() - t0, 1)
     free = lock_free(home)
     try:
         intact = sqlite_ok(home)
@@ -840,7 +846,7 @@ def after_stop(label: str, home: Path, engine_pid: int | None, grace: float = 10
         label,
         ok,
         f"engine gone {f'after {gone:.1f}s' if gone is not None else 'NO'}; "
-        f"processes left {[(p['pid'], p['cmd'][:60]) for p in left]}; "
+        f"processes left {[(p['pid'], p['cmd'][:60]) for p in left]} (looked for {webview_s}s); "
         f"lock released {free}; catalog.db integrity ok and rows {c}",
     )
     if left:
