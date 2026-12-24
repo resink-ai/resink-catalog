@@ -442,6 +442,14 @@ def grade_files(stage: str, exports: Path, snap: dict, notes: dict, repro_of: di
                         stats[kind][c][st] += 1
                         if st != "ok" and c not in examples[kind]:
                             examples[kind][c] = f"{f.name}: file {fr[c]!r} -> table {tr.get(c)!r}"
+                        if kind == "ts_offset" and st == "ok" and tr.get(c) is not None and "+" not in str(tr[c]):
+                            # the clock as written: the moment must be in the column added beside it
+                            m = f"{c} (UTC)"
+                            mt = tr.get(m)
+                            ok = mt is not None and "+" in str(mt) and compare(kind, fr[c], mt) == "ok"
+                            stats[kind][m]["ok" if ok else "wrong" if m in tr else "missing"] += 1
+                            if not ok and m not in examples[kind]:
+                                examples[kind][m] = f"{f.name}: file {fr[c]!r} -> table {m} {mt!r}"
             n += 1
         area = f"{stage} {prefix}"
         tables = sorted({s["target_table"] for _, s in files if s})
@@ -582,9 +590,10 @@ def orders_oracle(exports: Path) -> dict:
             if name not in latest or f.name > latest[name]["_file"]:  # later file name = later export here
                 latest[name] = first | {"_file": f.name}
                 lines[name] = rs
-    kept = defaultdict(lambda: Z)
+    kept, day_kept = defaultdict(lambda: Z), defaultdict(lambda: Z)
     for o in latest.values():
         kept[o["Created at"][:7]] += Decimal(o["Total"]) - Decimal(o["Refunded Amount"])
+        day_kept[o["Created at"][:10]] += Decimal(o["Total"]) - Decimal(o["Refunded Amount"])  # the shop's day
     units = Counter()
     for rs in lines.values():
         for r in rs:
@@ -596,6 +605,10 @@ def orders_oracle(exports: Path) -> dict:
         "units": units,
         "charges": refs,
         "months": Counter(o["Created at"][:7] for o in latest.values()),
+        "days": {
+            d: [n, f"{day_kept[d]:.2f}"]
+            for d, n in sorted(Counter(o["Created at"][:10] for o in latest.values()).items())
+        },
     }
 
 
@@ -617,11 +630,14 @@ def stripe_oracle(exports: Path) -> dict:
 
 
 QUERIES = {
-    "orders_kept_by_month": 'SELECT substr("Created at", 1, 7) AS m, sum("Total") - sum("Refunded Amount") AS kept '
+    "orders_kept_by_month": 'SELECT strftime("Created at", \'%Y-%m\') AS m, sum("Total") - sum("Refunded Amount") '
+    'AS kept FROM shopify.orders_export WHERE "Financial Status" IS NOT NULL GROUP BY 1 ORDER BY 1',
+    # per day with the column itself, as a shop owner would: it must give the shop's day (New York), not UTC's
+    "orders_by_day": 'SELECT CAST("Created at" AS DATE) AS d, count(*), sum("Total") - sum("Refunded Amount") '
     'FROM shopify.orders_export WHERE "Financial Status" IS NOT NULL GROUP BY 1 ORDER BY 1',
     "orders_count": 'SELECT count(*) FROM shopify.orders_export WHERE "Financial Status" IS NOT NULL',
     "orders_distinct": 'SELECT count(DISTINCT "Name") FROM shopify.orders_export',
-    "orders_by_month": 'SELECT substr("Created at", 1, 7) AS m, count(*) FROM shopify.orders_export '
+    "orders_by_month": "SELECT strftime(\"Created at\", '%Y-%m') AS m, count(*) FROM shopify.orders_export "
     'WHERE "Financial Status" IS NOT NULL GROUP BY 1 ORDER BY 1',
     "top_units": 'SELECT "Lineitem sku", sum("Lineitem quantity") AS units FROM shopify.orders_export '
     "GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 3",
@@ -698,6 +714,33 @@ def grade_business(stage: str, snap: dict, exports: Path, key: dict) -> None:
             got,
             harm="" if got == truth else "the corrected files hold the truth, the table does not",
             repro="" if got == truth else "overlap",
+        )
+    # per day, grouped by "Created at" itself: a sale at 23:30 New York time is that day's, not the next (UTC) day's
+    days = grade_query(
+        snap,
+        f"{stage}:kept_by_day",
+        area,
+        'orders and Total - Refunded Amount per day, grouped by "Created at"',
+        "orders_by_day",
+        orc["days"],
+        lambda r: {str(d)[:10]: [int(n), cents(k)] for d, n, k in r},
+        "sales late in the evening counted on the next day (the UTC day)",
+        repro="ts_offset",
+    )
+    if stage == "stage2":
+        truth = {
+            d: [v["orders"], v["order_day_kept"]] for d, v in key["daily"]["by_local_day"].items() if d in orc["days"]
+        }
+        record(
+            f"{stage}:kept_by_day_vs_truth",
+            area,
+            f"the same, against the answer key ({key['daily']['orders_on_another_day_in_utc']} orders are on "
+            "another day in UTC)",
+            CORRECT if days == truth else SILENT,
+            truth,
+            days,
+            harm="" if days == truth else "days of the table differ from the shop's days",
+            repro="" if days == truth else "ts_offset",
         )
     exp_top = [[k, v] for k, v in sorted(orc["units"].items(), key=lambda kv: (-kv[1], kv[0]))[:3]]
     grade_query(
@@ -1004,9 +1047,13 @@ REPROS = {
     "ts_offset": (
         ["ts_offset/orders.csv"],
         "ts_offset.orders",
-        'SELECT typeof("Created at") FROM ts_offset.orders',
-        [["TIMESTAMP WITH TIME ZONE"], ["TIMESTAMP WITH TIME ZONE"]],
-        "timestamps with a numeric UTC offset left as text, without the note the README promises",
+        'SELECT typeof("Created at"), CAST("Created at" AS VARCHAR), CAST("Created at (UTC)" AS VARCHAR) '
+        'FROM ts_offset.orders ORDER BY "Created at (UTC)"',
+        [
+            ["TIMESTAMP", "2026-08-31 21:15:53", "2026-09-01 01:15:53+00"],
+            ["TIMESTAMP", "2026-11-01 08:10:00", "2026-11-01 13:10:00+00"],
+        ],
+        "timestamps with a numeric UTC offset: the clock as written in the column, the moment in `(UTC)` beside it",
     ),
     "overlap": (
         ["overlap/orders_2026-09.csv", "overlap/orders_2026-10.csv"],

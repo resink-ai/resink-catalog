@@ -32,9 +32,13 @@ from .readers import (
     Decisions,
     NeedsAnswer,
     ReadError,
+    added_columns,
     apply_types,
     detect_format,
     file_hash,
+    free_name,
+    local_field,
+    moment_field,
     read_file_notes,
     skip_reason,
     type_name,
@@ -234,7 +238,10 @@ class Catalog:
                         "name": name,
                         "table": ident[-1],
                         "rows": int(snap.summary["total-records"]) if snap and snap.summary else 0,
-                        "columns": [{"name": f.name, "type": str(f.field_type)} for f in t.schema().fields],
+                        "columns": [
+                            {"name": f.name, "type": str(f.field_type), "about": _about(f.doc)}
+                            for f in t.schema().fields
+                        ],
                         "tags": tags.get(name, []),
                         "notes": notes.get(name, [])[:5],
                         "superseded": stale.get(name),
@@ -434,7 +441,10 @@ class Catalog:
             "push_ready": not blockers,
             "push_blockers": blockers,
             "name": f"{ns}.{tbl}",
-            "schema": [{"name": f.name, "type": str(f.field_type), "required": f.required} for f in t.schema().fields],
+            "schema": [
+                {"name": f.name, "type": str(f.field_type), "required": f.required, "about": _about(f.doc)}
+                for f in t.schema().fields
+            ],
             "snapshots": [
                 {
                     "snapshot_id": s.snapshot_id,
@@ -1050,12 +1060,17 @@ class Catalog:
                     notes = [again, *notes]
             except NeedsAnswer as e:  # the file waits; the files around it still import
                 return self._finish(src, "waiting", error=str(e), status="waiting", question=e.question)
+            read, moments = _split_added(read)  # the import's own columns are left out of matching files
             data = apply_types(read, json.loads(src["column_types"] or "{}"))
+            before = list(data.schema.names)
             try:
                 data, column_notes = self._columns(src, data, decisions)
             except NeedsAnswer as e:  # the file waits; the table keeps its content, the other files still import
                 return self._finish(src, "waiting", error=str(e), status="waiting", question=e.question)
-            notes = [*notes, *column_notes]
+            data, time_notes, fills = self._times(src, data, dict(zip(before, data.schema.names, strict=True)), moments)
+            notes = [*notes, *column_notes, *time_notes]
+            if self._exists(target):
+                data = _empty_as_table(data, self.iceberg.load_table(split_name(target)).schema().as_arrow())
             if src["format"] == "sqlite":
                 # the file changed, but perhaps not this table: then there is nothing new to write
                 table_digest = _table_digest(data)
@@ -1069,6 +1084,8 @@ class Catalog:
                 plan = self._repeats(src, data, decisions)
             except NeedsAnswer as e:  # the file waits; the table keeps its content, the other files still import
                 return self._finish(src, "waiting", error=str(e), status="waiting", question=e.question)
+            if fills:
+                self._fill_local(target, fills)
             if plan is None:
                 created, rows = self._write(target, data, src["mode"], source_file)
             else:
@@ -1107,7 +1124,8 @@ class Catalog:
             return data, self._outside_export(src, data)
         table = self.iceberg.load_table(split_name(target))
         tschema = table.schema().as_arrow()
-        tcols = [f.name for f in tschema if f.name != SOURCE_COLUMN]
+        ours = added_columns(tschema)  # the import's own columns (a moment beside a time) are not the file's
+        tcols = [f.name for f in tschema if f.name != SOURCE_COLUMN and f.name not in ours]
         if set(data.schema.names) == set(tcols):
             return data, []
         notes: list[str] = []
@@ -1128,7 +1146,8 @@ class Catalog:
         def table_rows() -> list[dict]:
             nonlocal rows
             if rows is None:
-                rows = table.scan(row_filter=NotEqualTo(SOURCE_COLUMN, name)).to_arrow().to_pylist()
+                rows = table.scan(row_filter=NotEqualTo(SOURCE_COLUMN, name)).to_arrow().drop_columns(list(ours))
+                rows = rows.to_pylist()
             return rows
 
         mine = data.to_pylist()
@@ -1239,6 +1258,101 @@ class Catalog:
                 f"{'it' if len(free_gone) == 1 else 'them'} empty"
             )
         return data, notes
+
+    def _times(self, src, data: pa.Table, renamed: dict, moments: dict) -> tuple[pa.Table, list[str], dict]:
+        """Put back the moment columns the reader added (`Created at (UTC)` beside `Created at`), named as the table
+        has them; a renamed column's moment follows the table's name. A table made earlier with a moment column
+        (from times in UTC) keeps the moment in it and gets the clock as written in `<column> (local)`; times in UTC
+        going into a table with both columns fill both, with a note that they are not the shop's time."""
+        target, name = src["target_table"], Path(src["path"]).name
+        tschema = self.iceberg.load_table(split_name(target)).schema().as_arrow() if self._exists(target) else None
+        tfield = {f.name: f for f in tschema} if tschema is not None else {}
+        theirs = {col: added for added, col in added_columns(tschema).items()} if tschema is not None else {}
+        taken = set(data.schema.names) | set(tfield)
+        notes: list[str] = []
+        fills: dict[str, str] = {}  # a `(local)` column added to the table: {it: its moment column}
+        for raw, (field, utc) in moments.items():
+            col = renamed.get(raw, raw)
+            if col not in data.schema.names:
+                continue
+            i = data.schema.get_field_index(col)
+            tw = tfield.get(col)
+            if tw is not None and pa.types.is_timestamp(tw.type) and tw.type.tz and col not in added_columns(tschema):
+                local = theirs.get(col) or free_name(f"{col} (local)", taken)
+                taken.add(local)
+                walls = data.column(i)
+                data = data.set_column(i, pa.field(col, utc.type), utc)
+                data = data.add_column(i + 1, local_field(local, col), walls)
+                notes.append(
+                    f"column {col} of {target} holds the exact moment (its earlier files had times in UTC), so it "
+                    f"keeps it for {name} too; the clock as written in {name}, which gives the shop's day, is in "
+                    + (
+                        f"the column {local}"
+                        if col in theirs
+                        else f"the added column {local}, where the rows of the earlier files have their clock in UTC"
+                    )
+                )
+                if col not in theirs:
+                    fills[local] = col
+                continue
+            if tw is not None and (pa.types.is_string(tw.type) or pa.types.is_large_string(tw.type)):
+                text = _with_offsets(data.column(i), utc)
+                data = data.set_column(i, pa.field(col, pa.string()), text)
+                notes.append(
+                    f"column {col}: kept as text, as it is in the table {target}, although its values are times "
+                    f"with a UTC offset (for example {text[0].as_py()!r}); to store the times, drop the table and "
+                    "import again"
+                )
+                continue
+            moment = theirs.get(col) or free_name(f"{col} (UTC)", taken)
+            taken.add(moment)
+            data = data.add_column(i + 1, moment_field(moment, col), utc)
+            if moment != field.name:
+                notes.append(f"the added column {field.name} of {name} is stored as {moment}, beside {col}")
+        done = {renamed.get(r, r) for r in moments}
+        for col, added in theirs.items():  # files without offsets going into a table with both columns
+            if col in done or col not in data.schema.names or added in data.schema.names:
+                continue
+            i = data.schema.get_field_index(col)
+            f = data.schema.field(col)
+            if not pa.types.is_timestamp(f.type):
+                continue
+            mine_is_moment = bool(tfield[col].type.tz)  # the table: a moment and its local clock, or the reverse
+            if f.type.tz:  # times in UTC (`Z`): the clock as written is the UTC clock
+                moment = data.column(i).cast(pa.timestamp("us", tz="UTC"))
+                clock = data.column(i).cast(pa.timestamp("us"))
+                first, second = (moment, clock) if mine_is_moment else (clock, moment)
+                data = data.set_column(i, pa.field(col, first.type), first)
+                make = local_field if mine_is_moment else moment_field
+                data = data.add_column(i + 1, make(added, col), second)
+                notes.append(
+                    f"column {col} of {name}: these times are in UTC, not in the shop's time (they end in Z); "
+                    f"{col} and {added} both hold them"
+                )
+            else:
+                notes.append(
+                    f"column {col} of {name}: its times carry no UTC offset, so their exact moment is unknown and "
+                    f"{added} is empty for its rows"
+                )
+        return data, notes, fills
+
+    def _fill_local(self, target: str, fills: dict[str, str]) -> None:
+        """Add `(local)` columns to a table whose time columns hold moments, with the rows it has given their clock
+        in UTC (their files had times in UTC): grouping by the new column then leaves none of them out."""
+        table = self.iceberg.load_table(split_name(target))
+        with table.update_schema() as update:
+            update.union_by_name(pa.schema([local_field(local, col) for local, col in fills.items()]))
+        table = self.iceberg.load_table(split_name(target))
+        rows = table.scan().to_arrow()
+        if not rows.num_rows:
+            return
+        schema = table.schema().as_arrow()
+        for local, col in fills.items():
+            i = rows.schema.get_field_index(local)
+            rows = rows.set_column(i, schema.field(local), rows.column(col).cast(pa.timestamp("us")))
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Delete operation did not match any records")
+            table.overwrite(rows)
 
     def _answer_columns(self, src, q: dict, choice: str) -> list[ImportResult]:
         """A rename or "different columns" holds for the export (its later files are read the same way); "a table of
@@ -1449,6 +1563,7 @@ class Catalog:
         table = self.iceberg.load_table(split_name(target))
         cols = [c for c in data.schema.names]
         aligned = _align(data, table)
+        ours = set(added_columns(aligned.schema))
         mine = [{c: r[c] for c in cols} for r in aligned.to_pylist()]
         others = [
             {c: r.get(c) for c in cols}
@@ -1465,7 +1580,7 @@ class Catalog:
         unconfirmed = self._unconfirmed(target)
         if unconfirmed and decisions.answers.get(("first_change", "")) == "keep":
             return None
-        ignore = {SOURCE_COLUMN}
+        ignore = {SOURCE_COLUMN, *ours}  # the import's own columns follow the file's: not compared
 
         # a copy saved beside its original: `orders_2026-10_corrected.csv`, `orders (1).csv`. Whichever of the two
         # arrives second asks; identical copies are kept once, from the original.
@@ -1550,7 +1665,7 @@ class Catalog:
             for c, v in r.items():
                 if v is not None:
                     other_values[c].add(v)
-        plain = [{c: v for c, v in r.items() if c != SOURCE_COLUMN} for r in mine]
+        plain = [{c: v for c, v in r.items() if c not in ignore} for r in mine]
         key, suggested = rp.key_columns(plain, other_values)
         if key is None and suggested:
             answer = decisions.answers.get(("key", suggested))
@@ -1767,7 +1882,7 @@ class Catalog:
             if mine_rec
             else {}
         )
-        ignore = {SOURCE_COLUMN}
+        ignore = {SOURCE_COLUMN, *added_columns(table.schema().as_arrow())}
         return {
             k
             for k in marked
@@ -2390,6 +2505,48 @@ def _source_dict(row) -> dict:
         if k in d:
             d[k] = json.loads(d[k]) if d[k] else None
     return d
+
+
+def _about(doc: str | None) -> str | None:
+    """A column's description in plain words, without the marker that tells the import its own columns."""
+    return (
+        re.sub(r"\s*Added by the import, from the column: .*$", " (added by the import)", doc, flags=re.DOTALL)
+        if doc
+        else None
+    )
+
+
+def _empty_as_table(data: pa.Table, schema: pa.Schema) -> pa.Table:
+    """A column with no value in this file (read as text) takes the table's type: there is nothing to convert, and
+    the table's type cannot change (`Cancelled at` of a month without a cancelled order)."""
+    for i, f in enumerate(data.schema):
+        if f.name in schema.names and data.num_rows and data.column(i).null_count == data.num_rows:
+            t = schema.field(f.name)
+            if t.type != f.type:
+                data = data.set_column(
+                    i, pa.field(f.name, t.type, metadata=f.metadata), pa.nulls(data.num_rows, t.type)
+                )
+    return data
+
+
+def _split_added(read: pa.Table) -> tuple[pa.Table, dict]:
+    """The file without the columns its reading added, and {column: (added field, values)}."""
+    added = added_columns(read.schema)
+    moments = {col: (read.schema.field(name), read.column(name)) for name, col in added.items()}
+    return read.drop_columns(list(added)), moments
+
+
+def _with_offsets(walls: pa.ChunkedArray, utc: pa.ChunkedArray) -> pa.Array:
+    """`2026-10-01 23:30:00-04:00`: the clock as written and its offset, as text."""
+    out = []
+    for w, u in zip(walls.to_pylist(), utc.to_pylist(), strict=True):
+        if w is None:
+            out.append(None)
+            continue
+        minutes = int((w - u.replace(tzinfo=None)).total_seconds() // 60)
+        sign = "-" if minutes < 0 else "+"
+        out.append(f"{w.isoformat(sep=' ')}{sign}{abs(minutes) // 60:02d}:{abs(minutes) % 60:02d}")
+    return pa.array(out, pa.string())
 
 
 def _align(data: pa.Table, table) -> pa.Table:

@@ -52,6 +52,22 @@ test("table detail shows schema, sample rows and snapshot history", async () => 
   expect(screen.getAllByRole("row")).toHaveLength(3); // header + two snapshots
 });
 
+test("the schema says in plain words what a column the import added holds", async () => {
+  const about = "the exact moment, in UTC, of the time in Created at; Created at keeps the clock as written in the file (the shop's own time, which gives its day). (added by the import)";
+  routes({
+    "GET /api/v1/tables/shop.orders": {
+      ...info,
+      schema: [
+        { name: "Created at", type: "timestamp", required: false, about: null },
+        { name: "Created at (UTC)", type: "timestamptz", required: false, about },
+      ],
+    },
+  });
+  render(<TableDetail name="shop.orders" />);
+  expect(await screen.findByRole("columnheader", { name: "about" })).toBeInTheDocument();
+  expect(screen.getByRole("cell", { name: about })).toBeInTheDocument();
+});
+
 test("a table that cannot be pushed says why", async () => {
   routes({ "GET /api/v1/tables/t": { ...info, push_ready: false, push_blockers: ["delete files"] } });
   render(<TableDetail name="t" />);
