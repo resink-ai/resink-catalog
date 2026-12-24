@@ -50,9 +50,7 @@ def test_no_file_yet_connect_creates_it_with_only_our_entry(cfg, home):
     assert connect.status(home)["state"] == "not_connected"
     st = connect.connect(home)
     assert st["state"] == "connected"
-    assert read(cfg) == {
-        "mcpServers": {"resink-catalog": {"command": PROGRAM, "args": ["mcp", "--home", str(home)]}}
-    }
+    assert read(cfg) == {"mcpServers": {"resink-catalog": {"command": PROGRAM, "args": ["mcp", "--home", str(home)]}}}
     assert st["backup"] is None  # there was nothing to back up
 
 
