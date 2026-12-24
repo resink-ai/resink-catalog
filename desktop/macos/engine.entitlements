@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The engine (Python) under the hardened runtime. disable-library-validation lets it load the libraries of its own
+  bundle, which PyInstaller collected from many wheels. Whether more is needed (for example
+  allow-unsigned-executable-memory for ctypes callbacks) can only be found with a real certificate: then start the
+  signed app, run desktop-selfcheck, import, query and push, and remove what is not needed.
+-->
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.cs.disable-library-validation</key>
+  <true/>
+</dict>
+</plist>

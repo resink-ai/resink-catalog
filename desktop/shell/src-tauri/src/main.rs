@@ -103,7 +103,19 @@ impl State {
     }
 }
 
-/// The engine is a PyInstaller folder shipped inside the app (`engine/resink-catalog-engine`).
+/// Where the engine's executable is. macOS: a nested bundle,
+/// `Resink Catalog.app/Contents/Helpers/resink-catalog-engine.app/Contents/MacOS/`, where Apple expects helper code.
+/// Linux and Windows: the `engine` folder of the app's resources.
+fn engine_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    if cfg!(target_os = "macos") {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let contents = exe.parent().and_then(Path::parent).ok_or("the app is not in a bundle")?;
+        return Ok(contents.join("Helpers/resink-catalog-engine.app/Contents/MacOS"));
+    }
+    app.path().resolve("engine", BaseDirectory::Resource).map_err(|e| e.to_string())
+}
+
+/// The engine is a PyInstaller folder shipped inside the app (`resink-catalog-engine`).
 fn engine_command(engine_dir: &Path) -> Result<Command, Failure> {
     let exe = engine_dir.join(if cfg!(windows) { "resink-catalog-engine.exe" } else { "resink-catalog-engine" });
     if !exe.is_file() {
@@ -247,10 +259,7 @@ fn begin_start(app: &AppHandle) {
 
 fn start_engine(app: &AppHandle, generation: u64) -> Result<(), Failure> {
     let state = app.state::<State>();
-    let engine_dir = app
-        .path()
-        .resolve("engine", BaseDirectory::Resource)
-        .map_err(|e| Failure::new("Resink Catalog could not find its engine.", e.to_string()))?;
+    let engine_dir = engine_dir(app).map_err(|e| Failure::new("Resink Catalog could not find its engine.", e))?;
     let mut cmd = engine_command(&engine_dir)?;
     let mut child =
         cmd.spawn().map_err(|e| Failure::new("The catalog engine could not be started.", e.to_string()))?;

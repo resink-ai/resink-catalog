@@ -66,7 +66,7 @@ Where the engine is installed:
 
 | System | Engine |
 | --- | --- |
-| macOS | `/Applications/Resink Catalog.app/Contents/Resources/engine/resink-catalog-engine` |
+| macOS | `/Applications/Resink Catalog.app/Contents/Helpers/resink-catalog-engine.app/Contents/MacOS/resink-catalog-engine` |
 | Windows | `%LOCALAPPDATA%\Resink Catalog\engine\resink-catalog-engine.exe` |
 | Linux | `/usr/lib/Resink Catalog/engine/resink-catalog-engine` |
 
@@ -80,9 +80,29 @@ desktop/
   shell/                   the Tauri app (Rust in src-tauri/, the start page in ui/)
   build-app.sh             the app around an engine folder: .deb, .app + .dmg, or NSIS
   linux/                   Docker build and test environment for Linux (also used by CI)
+  macos/sign.sh            signs every Mach-O file, the engine and the app; does nothing without a certificate
+  macos/engine.entitlements  the engine's hardened-runtime entitlements (to be confirmed with a real certificate)
   ci/install-mac.sh        installs a .dmg as a user does (drag to /Applications)
   tests/checks.py          the checks: install, start, import, MCP, quit, killed app or engine, upgrade, token, sizes
 ```
+
+## macOS bundle
+
+```
+Resink Catalog.app/Contents/
+  MacOS/resink-catalog-desktop             the app (Tauri)
+  Helpers/resink-catalog-engine.app/       the engine, a bundle of its own (PyInstaller's macOS layout):
+    Contents/MacOS/resink-catalog-engine     its executable
+    Contents/Frameworks/                     every library (and Python), linked to the data in Resources
+    Contents/Resources/                      every data file, linked to the libraries in Frameworks
+  Resources/                               the app's icon only: no code
+```
+
+Apple expects code in `MacOS`, `Frameworks` or `Helpers`, never in `Resources`; the engine bundle keeps its symbolic
+links (Tauri would copy each one as a second file, so `build-app.sh` nests the engine after Tauri built the app).
+Every file can then be signed for distribution, inside out: `desktop/macos/sign.sh` does that with a Developer ID,
+the hardened runtime and a secure timestamp, and does nothing without `APPLE_SIGNING_IDENTITY`. No build is signed
+or notarised today.
 
 ## Build
 
