@@ -91,7 +91,9 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
       <ErrorNote error={error} />
       {roots.length === 0 && <p className="muted">No folders added yet.</p>}
       {roots.map((root) => {
-        const mine = sources.filter((s) => inFolder(s, root));
+        const all = sources.filter((s) => inFolder(s, root));
+        const mine = all.filter((s) => s.status !== "skipped");
+        const aside = all.filter((s) => s.status === "skipped"); // skipped for a known reason: information, listed below
         const pending = mine.filter((s) => ["proposed", "changed", "error"].includes(s.status)).length;
         const waiting = mine.filter((s) => s.status === "waiting" && s.question);
         return (
@@ -216,6 +218,22 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
                 </tbody>
               </table>
             </div>
+            {aside.length > 0 && (
+              <details className="not-imported" open={aside.some((s) => s.id === focus) || undefined}>
+                <summary>
+                  Not imported: {aside.length}, and why
+                </summary>
+                <ul aria-label={`Not imported from ${root.name}`}>
+                  {aside.map((s) => (
+                    <li key={s.id} className={s.id === focus ? "focused" : undefined}>
+                      <code>{s.path.slice(root.path.length + 1)}</code>
+                      {s.member && <span className="muted"> › {s.member}</span>}
+                      {s.error && <span className="muted small">: {s.error}</span>}
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
             {mine.filter((s) => s.id === open).map((s) => (
               <SourceReview key={s.id} source={s} onDone={(r) => { setOpen(null); summarize(r); void refresh(); }} />
             ))}

@@ -43,8 +43,9 @@ test("a folder of exports becomes tables you can inspect and query, in both them
   await page.getByLabel("Folder on this computer").fill(EXPORTS);
   await page.getByRole("button", { name: "Find files" }).click();
   await expect(page.getByRole("status")).toContainText("50 files found, 1 skipped (not data)");
-  await expect(page.getByRole("row")).toHaveCount(52); // header + 50 files + the sample set's _expected.json
-  await expect(page.getByRole("row", { name: /_expected\.json/ })).toContainText("Skipped");
+  await expect(page.getByRole("row")).toHaveCount(51); // header + 50 files; the sample set's _expected.json is listed apart
+  await page.getByText("Not imported: 1, and why").click();
+  await expect(page.getByRole("list", { name: /^Not imported from/ })).toContainText("_expected.json");
   await openData(page, "Data sets");
   await expect(page.getByText("No data yet.")).toBeVisible();
 
@@ -125,10 +126,10 @@ test("the main screens at desktop width, a file that waits for an answer, and no
   const nav = page.getByRole("navigation", { name: "Main" });
   const side = page.getByRole("complementary");
   await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
-  await expect(nav.getByRole("link")).toHaveText(["Home", /^Data/, "Queries", "Settings"]); // no place without a screen
+  await expect(nav.getByRole("link")).toHaveText(["Home", /^Data/, "Queries", "Connect", "Settings"]); // no place without a screen
   await expect(nav.getByRole("link", { name: "Home" })).toHaveAttribute("aria-current", "page");
-  await expect(side.getByRole("button", { name: /^1 file needs attention/ })).toBeVisible(); // the sample's skipped _expected.json
-  await expect(page.getByLabel("Problems to act on").getByRole("heading")).toHaveText("1 file needs attention"); // the same number on Home
+  await expect(page.locator("main .home-status")).toContainText("Everything is fine"); // the sample's skipped _expected.json is information
+  await expect(side.getByRole("button", { name: /needs? attention/ })).toHaveCount(0); // not counted in the health box either
 
   // a folder whose dates can be read two ways: that file waits and asks; the rest imports
   const folder = "/tmp/resink-e2e/asks";
@@ -141,13 +142,13 @@ test("the main screens at desktop width, a file that waits for an answer, and no
   await expect(page.getByRole("status")).toContainText("2 files found");
   await page.getByRole("region", { name: folder }).getByRole("button", { name: "Import 2 files" }).click();
   await expect(page.getByRole("status")).toContainText("1 waiting for your answer");
-  await expect(side.getByRole("button", { name: /2 files need attention/ })).toBeVisible(); // + the waiting file
-  await expect(nav.getByRole("link", { name: /^Data/ })).toContainText("2");
+  await expect(side.getByRole("button", { name: /1 file needs attention/ })).toBeVisible(); // the waiting file
+  await expect(nav.getByRole("link", { name: /^Data/ })).toContainText("1");
   await expect(page.getByRole("group", { name: "Question about sales_2026-08.csv" })).toContainText("Recommended because"); // also asked in Folders
 
   // Home lists the waiting file first and links to its question, which opens as its own panel; answered by keyboard
   await nav.getByRole("link", { name: "Home" }).click();
-  await expect(page.getByLabel("Problems to act on").getByRole("heading")).toHaveText("2 files need attention");
+  await expect(page.locator("main .home-status")).toContainText("1 file needs attention");
   await page.getByRole("link", { name: "Answer the question about sales_2026-08.csv" }).click();
   await expect(page).toHaveURL(/\/data\/question\/\d+$/);
   const panel = page.getByRole("form", { name: "Question about sales_2026-08.csv" });
@@ -162,7 +163,7 @@ test("the main screens at desktop width, a file that waits for an answer, and no
   const happened = page.getByRole("region", { name: "What happened" });
   await expect(happened).toContainText("sales_2026-08.csv");
   await expect(happened).toContainText(/2 rows/);
-  await expect(side.getByRole("button", { name: /1 file needs attention/ })).toBeVisible(); // only the skipped file is left
+  await expect(side.getByRole("button", { name: /needs? attention/ })).toHaveCount(0); // nothing left to act on
 
   // every place, by keyboard: the sidebar links come first after the skip link
   await page.goto("/");

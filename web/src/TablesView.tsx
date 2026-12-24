@@ -248,7 +248,7 @@ export function ImportNote({ table, details }: { table: string; details?: Detail
   );
 }
 
-const WORST = ["error", "missing", "waiting", "clash", "skipped", "changed"];
+const WORST = ["error", "missing", "waiting", "clash", "changed"]; // a skipped source is information, not a state of the data set
 
 /** About, beside the rows: its state, where it lives, what it was made from, and its notes. */
 export function AboutPanel({ info, go, openNotes }: { info: TableInfo; go?: (to: string) => void; openNotes: () => void }) {

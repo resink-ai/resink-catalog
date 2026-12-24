@@ -2,18 +2,36 @@ import type { ReactNode } from "react";
 import { formatCell, isNumberType } from "./api";
 import { Icon, type IconName } from "./icons";
 
-/** A table of rows. A cell is right aligned when it is a number, or when `types` says its column is one (an exact amount
- * comes as text). */
+const DATE_TIME = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+
+/** Numbers and dates are right-aligned in even-width figures, so a column of them reads down. */
+export function columnKinds(columns: string[], rows: unknown[][]): ("num" | "date" | null)[] {
+  return columns.map((_, j) => {
+    let kind: "num" | "date" | null = null;
+    for (const r of rows) {
+      const v = r[j];
+      if (v === null || v === undefined) continue;
+      const k = typeof v === "number" ? "num" : typeof v === "string" && DATE_TIME.test(v) ? "date" : null;
+      if (k === null || (kind !== null && k !== kind)) return null;
+      kind = k;
+    }
+    return kind;
+  });
+}
+
+/** A table of rows. A cell is right aligned when it is a number or a date, or when `types` says its column is a number
+ * (an exact amount comes as text). */
 export function DataTable({ columns, rows, caption, types }: { columns: string[]; rows: unknown[][]; caption?: string; types?: string[] }) {
   if (columns.length === 0) return <p className="muted">No columns.</p>;
+  const kinds = columnKinds(columns, rows);
   return (
     <div className="table-wrap">
       <table className="data">
         {caption && <caption className="sr-only">{caption}</caption>}
         <thead>
           <tr>
-            {columns.map((c) => (
-              <th key={c} scope="col">
+            {columns.map((c, j) => (
+              <th key={j} scope="col" className={kinds[j] ? "num" : undefined}>
                 {c}
               </th>
             ))}
@@ -23,8 +41,8 @@ export function DataTable({ columns, rows, caption, types }: { columns: string[]
           {rows.map((r, i) => (
             <tr key={i}>
               {r.map((v, j) => (
-                <td key={j} className={typeof v === "number" || isNumberType(types?.[j]) ? "num" : undefined}>
-                  {formatCell(v)}
+                <td key={j} className={kinds[j] || typeof v === "number" || isNumberType(types?.[j]) ? "num" : undefined}>
+                  {kinds[j] === "date" ? String(v).replace("T", " ") : formatCell(v)}
                 </td>
               ))}
             </tr>
@@ -65,16 +83,17 @@ const STATUS_WORDS: Record<string, string> = {
   error: "Couldn't read",
   clash: "Name taken twice",
   changed: "Changed",
-  skipped: "Skipped",
+  skipped: "Not imported",
   dropped: "Removed",
   missing: "File gone",
   forgotten: "Forgotten",
 };
 export const statusWords = (s: string): string => STATUS_WORDS[s] ?? s;
 
-/** Amber and red only for what needs the user (the states counted in attention.ts); a removed data set is the user's own choice. */
+/** Amber and red only for what needs the user (the states counted in attention.ts); a removed data set is the user's own
+ * choice, and a file skipped for a known reason is information. */
 export const statusTone = (s: string): "ok" | "warn" | "bad" | "info" | "plain" =>
-  s === "imported" ? "ok" : s === "error" || s === "missing" ? "bad" : s === "changed" || s === "clash" || s === "waiting" || s === "skipped" ? "warn" : s === "dropped" || s === "forgotten" ? "plain" : "info";
+  s === "imported" ? "ok" : s === "error" || s === "missing" ? "bad" : s === "changed" || s === "clash" || s === "waiting" ? "warn" : s === "dropped" || s === "forgotten" || s === "skipped" ? "plain" : "info";
 
 /** What a column holds, in words; the API's type names (`long`, `double`, ...) stay as they are. */
 const TYPE_WORDS: Record<string, string> = {

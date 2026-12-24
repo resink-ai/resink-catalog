@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type Overview, type Source } from "./api";
+import { Icon } from "./icons";
+import { importNotes } from "./importNotes";
 import { attention } from "./attention";
 import { attentionText } from "./Health";
 import { Badge, ErrorNote } from "./components";
@@ -9,14 +11,20 @@ import { Welcome } from "./Welcome";
 
 const PROBLEM_TONE: Record<string, "bad" | "warn"> = { error: "bad", missing: "bad" };
 
-/** The first page: what is here, what needs attention (the same count as the sidebar, waiting files first), and what happened lately. */
+/**
+ * The first page, calm on purpose: one line that says whether everything is fine, what needs attention (the same count
+ * as the sidebar, waiting files first), what is here, and the last imports with what they noted. Pushes show only for
+ * people who use the cloud.
+ */
 export function Home({ go }: { go: (to: string) => void }) {
   const [ov, setOv] = useState<Overview | null>(null);
   const [waiting, setWaiting] = useState<Source[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [cloud, setCloud] = useState(false);
   useEffect(() => {
     api.overview().then(setOv).catch((e) => setError(e.message));
     api.questions().then(setWaiting).catch(() => setWaiting([]));
+    api.cloud().then((c) => setCloud(c.signed_in), () => setCloud(false));
   }, []);
   const link = (to: string, label: React.ReactNode, aria?: string) => (
     <a href={to} aria-label={aria} onClick={(e) => { e.preventDefault(); go(to); }}>
@@ -34,11 +42,38 @@ export function Home({ go }: { go: (to: string) => void }) {
     </div>
   );
   const when = (at: string) => new Date(at).toLocaleString();
+  const last = ov.recent_imports[0]?.at;
+  const pushes = cloud || ov.recent_pushes.length > 0;
+  const noted = new Set<string>(); // a data set imported several times shows its notes once, on its latest import
+  const notesOf = (table: string) => {
+    if (noted.has(table)) return null;
+    noted.add(table);
+    const n = importNotes(table);
+    return n ? n.notes.join(" · ") : null;
+  };
+  const anyNotes = ov.recent_imports.some((r) => importNotes(r.table)); // no column of empty cells
   if (c.tables === 0 && c.sources === 0 && todo.count === 0) return <Welcome go={go} />; // nothing yet: one thing to do
   return (
     <div>
       {c.tables === 0 && <Welcome go={go} />}
       <h2>Home</h2>
+      {todo.count === 0 ? (
+        <div className="health ok home-status" role="status">
+          <Icon name="check" />
+          <span>
+            <strong>Everything is fine</strong>
+            <span className="muted">Nothing needs your attention.{last ? ` Last import ${when(last)}.` : ""}</span>
+          </span>
+        </div>
+      ) : (
+        <div className="health warn home-status" role="status">
+          <Icon name="warn" />
+          <span>
+            <strong>{attentionText(todo.count)}</strong>
+            <span className="muted">{todo.waiting.length > 0 ? "Files are waiting for your answer before they are imported." : "Each one below says what happened and where to fix it."}</span>
+          </span>
+        </div>
+      )}
       <div className="stats" aria-label="Counts">
         {stat(c.namespaces === 1 ? "folder" : "folders", c.namespaces.toLocaleString())}
         {stat(c.tables === 1 ? "data set" : "data sets", c.tables.toLocaleString())}
@@ -46,46 +81,42 @@ export function Home({ go }: { go: (to: string) => void }) {
         {stat("on disk", bytes(c.size_bytes))}
       </div>
 
-      <section aria-label="Problems to act on">
-        <h3>{todo.count === 0 ? "Needs attention" : attentionText(todo.count)}</h3>
-        {todo.count === 0 ? (
-          <p>
-            <Badge tone="ok">All clear</Badge> <span className="muted">Nothing needs your attention.</span>
-          </p>
-        ) : (
+      {todo.count > 0 && (
+        <section aria-label="Problems to act on">
+          <h3>What to do</h3>
           <ul className="problems">
-            {todo.waiting.length > 0 && (
-              <li>
-                <Badge tone="warn">{todo.waiting.length}</Badge> <strong>{todo.waiting.length === 1 ? "File waiting for your answer" : "Files waiting for your answer"}</strong>
-                <ul aria-label="Files waiting for your answer">
-                  {todo.waiting.map((w) => (
-                    <li key={w.id} className="small">
-                      <code>{fileName(w.path)}</code>
-                      {w.member ? ` (${w.member})` : ""} {link(questionLink(w.id), "Answer the question", `Answer the question about ${fileName(w.path)}`)}
-                    </li>
-                  ))}
-                </ul>
-              </li>
-            )}
-            {todo.problems.map((p) => (
-              <li key={p.kind}>
-                <Badge tone={PROBLEM_TONE[p.kind] ?? "warn"}>{p.count}</Badge> <strong>{p.title}</strong> {link(p.link, "Fix in Folders")}
-                <ul>
-                  {p.items.map((i) => (
-                    <li key={i.id} className="small">
-                      {link(`/data/folders?source=${i.id}`, <code>{fileName(i.path)}</code>, `Open ${fileName(i.path)} in Folders`)}
-                      {i.member ? ` (${i.member})` : ""} <span className="muted">{i.why ?? ""}</span>
-                    </li>
-                  ))}
-                  {p.count > p.items.length && <li className="muted small">and {p.count - p.items.length} more</li>}
-                </ul>
-              </li>
-            ))}
+              {todo.waiting.length > 0 && (
+                <li>
+                  <Badge tone="warn">{todo.waiting.length}</Badge> <strong>{todo.waiting.length === 1 ? "File waiting for your answer" : "Files waiting for your answer"}</strong>
+                  <ul aria-label="Files waiting for your answer">
+                    {todo.waiting.map((w) => (
+                      <li key={w.id} className="small">
+                        <code>{fileName(w.path)}</code>
+                        {w.member ? ` (${w.member})` : ""} {link(questionLink(w.id), "Answer the question", `Answer the question about ${fileName(w.path)}`)}
+                      </li>
+                    ))}
+                  </ul>
+                </li>
+              )}
+              {todo.problems.map((p) => (
+                <li key={p.kind}>
+                  <Badge tone={PROBLEM_TONE[p.kind] ?? "warn"}>{p.count}</Badge> <strong>{p.title}</strong> {link(p.link, "Fix in Folders")}
+                  <ul>
+                    {p.items.map((i) => (
+                      <li key={i.id} className="small">
+                        {link(`/data/folders?source=${i.id}`, <code>{fileName(i.path)}</code>, `Open ${fileName(i.path)} in Folders`)}
+                        {i.member ? ` (${i.member})` : ""} <span className="muted">{i.why ?? ""}</span>
+                      </li>
+                    ))}
+                    {p.count > p.items.length && <li className="muted small">and {p.count - p.items.length} more</li>}
+                  </ul>
+                </li>
+              ))}
           </ul>
-        )}
-      </section>
+        </section>
+      )}
 
-      <div className="two">
+      <div className={pushes ? "two" : undefined}>
         <section aria-label="Recent imports">
           <h3>Recent imports</h3>
           {ov.recent_imports.length === 0 ? (
@@ -98,6 +129,7 @@ export function Home({ go }: { go: (to: string) => void }) {
                     <th scope="col">Data set</th>
                     <th scope="col" className="num">Rows</th>
                     <th scope="col">Imported</th>
+                    {anyNotes && <th scope="col">Notes</th>}
                   </tr>
                 </thead>
                 <tbody>
@@ -106,6 +138,7 @@ export function Home({ go }: { go: (to: string) => void }) {
                       <td>{link(`/data/${r.table}`, r.table)}</td>
                       <td className="num">{r.rows === null ? "?" : r.rows.toLocaleString()}</td>
                       <td>{when(r.at)}</td>
+                      {anyNotes && <td className="small">{notesOf(r.table)}</td>}
                     </tr>
                   ))}
                 </tbody>
@@ -113,7 +146,7 @@ export function Home({ go }: { go: (to: string) => void }) {
             </div>
           )}
         </section>
-        <section aria-label="Recent pushes">
+        {pushes && <section aria-label="Recent pushes">
           <h3>Recent pushes</h3>
           {ov.recent_pushes.length === 0 ? (
             <p className="muted">Nothing pushed yet.</p>
@@ -139,7 +172,7 @@ export function Home({ go }: { go: (to: string) => void }) {
               </table>
             </div>
           )}
-        </section>
+        </section>}
       </div>
     </div>
   );

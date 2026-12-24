@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Connect } from "./Connect";
 import { FoldersView } from "./FoldersView";
 import { attentionText, Health, useHealth } from "./Health";
 import { Home } from "./Home";
@@ -13,7 +14,7 @@ import { usePath } from "./useRoute";
 const THEME_LABEL: Record<Theme, string> = { system: "Theme: system", light: "Theme: light", dark: "Theme: dark" };
 const THEME_ICON: Record<Theme, IconName> = { system: "monitor", light: "sun", dark: "moon" };
 
-export type Section = "home" | "tables" | "folders" | "question" | "sql" | "settings";
+export type Section = "home" | "tables" | "folders" | "question" | "sql" | "connect" | "settings";
 
 /** The place for a path (already moved to its new address by `usePath`). */
 export function sectionOf(path: string): Section {
@@ -21,6 +22,7 @@ export function sectionOf(path: string): Section {
   if (/^\/data\/question\/\d+$/.test(path)) return "question";
   if (path === "/data" || path.startsWith("/data/")) return "tables";
   if (path.startsWith("/queries")) return "sql";
+  if (path.startsWith("/connect")) return "connect";
   if (path.startsWith("/settings")) return "settings";
   return "home";
 }
@@ -30,6 +32,7 @@ const NAV: { to: string; label: string; icon: IconName; sections: Section[] }[] 
   { to: "/", label: "Home", icon: "home", sections: ["home"] },
   { to: "/data", label: "Data", icon: "data", sections: ["tables", "folders", "question"] },
   { to: "/queries", label: "Queries", icon: "query", sections: ["sql"] },
+  { to: "/connect", label: "Connect", icon: "plug", sections: ["connect"] },
   { to: "/settings", label: "Settings", icon: "gear", sections: ["settings"] },
 ];
 
@@ -95,6 +98,7 @@ export function App() {
         {section === "folders" && <FoldersView key={search} go={go} search={search} />}
         {section === "question" && <QuestionPage key={path} id={Number(path.slice("/data/question/".length))} go={go} />}
         {section === "sql" && <SqlView key={search} search={search} go={go} />}
+        {section === "connect" && <Connect />}
         {section === "settings" && <Settings theme={theme} setTheme={setTheme} />}
       </main>
     </div>
