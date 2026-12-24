@@ -568,6 +568,43 @@ def check_engine_alone():
     )
 
 
+def check_exit_with_parent():
+    """`serve --exit-with-parent` without the app: closing stdin stops the engine gracefully (exit code 0, lock
+    released), on every system, including Windows, where reading a pipe from a thread once hung the start."""
+    home = fresh_home("exit-with-parent")
+    p = subprocess.Popen(
+        ARGS.engine_cmd + ["serve", "--port", "0", "--no-browser", "--exit-with-parent"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=dict(os.environ, RESINK_CATALOG_HOME=str(home)),
+    )
+    line = p.stdout.readline().decode(errors="replace")
+    m = re.search(r"127\.0\.0\.1:(\d+)/", line)
+    healthy = False
+    t = time.time()
+    while m and time.time() - t < 60:
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{m.group(1)}/healthz", timeout=1)
+            healthy = True
+            break
+        except Exception:
+            time.sleep(0.05)
+    t = time.time()
+    p.stdin.close()
+    try:
+        code = p.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        code = "did not stop"
+    took = time.time() - t
+    record(
+        "engine alone: --exit-with-parent stops cleanly when stdin closes",
+        healthy and code == 0 and took < 4.5 and lock_free(home),
+        f"healthy {healthy}; exit code {code} after {took:.2f}s; lock released {lock_free(home)}",
+    )
+
+
 def check_start_times():
     first, later = [], []
     for i in range(ARGS.runs):  # first start: new catalog, no webview data
@@ -1066,6 +1103,7 @@ def main():
         "sizes": check_sizes,
         "selfcheck": check_selfcheck,
         "engine": check_engine_alone,
+        "parent": check_exit_with_parent,
         "ui": check_ui_webdriver if (IS_LINUX and ARGS.tauri_driver) else check_ui_screens_plain,
         "mcp": check_mcp,
         "times": check_start_times,
