@@ -198,6 +198,26 @@ export function DetailsPanel({ d, go }: { d: Details; go?: (to: string) => void 
           ))}
         </ul>
       )}
+      {(d.last_import_notes ?? []).some((x) => x.notes.length > 0) && (
+        <>
+          <h3>Notes of the last import</h3>
+          <ul aria-label="Notes of the last import">
+            {(d.last_import_notes ?? [])
+              .filter((x) => x.notes.length > 0)
+              .map((x) => (
+                <li key={x.source_id}>
+                  <code>{x.file}</code>
+                  {x.at ? ` (${new Date(x.at).toLocaleString()})` : ""}
+                  <ul>
+                    {x.notes.map((n, i) => (
+                      <li key={i}>{n}</li>
+                    ))}
+                  </ul>
+                </li>
+              ))}
+          </ul>
+        </>
+      )}
     </div>
   );
 }

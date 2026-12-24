@@ -52,6 +52,7 @@ export type Details = {
   last_import: string | null;
   sources: { id: number; path: string; member: string; format: string; status: string; last_import: string | null; root_id: number | null }[];
   superseded?: string | null; // "no longer updated since ...; its files now go to ..."
+  last_import_notes?: { source_id: number; file: string; at: string | null; notes: string[] }[]; // kept in catalog.db
 };
 export type CloudStatus = {
   signed_in: boolean;

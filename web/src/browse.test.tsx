@@ -121,6 +121,16 @@ test("Details tab: size, files, location, format, dates and a link from each sou
   expect(go).toHaveBeenCalledWith("/folders");
 });
 
+test("Details tab: the notes of each file's last import, from the catalog", async () => {
+  const notes = [{ source_id: 3, file: "orders.csv", at: "2026-12-01T10:00:00+00:00", notes: ["column Created at: the times carry a UTC offset (-04:00)"] }];
+  routes({ "GET /api/v1/tables/shop.orders": { ...info, details: { ...details, last_import_notes: notes } } });
+  render(<TableDetail name="shop.orders" />);
+  await userEvent.click(await screen.findByRole("tab", { name: "Details" }));
+  const list = screen.getByLabelText("Notes of the last import");
+  expect(within(list).getByText("orders.csv")).toBeInTheDocument();
+  expect(within(list).getByText(/the times carry a UTC offset/)).toBeInTheDocument();
+});
+
 test("Query this table opens the SQL page with the table's namespace and a starter query", async () => {
   routes({ "GET /api/v1/tables/shop.orders": info });
   const go = vi.fn();

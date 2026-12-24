@@ -9,7 +9,7 @@ from contextlib import closing
 from pathlib import Path
 
 HOME_ENV = "RESINK_CATALOG_HOME"
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 
 # Our own tables (design section 5). Iceberg metadata lives in PyIceberg's SQL catalog tables in the same file.
@@ -198,6 +198,8 @@ def init_db(home: Path) -> Path:
             conn.execute("ALTER TABLE data_sources ADD COLUMN question TEXT")
         if "date_basis" not in columns:
             conn.execute("ALTER TABLE data_sources ADD COLUMN date_basis TEXT")
+        if "last_notes" not in columns:  # before schema version 12: the notes of an import were not kept
+            conn.execute("ALTER TABLE data_sources ADD COLUMN last_notes TEXT")
         if "repeats" not in columns:  # before schema version 9: tables of repeated exports kept every row
             conn.execute("ALTER TABLE data_sources ADD COLUMN repeats TEXT")
             conn.execute(

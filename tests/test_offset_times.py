@@ -383,3 +383,26 @@ def test_a_time_that_is_not_real_keeps_the_column_as_text_with_a_note(catalog, t
     assert q(catalog, f'SELECT "Created at" FROM {r.table} WHERE "Name" = \'#2\'') == [[bad]]
     note = next(n for n in r.notes if "Created at" in n)
     assert repr(bad) in note and "not a real one" in note
+
+
+def test_the_notes_of_each_files_last_import_are_kept_with_the_table(catalog, tmp_path, home):
+    d = tmp_path / "shop"
+    put(d, "orders_2026-09.csv", HEAD, "#7,2026-09-01 10:00:00 -0400,7.00", "#8,2026-09-02 10:00:00 -0400,8.00")
+    put(d, "orders_2026-10.csv", HEAD, "#1,2026-10-01 23:30:00 -0400,1.00", "#2,2026-10-02 08:00:00 -0400,2.00")
+    res = load(catalog, d)
+    (table,) = {r.table for r in res.values()}
+    catalog.close()
+    again = Catalog(home)  # kept in catalog.db, not in the process
+    try:
+        kept = again.details(table)["last_import_notes"]
+        assert sorted(x["file"] for x in kept) == ["orders_2026-09.csv", "orders_2026-10.csv"]
+        oct_ = next(x for x in kept if x["file"] == "orders_2026-10.csv")
+        assert oct_["notes"] == res["orders_2026-10.csv"].notes and oct_["at"] and oct_["source_id"]
+        assert "last_notes" not in again.details(table)["sources"][0]
+        put(d, "orders_2026-10.csv", HEAD, "#1,2026-10-01 23:30:00 -0400,1.00")  # changed: the last import's notes
+        r = again.import_source(oct_["source_id"])
+        assert r.outcome == "updated", r.error
+        oct_ = next(x for x in again.details(table)["last_import_notes"] if x["file"] == "orders_2026-10.csv")
+        assert oct_["notes"] == r.notes
+    finally:
+        again.close()

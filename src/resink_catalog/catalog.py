@@ -267,12 +267,24 @@ class Catalog:
             sources = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT id, path, member, format, status, last_import, root_id FROM data_sources "
+                    "SELECT id, path, member, format, status, last_import, root_id, last_notes FROM data_sources "
                     "WHERE target_table = ? AND status NOT IN ('skipped', 'forgotten') ORDER BY path, member",
                     (f"{ns}.{tbl}",),
                 )
             ]
         imports = [x["last_import"] for x in sources if x["last_import"]]
+        last_notes = [
+            {
+                "source_id": x["id"],
+                "file": Path(x["path"]).name + (f" ({x['member']})" if x["member"] else ""),
+                "at": x["last_import"],
+                "notes": json.loads(x["last_notes"]),
+            }
+            for x in sources
+            if x["last_notes"] is not None
+        ]
+        for x in sources:
+            del x["last_notes"]
         kinds = ", ".join(sorted({f.file_format.name for f in files})) or "no data files"
         return {
             "namespace": ns,
@@ -287,6 +299,7 @@ class Catalog:
             "last_import": max(imports) if imports else None,
             "sources": sources,
             "superseded": self.superseded().get(f"{ns}.{tbl}"),
+            "last_import_notes": last_notes,  # each file's last import that wrote it: [{source_id, file, at, notes}]
         }
 
     def push_blockers(self, name: str) -> list[str]:
@@ -1154,6 +1167,7 @@ class Catalog:
             date_basis=decisions.used,
         )
         result.notes += self._after_import(src, decisions.used)
+        self._keep_notes(src["id"], result.notes)
         return result
 
     # -------------------------------------------------------------- files of an export whose columns differ
@@ -2172,6 +2186,11 @@ class Catalog:
                 ),
             )
         return ImportResult(src["id"], src["path"], src["target_table"], outcome, rows, error, notes or [], question)
+
+    def _keep_notes(self, source_id: int, notes: list[str]) -> None:
+        """The notes of a file's last import that wrote it, kept with the source (returned by `details`)."""
+        with closing(self._conn()) as conn, conn:
+            conn.execute("UPDATE data_sources SET last_notes = ? WHERE id = ?", (json.dumps(notes), source_id))
 
     def scan(self, apply: bool = False, dropped: str | None = None) -> dict:
         """Re-check every source and every added folder. Marks changed and missing files, and proposes new ones.
