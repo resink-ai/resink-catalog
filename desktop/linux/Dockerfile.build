@@ -1,0 +1,22 @@
+# Build environment for the Linux desktop app: Rust + the Tauri v2 Linux prerequisites + Node 24 + uv.
+# Debian 12 (glibc 2.36, webkit2gtk-4.1) is the oldest base the Linux app is built for.
+FROM debian:bookworm
+
+# Tauri v2 Linux prerequisites (https://v2.tauri.app/start/prerequisites/#linux) plus tools for the icons
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      build-essential curl wget file ca-certificates git pkg-config \
+      libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
+      librsvg2-bin binutils patchelf xdg-utils desktop-file-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+# Node 24 and npm from the official image, uv from Astral's image
+COPY --from=node:24-slim /usr/local/bin/node /usr/local/bin/node
+COPY --from=node:24-slim /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+COPY --from=ghcr.io/astral-sh/uv:python3.12-bookworm-slim /usr/local/bin/uv /usr/local/bin/uv
+
+ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
+RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable \
+    && rustc --version
+# tauri-driver: the WebDriver proxy Tauri documents for end-to-end tests on Linux (wraps WebKitWebDriver)
+RUN cargo install tauri-driver --locked && rm -rf /opt/cargo/registry
