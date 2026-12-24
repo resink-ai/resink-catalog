@@ -24,7 +24,7 @@ from .iceberg_rest import build_router
 from .mcp_server import build_server
 from .query import QueryError
 from .readers import detect_format
-from .restore_live import LiveRestore
+from .restore_live import LiveRestore, RestoreGate
 from .restore_live import build_router as build_restore_router
 
 PUBLIC_PATHS = frozenset({"/healthz"})
@@ -167,19 +167,8 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
     live = LiveRestore(app, home_dir)
     app.state.restore = live
 
-    @app.middleware("http")
-    async def restore_gate(request: Request, call_next):
-        """While a restore runs, nothing else reads or writes the catalog (inside the token check)."""
-        path = request.url.path
-        if not (path + "/").startswith(PROTECTED_PREFIXES):
-            return await call_next(request)
-        rid = live.enter(path)
-        if isinstance(rid, str):
-            return JSONResponse({"detail": rid}, status_code=503, headers={"Retry-After": "2"})
-        try:
-            return await call_next(request)
-        finally:
-            live.leave(rid)
+    # inside the token check, which is added after it and so runs first
+    app.add_middleware(RestoreGate, live=live, prefixes=PROTECTED_PREFIXES)
 
     @app.middleware("http")
     async def require_token(request: Request, call_next):
