@@ -188,7 +188,7 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
           ))}
         {tab === "columns" && (
           <>
-            <DataTable caption="Columns" columns={["Column", "Holds"]} rows={info.schema.map((f) => [f.name, typeWords(f.type)])} />
+            <DataTable caption="Columns" columns={["Column", "Holds", "About"]} rows={info.schema.map((f) => [f.name, typeWords(f.type), f.about ?? ""])} />
             <ForDevelopers info={info} />
           </>
         )}
@@ -283,6 +283,11 @@ export function DetailsPanel({ d, go }: { d: Details; go?: (to: string) => void 
   ];
   return (
     <div>
+      {d.superseded && (
+        <p className="badge warn" role="status">
+          This table is {d.superseded}.
+        </p>
+      )}
       <dl className="facts" aria-label="Facts">
         {rows.map(([k, v]) => (
           <div key={k}>
