@@ -337,3 +337,36 @@ details.dev > :not(summary) { margin: 0 12px 12px; }
   .split { grid-template-columns: 15rem minmax(0, 1fr); }
   .sql-page { grid-template-columns: 15rem minmax(0, 1fr); }
 }
+
+/* a link that looks like a button (a page outside the app, opened in the system browser) */
+a.button { font-weight: 550; display: inline-flex; align-items: center; gap: 6px; line-height: 1.35; padding: 6px 12px; border-radius: 7px; border: 1px solid var(--border-strong); background: var(--surface); color: var(--text); text-decoration: none; }
+a.button:hover { background: var(--surface-2); border-color: var(--accent); }
+a.button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+a.button.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+
+/* a data set's rows with About beside them; below them in a narrower window */
+.obj-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
+.about-panel { margin: 12px 0 0; box-shadow: none; background: var(--surface-2); }
+.about-panel h4 { margin: 0.5rem 0 0.25rem; font-size: 0.9rem; }
+.about-panel dl.facts { font-size: 13px; }
+.about-panel .sources { padding-left: 0; list-style: none; font-size: 13px; }
+@media (min-width: 1280px) {
+  .obj-body { grid-template-columns: minmax(0, 1fr) 17rem; }
+}
+.import-note { display: flex; gap: 10px; align-items: flex-start; padding: 8px 12px; margin: 8px 0; border: 1px solid var(--border); border-left: 3px solid var(--info); border-radius: 8px; background: var(--info-bg); font-size: 13px; }
+.import-note > svg { color: var(--info); margin-top: 2px; flex: none; }
+.import-note ul { margin: 2px 0 0; padding-left: 1.1rem; }
+
+/* one waiting file's question */
+.question-panel { max-width: 46rem; display: grid; gap: 10px; }
+.question-panel .question-text { font-weight: 600; margin: 0; }
+.question-panel h3 { margin: 0; font-size: 0.9rem; color: var(--muted); }
+.examples { margin: 0; padding: 0; list-style: none; display: flex; flex-wrap: wrap; gap: 6px; }
+.examples code { display: inline-block; padding: 2px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2); }
+.results { padding-left: 0; list-style: none; display: grid; gap: 8px; }
+
+/* Welcome: the first thing to do */
+.welcome { max-width: 44rem; }
+.welcome h2 { font-size: 1.5rem; margin-bottom: 0.25rem; }
+.welcome form { display: grid; gap: 8px; }
+.welcome form .row input { flex: 1; min-width: 0; }

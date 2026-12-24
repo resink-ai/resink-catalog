@@ -43,7 +43,7 @@ test("Home and the sidebar show the same number, and Home lists the waiting file
   expect(items[0]).toMatch(/Files waiting for your answer/); // waiting first
   expect(problems).not.toHaveTextContent("title dropped");
   await userEvent.click(within(problems).getByRole("link", { name: "Answer the question about sales_2026-08.csv" }));
-  expect(location.pathname + location.search).toBe("/data/folders?source=9");
+  expect(location.pathname + location.search).toBe("/data/question/9");
 });
 
 test("Home shows recent imports as a table", async () => {

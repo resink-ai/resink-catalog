@@ -44,7 +44,7 @@ test("a data set's page shows rows first, then columns in words, notes and versi
   });
   const { container } = render(<TableDetail name="shop.orders" />);
   expect(await screen.findByRole("heading", { name: "orders" })).toBeInTheDocument();
-  expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["Rows", "Columns", "Notes (0)", "Versions", "Data profile", "About", "Cloud"]);
+  expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["Rows", "Columns", "Notes (0)", "Versions", "Data profile", "Cloud"]);
   expect(await screen.findByRole("cell", { name: "ann" })).toBeInTheDocument(); // Rows is the first tab
   expect(container.querySelector(".obj-facts")).toHaveTextContent("4 rows");
   await userEvent.click(screen.getByRole("tab", { name: "Columns" }));
@@ -253,7 +253,7 @@ test("adding and deleting a note call the API and reload; there is no way to add
   });
   render(<TableDetail name="shop.orders" />);
   await userEvent.click(await screen.findByRole("tab", { name: /^Notes/ }));
-  await userEvent.selectOptions(screen.getByLabelText("About"), "shop.orders.id");
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "About" }), "shop.orders.id");
   await userEvent.type(screen.getByLabelText("Note"), "Order number");
   await userEvent.click(screen.getByRole("button", { name: "Add note" }));
   expect(await screen.findByText("Order number")).toBeInTheDocument();

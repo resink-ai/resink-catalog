@@ -109,16 +109,17 @@ test("the Data sets page shows the tree and a data set's page; narrow screens ge
   expect(document.querySelector(".split")).toHaveClass("has-selection"); // CSS hides the tree below 800 px
 });
 
-test("About: folder, size, dates and a link from each source to Folders; engine details only under For developers", async () => {
-  routes({ "GET /api/v1/tables/shop.orders": info });
+test("About, beside the rows: state, folder, size, dates and a link from each source to Folders; engine details only under For developers", async () => {
+  routes({ "GET /api/v1/tables/shop.orders": info, "GET /api/v1/tables/shop.orders/sample": { columns: ["id"], rows: [[1]] } });
   const go = vi.fn();
   render(<TableDetail name="shop.orders" go={go} />);
-  await userEvent.click(await screen.findByRole("tab", { name: "About" }));
-  const d = screen.getByLabelText("About");
+  const d = await screen.findByRole("complementary", { name: "About" });
+  expect(screen.queryByRole("tab", { name: "About" })).not.toBeInTheDocument(); // a side panel, not a tab
+  expect(within(d).getByText("Up to date")).toBeInTheDocument();
   expect(within(d).getByText(/120.6 KB|121 KB|120 KB/)).toBeInTheDocument();
   expect(within(d).getByText("shop")).toBeInTheDocument();
   expect(d).not.toHaveTextContent(/Iceberg|namespace|snapshot|schema/i);
-  expect(screen.getByText("/data/orders.csv")).toBeInTheDocument();
+  expect(within(d).getByText("orders.csv")).toHaveAttribute("title", "/data/orders.csv");
   expect(within(screen.getByRole("list", { name: "Source files" })).getByText("Imported")).toBeInTheDocument();
   await userEvent.click(screen.getByRole("link", { name: "Open in Folders" }));
   expect(go).toHaveBeenCalledWith("/data/folders");

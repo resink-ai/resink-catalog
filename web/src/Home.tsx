@@ -4,11 +4,10 @@ import { attention } from "./attention";
 import { attentionText } from "./Health";
 import { Badge, ErrorNote } from "./components";
 import { bytes, fileName } from "./format";
+import { questionLink } from "./QuestionPanel";
+import { Welcome } from "./Welcome";
 
 const PROBLEM_TONE: Record<string, "bad" | "warn"> = { error: "bad", missing: "bad" };
-
-/** Where a waiting file's question is answered. */
-export const questionLink = (id: number) => `/data/folders?source=${id}`;
 
 /** The first page: what is here, what needs attention (the same count as the sidebar, waiting files first), and what happened lately. */
 export function Home({ go }: { go: (to: string) => void }) {
@@ -35,8 +34,10 @@ export function Home({ go }: { go: (to: string) => void }) {
     </div>
   );
   const when = (at: string) => new Date(at).toLocaleString();
+  if (c.tables === 0 && c.sources === 0 && todo.count === 0) return <Welcome go={go} />; // nothing yet: one thing to do
   return (
     <div>
+      {c.tables === 0 && <Welcome go={go} />}
       <h2>Home</h2>
       <div className="stats" aria-label="Counts">
         {stat(c.namespaces === 1 ? "folder" : "folders", c.namespaces.toLocaleString())}
@@ -44,11 +45,6 @@ export function Home({ go }: { go: (to: string) => void }) {
         {stat(c.rows === 1 ? "row" : "rows", c.rows.toLocaleString())}
         {stat("on disk", bytes(c.size_bytes))}
       </div>
-      {c.tables === 0 && (
-        <p className="muted">
-          Nothing here yet. {link("/data/folders", "Add a folder")} of CSV, Parquet or SQLite files to get started.
-        </p>
-      )}
 
       <section aria-label="Problems to act on">
         <h3>{todo.count === 0 ? "Needs attention" : attentionText(todo.count)}</h3>

@@ -40,14 +40,11 @@ test("Home shows the counts, recent work, and problems that link to where they a
   expect(within(screen.getByLabelText("Recent pushes")).getAllByRole("cell", { name: "chinook.tracks" })).toHaveLength(2); // the data set and its cloud name
 });
 
-test("Home with nothing to fix says so, and an empty catalog points at Folders", async () => {
-  routes({ "GET /api/v1/overview": { ...overview, counts: { namespaces: 0, tables: 0, rows: 0, size_bytes: 0, sources: 0 }, problems: [], recent_imports: [], recent_pushes: [] } });
-  const go = vi.fn();
-  render(<Home go={go} />);
+test("Home with nothing to fix says so", async () => {
+  routes({ "GET /api/v1/overview": { ...overview, counts: { namespaces: 1, tables: 1, rows: 0, size_bytes: 0, sources: 0 }, problems: [], recent_imports: [], recent_pushes: [] } });
+  render(<Home go={vi.fn()} />);
   expect(await screen.findByText("All clear")).toBeInTheDocument();
   expect(screen.getByText("No imports yet.")).toBeInTheDocument();
-  await userEvent.click(screen.getByRole("link", { name: "Add a folder" }));
-  expect(go).toHaveBeenCalledWith("/data/folders");
 });
 
 const profile = {

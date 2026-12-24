@@ -11,7 +11,7 @@ const signedOut = { signed_in: false, reason: "not signed in: run `resink-catalo
 const idle = { table: "shop.orders", current_snapshot_id: "5", targets: [], job: null };
 const done = { state: "done", admission: null, error: null, lines: [], progress: { planned_snapshots: 1, snapshots: 1, files_uploaded: 2, bytes_uploaded: 2048, workspace_id: "ws_main", cloud_name: "orders", last_pushed_snapshot_id: "5" } };
 
-test("signed out: the push button waits for a sign-in, and Sign in opens the address the server gave", async () => {
+test("signed out: the push button waits for a sign-in, and Sign in gives an ordinary link to the address the server gave", async () => {
   const open = vi.fn();
   vi.stubGlobal("open", open);
   let status: unknown = signedOut;
@@ -27,8 +27,11 @@ test("signed out: the push button waits for a sign-in, and Sign in opens the add
   expect(await screen.findByText(/Not signed in/)).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Push this data set" })).toBeDisabled();
   await userEvent.click(screen.getByRole("button", { name: "Sign in" }));
-  expect(open).toHaveBeenCalledWith("https://accounts.test/authorize?x=1", "_blank", "noopener");
-  expect(await screen.findByText(/Waiting for you to finish signing in/)).toBeInTheDocument();
+  const link = await screen.findByRole("link", { name: "Open the sign-in page" });
+  expect(link).toHaveAttribute("href", "https://accounts.test/authorize?x=1");
+  expect(link).toHaveAttribute("target", "_blank");
+  expect(link).toHaveAttribute("rel", "noopener");
+  expect(open).not.toHaveBeenCalled(); // the desktop app opens ordinary links in the system browser; window.open is not used
   expect(f.mock.calls.some((c) => c[1]?.method === "POST" && String(c[0]).endsWith("/cloud/login"))).toBe(true);
 });
 

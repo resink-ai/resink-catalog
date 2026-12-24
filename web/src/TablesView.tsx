@@ -1,13 +1,15 @@
 import { useEffect, useState } from "react";
 import { api, type Author, type Details, type Explore, type Note, type Sample, type TableInfo } from "./api";
 import { Badge, DataTable, ErrorNote, statusTone, statusWords, typeWords } from "./components";
-import { bytes, plural } from "./format";
+import { bytes, fileName, plural } from "./format";
+import { Icon } from "./icons";
+import { importNotes } from "./importNotes";
 import { ProfilePanel } from "./ProfilePanel";
 import { PushPanel } from "./PushPanel";
 import { Versions } from "./Versions";
 import { Tree } from "./Tree";
 
-type Tab = "rows" | "columns" | "notes" | "versions" | "profile" | "about" | "cloud";
+type Tab = "rows" | "columns" | "notes" | "versions" | "profile" | "cloud";
 
 const TABS: [Tab, string][] = [
   ["rows", "Rows"],
@@ -15,7 +17,6 @@ const TABS: [Tab, string][] = [
   ["notes", "Notes"],
   ["versions", "Versions"],
   ["profile", "Data profile"],
-  ["about", "About"],
   ["cloud", "Cloud"],
 ];
 
@@ -160,6 +161,9 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
         {info.details && <span>Updated <b>{when(info.details.last_updated_ms)}</b></span>}
       </p>
       <TableActions name={info.name} go={go} />
+      <ImportNote table={info.name} />
+      <div className="obj-body">
+      <div className="obj-main">
       <div role="tablist" aria-label="Data set views" className="tabs">
         {TABS.map(([t, label]) => (
           <button key={t} role="tab" aria-selected={tab === t} onClick={() => setTab(t)}>
@@ -188,13 +192,59 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
             <ForDevelopers info={info} />
           </>
         )}
-        {tab === "about" && <DetailsPanel d={info.details} go={go} />}
         {tab === "cloud" && <PushPanel name={info.name} blockers={info.push_blockers} />}
         {tab === "profile" && <ProfilePanel name={info.name} />}
         {tab === "versions" && <Versions name={info.name} snapshots={info.snapshots} go={go} />}
         {tab === "notes" && <Annotations info={info} onChange={() => void reload()} />}
       </div>
+      </div>
+      <AboutPanel info={info} go={go} openNotes={() => setTab("notes")} />
+      </div>
     </div>
+  );
+}
+
+/** What the last import of this data set said, such as rows it left out; shown on the data set, not only in Folders. */
+export function ImportNote({ table }: { table: string }) {
+  const n = importNotes(table);
+  if (!n) return null;
+  return (
+    <div className="import-note" role="note" aria-label="From the last import">
+      <Icon name="info" />
+      <div>
+        <strong>From the last import</strong> <span className="muted small">{new Date(n.at).toLocaleString()}</span>
+        <ul>
+          {n.notes.map((x) => (
+            <li key={x}>{x}</li>
+          ))}
+        </ul>
+      </div>
+    </div>
+  );
+}
+
+const WORST = ["error", "missing", "waiting", "clash", "skipped", "changed"];
+
+/** About, beside the rows: its state, where it lives, what it was made from, and its notes. */
+export function AboutPanel({ info, go, openNotes }: { info: TableInfo; go?: (to: string) => void; openNotes: () => void }) {
+  const d = info.details;
+  const worst = d ? WORST.find((w) => d.sources.some((s) => s.status === w)) : undefined;
+  return (
+    <aside className="about-panel card" aria-label="About">
+      <h3>About</h3>
+      {d && (
+        <p>
+          {worst ? <Badge tone={statusTone(worst)}>{statusWords(worst)}</Badge> : <Badge tone="ok">{d.sources.length ? "Up to date" : "Not from a file"}</Badge>}
+        </p>
+      )}
+      {d && <DetailsPanel d={d} go={go} />}
+      <p>
+        {plural(info.notes_total, "note")}{" "}
+        <button className="ghost small" onClick={openNotes}>
+          {info.notes_total ? "Read the notes" : "Add a note"}
+        </button>
+      </p>
+    </aside>
   );
 }
 
@@ -233,7 +283,7 @@ export function DetailsPanel({ d, go }: { d: Details; go?: (to: string) => void 
   ];
   return (
     <div>
-      <dl className="facts" aria-label="About">
+      <dl className="facts" aria-label="Facts">
         {rows.map(([k, v]) => (
           <div key={k}>
             <dt>{k}</dt>
@@ -241,14 +291,14 @@ export function DetailsPanel({ d, go }: { d: Details; go?: (to: string) => void 
           </div>
         ))}
       </dl>
-      <h3>Made from</h3>
+      <h4>Made from</h4>
       {d.sources.length === 0 ? (
         <p className="muted">This data set was not imported from a file.</p>
       ) : (
         <ul aria-label="Source files" className="sources">
           {d.sources.map((s) => (
             <li key={s.id}>
-              <code>{s.path}</code>
+              <code title={s.path}>{fileName(s.path)}</code>
               {s.member ? ` (${s.member})` : ""} <Badge tone={statusTone(s.status)}>{statusWords(s.status)}</Badge>{" "}
               <a href="/data/folders" onClick={(e) => { e.preventDefault(); go?.("/data/folders"); }}>Open in Folders</a>
             </li>

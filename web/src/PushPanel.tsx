@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type CloudStatus, type PushState } from "./api";
-import { Badge, ErrorNote } from "./components";
+import { Badge, ErrorNote, OutsideLink } from "./components";
 import { bytes } from "./format";
 
 const POLL_MS = 700;
@@ -74,23 +74,19 @@ export function PushPanel({ name, blockers }: { name: string; blockers: string[]
           <p className="muted">Not signed in. {cloud.problem ?? ""}</p>
           {login.state === "waiting" ? (
             <div role="status">
-              Waiting for you to finish signing in in the other tab.{" "}
-              {login.url && (
-                <a href={login.url} target="_blank" rel="noreferrer">
-                  Open the sign-in page again
-                </a>
+              {login.url ? (
+                <>
+                  <OutsideLink href={login.url} className="button primary">
+                    Open the sign-in page
+                  </OutsideLink>{" "}
+                  <span className="muted">It opens in your browser; this page waits until you have signed in there.</span>
+                </>
+              ) : (
+                "Waiting for you to finish signing in."
               )}
             </div>
           ) : (
-            <button
-              className="primary"
-              onClick={() =>
-                void run(async () => {
-                  const r = await api.cloudLogin();
-                  if (r.url) window.open(r.url, "_blank", "noopener");
-                })
-              }
-            >
+            <button className="primary" onClick={() => void run(() => api.cloudLogin())}>
               Sign in
             </button>
           )}

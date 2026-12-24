@@ -27,10 +27,11 @@ test("a folder of exports becomes tables you can inspect and query, in both them
   const nav = page.getByRole("navigation", { name: "Main" });
   expect((await page.request.get("/api/v1/tables")).status()).toBe(401);
   await page.goto(LINK);
-  await expect(page.getByRole("heading", { name: "Home" })).toBeVisible(); // the first page is the overview
+  await expect(page.getByRole("heading", { name: "Add your files" })).toBeVisible(); // no data yet: the first page has one thing to do
   await expect(page).toHaveURL(/\/$/);
   expect(await page.context().cookies()).toEqual([]);
-  await expect(page.getByText("Nothing here yet.")).toBeVisible();
+  await expect(page.getByText(/Your files stay on this computer/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Add your files" })).toBeDisabled(); // nothing typed yet
   await openData(page, "Data sets");
   await expect(page).toHaveURL(/\/data$/);
   await expect(page.getByText(/^No data yet\. Add a folder/)).toBeVisible();
@@ -140,11 +141,25 @@ test("the main screens at desktop width, a file that waits for an answer, and no
   await expect(page.getByRole("status")).toContainText("1 waiting for your answer");
   await expect(side.getByRole("button", { name: /2 files need attention/ })).toBeVisible(); // + the waiting file
   await expect(nav.getByRole("link", { name: /^Data/ })).toContainText("2");
-  const question = page.getByRole("group", { name: "Question about sales_2026-08.csv" });
-  await expect(question).toContainText("Recommended because");
-  await question.getByRole("button", { name: /\(recommended\)/ }).click();
-  await expect(page.getByRole("status")).toContainText("1 imported, 0 failed");
-  await expect(question).toHaveCount(0);
+  await expect(page.getByRole("group", { name: "Question about sales_2026-08.csv" })).toContainText("Recommended because"); // also asked in Folders
+
+  // Home lists the waiting file first and links to its question, which opens as its own panel; answered by keyboard
+  await nav.getByRole("link", { name: "Home" }).click();
+  await expect(page.getByLabel("Problems to act on").getByRole("heading")).toHaveText("2 files need attention");
+  await page.getByRole("link", { name: "Answer the question about sales_2026-08.csv" }).click();
+  await expect(page).toHaveURL(/\/data\/question\/\d+$/);
+  const panel = page.getByRole("form", { name: "Question about sales_2026-08.csv" });
+  await expect(panel.getByText("From the file")).toBeVisible();
+  await expect(panel).toContainText("Recommended because");
+  const picked = panel.getByRole("radio", { checked: true });
+  await expect(picked).toHaveCount(1); // the engine's recommendation, chosen for you
+  await picked.focus();
+  await page.keyboard.press("Tab");
+  await expect(panel.getByRole("button", { name: "Use this answer" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  const happened = page.getByRole("region", { name: "What happened" });
+  await expect(happened).toContainText("sales_2026-08.csv");
+  await expect(happened).toContainText(/2 rows/);
   await expect(side.getByRole("button", { name: /1 file needs attention/ })).toBeVisible(); // only the skipped file is left
 
   // every place, by keyboard: the sidebar links come first after the skip link

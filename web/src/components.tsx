@@ -96,3 +96,15 @@ const TYPE_WORDS: Record<string, string> = {
   bool: "yes or no",
 };
 export const typeWords = (t: string): string => TYPE_WORDS[t.toLowerCase()] ?? (t.toLowerCase().startsWith("decimal") ? "number" : t);
+
+/**
+ * A page outside this app: an ordinary link that opens a new browser tab (the desktop app opens it in the system
+ * browser). Never window.open, which a desktop window may block.
+ */
+export function OutsideLink({ href, children, className }: { href: string; children: ReactNode; className?: string }) {
+  return (
+    <a href={href} target="_blank" rel="noopener" className={className}>
+      {children}
+    </a>
+  );
+}
