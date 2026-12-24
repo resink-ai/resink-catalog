@@ -9,6 +9,7 @@ cells, hidden rows and columns, formulas without a saved result, and how many ro
 
 from __future__ import annotations
 
+import functools
 import posixpath
 import re
 import zipfile
@@ -212,6 +213,7 @@ class _Reader:
         return out
 
 
+@functools.cache  # a sheet has few kinds of tags, and millions of them
 def _local(tag: str) -> str:
     return tag.rsplit(" ", 1)[-1]
 

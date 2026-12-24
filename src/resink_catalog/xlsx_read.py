@@ -18,13 +18,14 @@ lines, subtotal and Total rows, dates, number text, exact amounts. What only a s
 
 from __future__ import annotations
 
+import bisect
 import csv
 import decimal
 import functools
 import io
 import re
 import warnings
-from collections.abc import Callable
+from array import array
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -63,6 +64,87 @@ def value_of(cell: Cell) -> decimal.Decimal:
     if cell.exact is None:
         cell.exact = exact(cell.value)
     return cell.exact
+
+
+class Grid:
+    """The filled cells of a sheet, column by column: per column the row numbers, kinds, values and formats, in
+    lists. An object per cell would take more than three times the memory (100,000 rows of 7 columns: 150 MB
+    instead of 43). A cell becomes a `Cell` only while its column is read (`column`). Rows are added in order."""
+
+    def __init__(self) -> None:
+        self.cols: dict[int, tuple[array, list[str], list, list[str]]] = {}
+        self.filled: dict[tuple[int, int], Cell] = {}  # merged labels filled down their column (`_merged`)
+
+    def add(self, r: int, c: int, kind: str, value, fmt: str) -> None:
+        col = self.cols.get(c)
+        if col is None:
+            col = self.cols[c] = (array("l"), [], [], [])
+        col[0].append(r)
+        col[1].append(kind)
+        col[2].append(value)
+        col[3].append(fmt)
+
+    def __len__(self) -> int:
+        return sum(len(col[0]) for col in self.cols.values()) + len(self.filled)
+
+    def rows(self) -> list[int]:
+        out: set[int] = {r for r, _ in self.filled}
+        for col in self.cols.values():
+            out.update(col[0])
+        return sorted(out)
+
+    def columns(self) -> list[int]:
+        return sorted(set(self.cols) | {c for _, c in self.filled})
+
+    def get(self, r: int, c: int) -> Cell | None:
+        if (r, c) in self.filled:
+            return self.filled[(r, c)]
+        col = self.cols.get(c)
+        if col is None:
+            return None
+        i = bisect.bisect_left(col[0], r)
+        return Cell(col[1][i], col[2][i], col[3][i]) if i < len(col[0]) and col[0][i] == r else None
+
+    def kinds(self, c: int, from_row: int = 0) -> tuple[set[str], list[tuple[int, object]]]:
+        """The kinds of the column's cells from `from_row` on (errors left out), and its errors as (row, code)."""
+        kinds = {cell.kind for (r, cc), cell in self.filled.items() if cc == c and r >= from_row}
+        errors = []
+        col = self.cols.get(c)
+        if col is not None:
+            rows, ks, values, _ = col
+            i = bisect.bisect_left(rows, from_row)
+            kinds.update(ks[i:])
+            if "error" in kinds:
+                errors = [(rows[j], values[j]) for j in range(i, len(rows)) if ks[j] == "error"]
+        kinds.discard("error")
+        return kinds, errors
+
+    def column(self, c: int, from_row: int = 0) -> list[tuple[int, Cell]]:
+        """The column's cells from `from_row` on, in order, as `Cell`s (made for this column only)."""
+        col = self.cols.get(c)
+        out: list[tuple[int, Cell]] = []
+        if col is not None:
+            rows, kinds, values, fmts = col
+            i = bisect.bisect_left(rows, from_row)
+            out = [(rows[j], Cell(kinds[j], values[j], fmts[j])) for j in range(i, len(rows))]
+        filled = [(r, cell) for (r, cc), cell in self.filled.items() if cc == c and r >= from_row]
+        return sorted(out + filled, key=lambda x: x[0]) if filled else out
+
+    def within(self, area) -> Grid:
+        """The cells inside (first row, first column, last row, last column)."""
+        r1, c1, r2, c2 = area
+        out = Grid()
+        for c, (rows, kinds, values, fmts) in self.cols.items():
+            if c1 <= c <= c2:
+                i, j = bisect.bisect_left(rows, r1), bisect.bisect_right(rows, r2)
+                if j > i:
+                    out.cols[c] = (rows[i:j], kinds[i:j], values[i:j], fmts[i:j])
+        return out
+
+    def release(self) -> None:
+        """The cells are no longer needed: their memory is given back before the text is read."""
+        self.cols.clear()
+        self.filled.clear()
 
 
 @dataclass
@@ -178,44 +260,45 @@ def _wrapped(cell: Cell) -> str:
     return f"{h}:{rest // 60:02d}"
 
 
-def _cells(ws, epoch: datetime) -> dict[tuple[int, int], Cell]:
+def _cells(ws, epoch: datetime) -> Grid:
     from openpyxl.utils.datetime import to_excel
 
-    out: dict[tuple[int, int], Cell] = {}
+    out = Grid()
     for row in ws.iter_rows():
         for c in row:
-            v = getattr(c, "value", None)
-            if v is None or v == "" or not hasattr(c, "row"):
+            v = c.value
+            if v is None or v == "":
                 continue
             fmt = c.number_format or "General"
-            if c.data_type == "e":
+            kind_of = type(v)
+            if kind_of is float or kind_of is int:  # most cells: tested first
+                kind = "number"
+            elif c.data_type == "e":
                 kind = "error"
-            elif isinstance(v, bool):
+            elif kind_of is bool:
                 kind = "bool"
-            elif isinstance(v, timedelta):
+            elif kind_of is timedelta:
                 kind = "duration"
-            elif isinstance(v, datetime) and parse_format(fmt).time and not parse_format(fmt).date:
+            elif kind_of is datetime and parse_format(fmt).time and not parse_format(fmt).date:
                 # a time-of-day format (`h:mm`) on a value of one day or more: a date and time Excel shows as a time
                 # only, or a duration (openpyxl makes that a day of 1900). The column decides (`_clock`)
                 kind, v = "clock", to_excel(v, epoch)
-            elif isinstance(v, datetime):
+            elif kind_of is datetime:
                 kind, v = "date", _ms(v)
-            elif isinstance(v, time):
+            elif kind_of is time:
                 kind, v = "time", _ms(v)
-            elif isinstance(v, date):
+            elif kind_of is date:
                 kind, v = "date", datetime(v.year, v.month, v.day)
-            elif isinstance(v, int | float):
-                kind = "number"
             else:
                 kind, v = "text", str(v)
-            out[(c.row, c.column)] = Cell(kind, v, fmt)
+            out.add(c.row, c.column, kind, v, fmt)
     return out
 
 
-def _check_counts(s: SheetScan, cells: dict) -> None:
+def _check_counts(s: SheetScan, cells: Grid) -> None:
     """The cell reader must find what the pre-scan counted, row by row and cell by cell: a program that writes the
     sheet's stored size wrong makes a reader that trusts it drop rows without a word."""
-    rows = len({r for r, _ in cells})
+    rows = len(cells.rows())
     if rows != s.rows or len(cells) != s.cells:
         raise ReadError(
             f"sheet {s.name} could not be read completely ({s.rows} rows and {s.cells} filled cells in the file, "
@@ -245,6 +328,8 @@ def read_sheet_notes(path: Path, member: str, decisions: Decisions | None = None
         area = range_of(t.ref)
     notes: list[str] = []
     _book_notes(path, book, notes)
+    if area is not None:
+        cells = cells.within(area)  # the other cells of the sheet are let go
     return _read_cells(path, s, cells, area, decisions, notes, epoch)
 
 
@@ -308,16 +393,13 @@ def _book_notes(path: Path, book: WorkbookScan, notes: list[str]) -> None:
 
 
 def _read_cells(
-    path: Path, s: SheetScan, cells: dict, area, decisions: Decisions, notes: list[str], epoch: datetime
+    path: Path, s: SheetScan, cells: Grid, area, decisions: Decisions, notes: list[str], epoch: datetime
 ) -> tuple[pa.Table, list[str]]:
-    if area is not None:
-        r1, c1, r2, c2 = area
-        cells = {k: v for k, v in cells.items() if r1 <= k[0] <= r2 and c1 <= k[1] <= c2}
-    if not cells:
+    if not len(cells):
         raise ReadError(f"sheet {s.name} is empty")
     _merged(s, cells, area, notes)
-    rows = sorted({r for r, _ in cells})
-    cols = sorted({c for _, c in cells})
+    rows = cells.rows()
+    cols = cells.columns()
     first_row, last_row, first_col, last_col = rows[0], rows[-1], cols[0], cols[-1]
 
     def plain(cell: Cell | None) -> str:
@@ -339,14 +421,14 @@ def _read_cells(
     else:
         look = range(first_row, min(last_row, first_row + LOOK_LINES) + 1)
         top = grid_header(
-            [[plain(cells.get((r, c))) for c in range(first_col, last_col + 1)] for r in look],
+            [[plain(cells.get(r, c)) for c in range(first_col, last_col + 1)] for r in look],
             notes,
             decisions,
             first_row,
         )
         head_row = first_row + top
-        raw = {c: plain(cells.get((head_row, c))) for c in cols}
-        named = top > 0 or all(cells[(head_row, c)].kind == "text" for c in cols if (head_row, c) in cells)
+        raw = {c: plain(cells.get(head_row, c)) for c in cols}
+        named = top > 0 or all(x.kind == "text" for x in (cells.get(head_row, c) for c in cols) if x is not None)
         header = {c: " ".join(v.split()) if named else v.strip() for c, v in raw.items()}  # `Order⏎ID` is `Order ID`
     data_from = head_row + 1
     broken = [v for v in raw.values() if named and len(v.split()) > 1 and " ".join(v.split()) != v.strip()]
@@ -356,67 +438,67 @@ def _read_cells(
             f"({_list([' '.join(b.split()) for b in broken], 3)})"
         )
 
-    # each column: what its cells are, below the header
-    by_col: dict[int, list[tuple[int, Cell]]] = {c: [] for c in range(first_col, last_col + 1)}
-    for (r, c), cell in sorted(cells.items()):
-        if r >= data_from:
-            by_col[c].append((r, cell))
-    errors = _errors(by_col, header, decisions, notes)
-    render: dict[int, Callable[[Cell], str]] = {}
+    # each column: what its cells are, below the header; then written as text, one column at a time
+    every = range(first_col, last_col + 1)
+    errors = _errors({c: cells.kinds(c, data_from) for c in every}, header, decisions, notes)
     text_cols: set[int] = set()
     extra: dict[int, tuple[str, dict[int, str]]] = {}  # column -> (added column name, {row: value})
-    for c, items in by_col.items():
+    digits: dict[int, tuple] = {}
+    empty = errors.get("empty", set())
+    sheet_rows = [r for r in rows if r >= data_from]
+    index = {r: i for i, r in enumerate(sheet_rows)}
+    grid = [[""] * len(every) for _ in sheet_rows]  # the text of each cell, row by row
+    for at, c in enumerate(every):
+        items = cells.column(c, data_from)
         name = header.get(c) or f"column {c}"
-        render[c], is_text, added = _column(name, items, errors, notes, decisions, epoch)
+        render, is_text, added = _column(name, items, errors, notes, decisions, epoch)
         if is_text:
             text_cols.add(c)
         if added:
             extra[c] = added
+        for r, cell in items:
+            if (r, c) not in empty:
+                grid[index[r]][at] = render(cell)
+        if (fact := _digit_fact(items)) is not None:
+            digits[c] = fact
+        del items
+    cells.release()
 
-    # the sheet as text: one line per row, an empty row an empty line; added columns right after their column
+    # the sheet as text: one line per row, empty rows left out; added columns right after their column
     order: list[tuple[int, str | None]] = []
-    for c in range(first_col, last_col + 1):
+    for c in every:
         order.append((c, None))
         if c in extra:
             order.append((c, extra[c][0]))
-    lines: dict[int, list[str]] = {}
-    for r in range(head_row, last_row + 1):
-        line = []
-        for c, added in order:
-            cell = cells.get((r, c))
-            if added is None:
-                if (r, c) in errors.get("empty", set()):
-                    line.append("")
-                elif r < data_from:
-                    line.append(header.get(c, ""))
-                else:
-                    line.append(render[c](cell) if cell is not None else "")
-            elif r == head_row:
-                line.append(added)
-            else:
-                line.append(extra[c][1].get(r, "") if r >= data_from else "")
-        if any(v != "" for v in line):
-            lines[r] = line
     positions = {k: i for i, k in enumerate(order)}
+    lines: dict[int, str] = {}
+    head = [added if added is not None else header.get(c, "") for c, added in order]
+    if any(head):
+        lines[head_row] = _csv([head])
+    for r, own in zip(sheet_rows, grid, strict=True):
+        values = [own[c - first_col] if added is None else extra[c][1].get(r, "") for c, added in order]
+        if any(v != "" for v in values):
+            lines[r] = _csv([values])
+    del grid
     facts = SheetFacts(
         text_columns={positions[(c, None)] for c in text_cols},
         rows=list(lines),
         hidden=set(s.hidden_rows),
-        render=lambda gone: _csv([v for r, v in lines.items() if r not in gone]),
+        render=lambda gone: "".join(v for r, v in lines.items() if r not in gone),
         header=top > 0,
     )
     for c, (added, _) in extra.items():
         if added.endswith("(currency)"):
             facts.text_columns.add(positions[(c, added)])
     _hidden_notes(s, data_from, last_row, first_col, last_col, header, notes)
-    table, more = read_text_notes(_csv(list(lines.values())), path, decisions, facts)
+    table, more = read_text_notes("".join(lines.values()), path, decisions, facts)
     notes.extend(more)
-    _digit_notes(table, by_col, header, notes)
+    _digit_notes(table, digits, header, notes)
     return table, notes
 
 
 def _group_header(
-    s: SheetScan, cells: dict, rows: list[int], first_col: int, last_col: int, decisions: Decisions, notes: list[str]
+    s: SheetScan, cells: Grid, rows: list[int], first_col: int, last_col: int, decisions: Decisions, notes: list[str]
 ) -> tuple[int, dict[int, str]] | None:
     """A header in two rows: cells merged across several columns (`Customer` over B1:C1) name a group, and the row
     below names each column (`Name`, `City`). Title rows (one cell each) may be above. Returns (the lower row, the
@@ -424,11 +506,11 @@ def _group_header(
     unless the lower row alone repeats a name: then only the combined names keep the columns apart."""
 
     def text(r: int, c: int) -> str:
-        cell = cells.get((r, c))
+        cell = cells.get(r, c)
         return " ".join(str(cell.value).split()) if cell is not None and cell.kind == "text" else ""
 
     def filled(r: int) -> list[Cell]:
-        return [cells[(r, c)] for c in range(first_col, last_col + 1) if (r, c) in cells]
+        return [x for x in (cells.get(r, c) for c in range(first_col, last_col + 1)) if x is not None]
 
     spans = [x for x in (range_of(ref) for ref in s.merged) if x and x[3] > x[1] and x[0] == x[2]]
     titles: list[int] = []
@@ -502,7 +584,7 @@ def _csv(rows: list[list[str]]) -> str:
     return out.getvalue()
 
 
-def _merged(s: SheetScan, cells: dict, area, notes: list[str]) -> None:
+def _merged(s: SheetScan, cells: Grid, area, notes: list[str]) -> None:
     """A merged label (text or a date) fills the rows of its range, in its own column; a merged number stays in the
     first row, as Excel stores it once and SUM counts it once. Never across columns."""
     filled, kept = [], []
@@ -513,12 +595,12 @@ def _merged(s: SheetScan, cells: dict, area, notes: list[str]) -> None:
         r1, c1, r2, c2 = rg
         if area is not None and not (area[0] <= r1 <= area[2] and area[1] <= c1 <= area[3]):
             continue
-        anchor = cells.get((r1, c1))
+        anchor = cells.get(r1, c1)
         if anchor is None or r2 == r1:
             continue
         if anchor.kind in ("text", "date"):
             for r in range(r1 + 1, r2 + 1):
-                cells[(r, c1)] = anchor
+                cells.filled[(r, c1)] = anchor
             filled.append(ref)
         else:  # a number, a time, a duration, true or false, an error: stored once, as Excel does
             kept.append((ref, "time" if anchor.kind == "clock" else anchor.kind))
@@ -548,20 +630,18 @@ def _ref(r: int, c: int) -> str:
     return f"{column_letters(c)}{r}"
 
 
-def _errors(by_col: dict, header: dict, decisions: Decisions, notes: list[str]) -> dict[str, set]:
+def _errors(by_col: dict[int, tuple], header: dict, decisions: Decisions, notes: list[str]) -> dict[str, set]:
     """`#N/A` in a column of text or dates becomes empty, with a note. Any other error, or `#N/A` among numbers,
     makes the sheet wait: a total would be too low without anyone seeing it (Excel itself refuses such a sum).
+    `by_col` holds each column's kinds below the header and its errors (`Grid.kinds`).
     Returns {"empty": cells to leave empty, "text": cells to keep as their code}."""
     empty, doubt = set(), []
-    for c, items in by_col.items():
-        kinds = {cell.kind for _, cell in items if cell.kind != "error"}
-        for r, cell in items:
-            if cell.kind != "error":
-                continue
-            if cell.value == "#N/A" and kinds <= {"text", "date"}:
+    for c, (kinds, errs) in by_col.items():
+        for r, value in errs:
+            if value == "#N/A" and kinds <= {"text", "date"}:
                 empty.add((r, c))
             else:
-                doubt.append((r, c, cell.value, header.get(c) or f"column {c}"))
+                doubt.append((r, c, value, header.get(c) or f"column {c}"))
     if empty:
         refs = [_ref(r, c) for r, c in sorted(empty)]
         notes.append(f"{_list(refs)} hold #N/A (not available): left empty")
@@ -842,21 +922,25 @@ def _numbers(name: str, items: list[tuple[int, Cell]], notes: list[str]):
     return render, as_text, added
 
 
-def _digit_notes(table: pa.Table, by_col: dict, header: dict, notes: list[str]) -> None:
+def _digit_fact(items: list[tuple[int, Cell]]) -> tuple | None:
+    """For `_digit_notes`: (how many values have more digits than their format shows, the first of them, its
+    format, the most digits in the column), or None when no value has more."""
+    nums = [(value_of(cell), parse_format(cell.fmt)) for _, cell in items if cell.kind == "number"]
+    more = [(d, f) for d, f in nums if f.digits is not None and not f.percent and not f.zeros]
+    more = [(d, f) for d, f in more if -min(d.as_tuple().exponent, 0) > f.digits]
+    if not more:
+        return None
+    return len(more), more[0][0], more[0][1], max(-min(d.as_tuple().exponent, 0) for d, _ in nums)
+
+
+def _digit_notes(table: pa.Table, facts: dict[int, tuple], header: dict, notes: list[str]) -> None:
     """A format that shows fewer digits after the point than the values have: they are stored as they are, never
     as shown. With more than 4 (a price times a tax rate) the column is a double, under the rule for amounts."""
     names = dict(zip(_clean_names(list(header.values())), header.values(), strict=False)) if header else {}
-    for c, items in by_col.items():
-        nums = [(cell, value_of(cell), parse_format(cell.fmt)) for _, cell in items if cell.kind == "number"]
-        fixed = [(cell, d, f) for cell, d, f in nums if f.digits is not None and not f.percent and not f.zeros]
-        more = [(cell, d, f) for cell, d, f in fixed if -min(d.as_tuple().exponent, 0) > f.digits]
-        if not more:
-            continue
+    for c, (count, d, f, most) in facts.items():
         name = header.get(c) or f"column {c}"
         cleaned = next((k for k, v in names.items() if v == name), name)
         kind = table.schema.field(cleaned).type if cleaned in table.schema.names else None
-        cell, d, f = more[0]
-        most = max(-min(x.as_tuple().exponent, 0) for _, x, _ in nums)
         shown = d.quantize(decimal.Decimal(1).scaleb(-f.digits), rounding=decimal.ROUND_HALF_UP)
         if kind is not None and pa.types.is_floating(kind):
             notes.append(
@@ -866,7 +950,7 @@ def _digit_notes(table: pa.Table, by_col: dict, header: dict, notes: list[str]) 
             )
         else:
             notes.append(
-                f"column {name}: the sheet shows {f.digits} digits after the point, but {len(more)} values have "
+                f"column {name}: the sheet shows {f.digits} digits after the point, but {count} values have "
                 f"more ({_text(d)} is shown as {_text(shown)}); they are stored as they are, not as shown"
             )
 

@@ -395,7 +395,7 @@ def read_text_notes(
                 return None
 
         generated = table.schema.names == [f"column{i}" for i in range(table.num_columns)]
-        lines = _lines(text)
+        lines = [] if is_sheet else _lines(text)  # a sheet knows its rows (`SheetFacts.rows`)
         skip = 0 if generated and not header else 1  # the header record
         records = None if is_sheet else _records(lines)
         if records is not None:
@@ -880,7 +880,7 @@ def _subtotal_rows(
     maybe: set[int] = set()
     for c in labels:
         hit = pc.fill_null(pc.match_substring_regex(table.column(c), "(?i)total"), False)
-        maybe.update(i for i, v in enumerate(hit.to_pylist()) if v)
+        maybe.update(pc.indices_nonzero(hit).to_pylist())
     found: list[tuple[int, str, dict]] = []  # (row, label column, {column: number})
     for r in sorted(maybe):
         row = table.slice(r, 1).to_pylist()[0]
