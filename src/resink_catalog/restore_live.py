@@ -28,14 +28,14 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from .ai_activity import in_use_message
 from .backup import MANIFEST, BackupError, _sha256, backup, restore, verify_backup
 from .catalog import Catalog
-from .home import SCHEMA_VERSION
 from .lock import CatalogInUse, CatalogLock
-from .restore_journal import durable_rename
+from .restore_journal import read_journal, rollback, write_journal
 
 WAIT_SECONDS = 30
 ASIDE_PREFIX = ".restore-replaced-"
@@ -44,6 +44,9 @@ RESTORING = "Restoring your data, one moment."
 BROKEN = "Restoring did not finish, and the data could not be opened. Close the app and open it again."
 # while restoring only these answer; everything else behind the token gets 503
 OPEN_PATHS = ("/healthz", "/api/v1/info", "/api/v1/restore/state")
+
+
+CATALOG_FILES = ("catalog.db", "catalog.db-wal", "catalog.db-shm", "catalog.db-journal", "warehouse")
 
 
 class Refused(Exception):
@@ -157,6 +160,10 @@ class LiveRestore:
         try:
             manifest = verify_backup(src)
         except BackupError as e:
+            if "upgrade resink-catalog first" in str(e):
+                raise Refused(
+                    "This was made by a newer version of the app. Update the app first, then try again."
+                ) from e
             raise Refused(f"This folder is not a complete backup, or it is damaged: {e}") from e
         if Path(manifest["home"]).resolve() != self.home.resolve():
             raise Refused(
@@ -230,20 +237,31 @@ class LiveRestore:
         self.app.state.catalog = cat
 
     def _put_back(self, aside: str | None) -> None:
-        """The restored state did not open: move it aside too, and the state before back. If that fails, the
-        engine answers only "restart the app"."""
+        """The restored state did not open: move it aside too, and the state before back. This runs under the restore
+        journal, so if the app stops half-way the next start finishes it (`recover` runs before any catalog opens)
+        and never finds the data folder without a catalog. If it fails, the engine answers only "restart the app"."""
         try:
             self._close_handles()
             lock = CatalogLock(self.home, exclusive=True)
-            failed = self.home / f".restore-failed-{datetime.now(timezone.utc):%Y%m%dT%H%M%S}"
+            if read_journal(self.home) is not None:
+                raise RuntimeError("another restore journal is in the way")
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
+            failed = self.home / f".restore-failed-{stamp}"  # the restored copy: kept, the backup itself is elsewhere
+            stage = self.home / f".restore-putback-{stamp}"  # empty; the journal format names a staging directory
             failed.mkdir()
-            for name in ("catalog.db", "catalog.db-wal", "catalog.db-shm", "catalog.db-journal", "warehouse"):
-                if (self.home / name).exists():
-                    durable_rename(self.home / name, failed / name)
-            if aside:
-                for p in Path(aside).iterdir():
-                    if p.name != MANIFEST:
-                        durable_rename(p, self.home / p.name)
+            stage.mkdir()
+            out = [n for n in CATALOG_FILES if (self.home / n).exists()]
+            back = [p.name for p in Path(aside).iterdir() if p.name != MANIFEST] if aside else []
+            # Recorded as the moves that would lead from the state wanted to the one in place: undoing them, newest
+            # first, moves the failed state out and then the state before back in. `rollback` undoes them now, and
+            # `recover` does the same at the next start if this is cut off.
+            moves = [[str(self.home / n), str(Path(aside) / n)] for n in back]
+            moves += [[str(failed / n), str(self.home / n)] for n in out]
+            journal = {"state": "swapping", "stage": str(stage), "replaced": str(failed), "moves": moves}
+            write_journal(self.home, journal)
+            rollback(self.home, journal)
+            if aside and Path(aside).is_dir() and not (Path(aside) / "catalog.db").exists():
+                shutil.rmtree(aside, ignore_errors=True)  # emptied: its state is back in place
             self._hold_shared(lock)
             self._open()
         except Exception:
@@ -273,6 +291,22 @@ class LiveRestore:
     def go_back(self, name: str) -> dict:
         """Restore a state that was moved aside, through the same path: it gets a manifest first."""
         d = self._aside(name)
+        db = d / "catalog.db"
+        try:
+            with contextlib.closing(sqlite3.connect(db)) as c:
+                # A state set aside after a crash can keep its last changes in the write-ahead log; restore copies
+                # catalog.db only, so the log is written into it first.
+                busy = c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+                row = c.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+        except sqlite3.Error as e:
+            raise Refused(f"This earlier state cannot be read: {e}.") from e
+        wal = d / "catalog.db-wal"
+        if busy or (wal.exists() and wal.stat().st_size > 0):
+            raise Refused("The last changes of this earlier state could not be written into it, so it was not used.")
+        try:
+            version = int(row[0])  # its own version: the usual upgrade runs when it is opened
+        except (TypeError, ValueError):
+            raise Refused("This earlier state does not say which version of the app made it.") from None
         files = [
             {"path": f.relative_to(d).as_posix(), "size": f.stat().st_size, "sha256": _sha256(f)}
             for f in sorted((d / "warehouse").rglob("*"))
@@ -280,7 +314,7 @@ class LiveRestore:
         ]
         manifest = {
             "format": 1,
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": version,
             "created_at": datetime.fromtimestamp(d.stat().st_mtime, timezone.utc).isoformat(timespec="seconds"),
             "home": str(self.home.resolve()),
             "catalog_db_sha256": _sha256(d / "catalog.db"),
@@ -318,6 +352,48 @@ class LiveRestore:
             return json.loads((self.home / LAST_BACKUP).read_text())
         except (OSError, ValueError):
             return None
+
+
+class RestoreGate:
+    """The gate as plain ASGI middleware, so a request is counted until the last part of its answer has been sent:
+    a streamed answer (a CSV download, an MCP answer over HTTP) still reads the catalog after its headers are out.
+    MCP's listening stream (a GET that stays open while a client is connected) is not counted: it never reads the
+    catalog, and counting it would make every restore wait 30 seconds and give up."""
+
+    def __init__(self, app: Any, live: LiveRestore, prefixes: tuple[str, ...]):
+        self.app = app
+        self.live = live
+        self.prefixes = prefixes
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        path = scope.get("path", "")
+        if scope["type"] != "http" or not (path + "/").startswith(self.prefixes):
+            await self.app(scope, receive, send)
+            return
+        if path.rstrip("/") == "/mcp" and scope.get("method") == "GET":
+            await self.app(scope, receive, send)
+            return
+        rid = self.live.enter(path)
+        if isinstance(rid, str):
+            await JSONResponse({"detail": rid}, status_code=503, headers={"Retry-After": "2"})(scope, receive, send)
+            return
+        left = False
+
+        def leave() -> None:
+            nonlocal left
+            if not left:
+                left = True
+                self.live.leave(rid)
+
+        async def counted(message: dict) -> None:
+            await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                leave()  # the whole answer is out
+
+        try:
+            await self.app(scope, receive, counted)
+        finally:
+            leave()  # also when the answer failed or the client went away
 
 
 class PathBody(BaseModel):
