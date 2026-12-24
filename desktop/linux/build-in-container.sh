@@ -10,7 +10,8 @@ uv run -q --no-project --with pyarrow python /src/desktop/tests/make_fixtures.py
 UV_PROJECT_ENVIRONMENT=/tmp/push-check-venv uv sync -q --project /src --frozen --no-install-project
 /tmp/push-check-venv/bin/python /src/desktop/tests/push_check.py --engine /out/engine-build/engine/resink-catalog-engine \
   --fixtures /out/fixtures --out /out/push-check.json
-v=$(sed -n 's/^version = "\(.*\)"/\1/p' /src/pyproject.toml | head -1)
+# DESKTOP_TEST_VERSION: a test build's own number (higher than an earlier test build's), the package's otherwise
+v=${DESKTOP_TEST_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' /src/pyproject.toml | head -1)}
 /src/desktop/build-app.sh /out/engine-build deb /out "$v"
 /src/desktop/build-app.sh /out/engine-build deb /out "$(/src/desktop/tests/next_version.sh "$v")"
 cp /opt/cargo/bin/tauri-driver /out/tauri-driver
