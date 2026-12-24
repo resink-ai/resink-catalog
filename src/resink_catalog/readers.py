@@ -449,6 +449,7 @@ def read_text_notes(
         # The sniffer gave up (for example rows with different numbers of fields) and read each line as one value.
         raise ReadError("could not detect the delimiter; check that every row has the same number of fields")
     table = _drop_empty_generated_columns(table)
+    table = _whole_doubles(table, texts, notes)
     exact: dict[str, list] = {}
     table = _numbers(table, path, notes, decisions, exact)
     table = _decimals(table, texts, exact, path, notes, decisions, reread)
@@ -1530,6 +1531,35 @@ def raw_fractions(path: Path) -> dict[str, int]:
             out[f.name] = max(_fraction_digits(n) for n in numbers)
     _fractions_cache[key] = out
     return out
+
+
+WHOLE = re.compile(r"^[+-]?\d+$")
+
+
+def _whole_doubles(table: pa.Table, texts: pa.Table | None, notes: list[str]) -> pa.Table:
+    """A column of whole numbers larger than a 64-bit integer holds. DuckDB 2 reads it as a 128-bit integer
+    (38 digits) or as a number type of its own beyond that (`parse` keeps those as text). DuckDB 1.5, which
+    Python 3.10 gets, reads it as a double and loses digits, without a word. Such a column is read again from its
+    values as written, so every version gives the same: decimal(38,0), or text beyond 38 digits."""
+    if texts is None:
+        return table
+    for f in table.schema:
+        if not pa.types.is_floating(f.type) or f.name not in texts.schema.names:
+            continue
+        written = [v.strip() if v is not None else None for v in texts.column(f.name).to_pylist()]
+        filled = [v for v in written if v]
+        if not filled or not all(WHOLE.match(v) for v in filled):
+            continue
+        at = table.schema.get_field_index(f.name)
+        if any(len(v.lstrip("+-")) > 38 for v in filled):
+            notes.append(f"column {f.name}: numbers of more than 38 digits, which no number type holds: kept as text")
+            table = table.set_column(at, pa.field(f.name, pa.string()), pa.array(written, pa.string()))
+        else:
+            numbers = [decimal.Decimal(v) if v else None for v in written]
+            table = table.set_column(
+                at, pa.field(f.name, pa.decimal128(38, 0)), pa.array(numbers, pa.decimal128(38, 0))
+            )
+    return table
 
 
 def _decimals(
