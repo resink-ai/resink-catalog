@@ -41,9 +41,9 @@ test("a folder of exports becomes tables you can inspect and query, in both them
   const row = page.getByRole("row", { name: /thousands_a\.csv/ });
   await row.getByRole("button", { name: "Review" }).click();
   const review = page.getByRole("region", { name: "Review thousands_a.csv" });
-  await expect(review.getByLabel("Type of amount")).toHaveValue("double");
+  await expect(review.getByLabel("Type of amount")).toHaveValue("decimal(18,2)");
   await review.getByLabel("Type of amount").selectOption("string");
-  await expect(review.getByText("inferred double")).toBeVisible();
+  await expect(review.getByText("inferred decimal(18,2)")).toBeVisible();
   await review.getByRole("button", { name: "Import this file" }).click();
   try {
     await expect(page.getByRole("status")).toContainText("1 imported, 0 failed");
