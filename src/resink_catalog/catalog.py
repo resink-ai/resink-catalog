@@ -1355,14 +1355,15 @@ class Catalog:
             )
             unit = ("day" if len(both) == 1 else "days") if by_day else ("record" if len(both) == 1 else "records")
             plan.notes.append(
-                f"{len(both)} {unit} ({key} {shown}) differ from their copies in "
-                "other files of this export: every copy is kept, as you answered"
+                f"{len(both)} {unit} ({key} {shown}) "
+                f"{'differs from its' if len(both) == 1 else 'differ from their'} copies in other files of this "
+                "export: every copy is kept, as you answered"
             )
         if lost:
             plan.notes.append(
-                f"{len(lost)} records ({key} {', '.join(str(k) for k in lost[:4])}) are no longer in {name}, and their "
-                f"other copies are in files that are gone: "
-                + ("kept as they were, as you answered" if plan.keep_old else "removed, as you answered")
+                f"{_records(len(lost))} ({key} {', '.join(str(k) for k in lost[:4])}) "
+                f"{'is' if len(lost) == 1 else 'are'} no longer in {name}, and the other copies are in files that "
+                "are gone: " + ("kept as they were, as you answered" if plan.keep_old else "removed, as you answered")
             )
         if not plan.delete and not plan.restore and not leave and not lost and not plan.notes and not both:
             return None
@@ -1861,11 +1862,20 @@ def _halfway(day: str, copies: dict, last_day: dict) -> str | None:
 def _repeat_question(name: str, key: str, conflicts, by_day: bool = False, accounts: bool = False) -> dict:
     k, copies, why = conflicts[0]
     examples = [f"{f}: " + (" | ".join(_show(rows)) or "no rows") for f, rows in sorted(copies.items())][:3]
+    n = len(conflicts)
     what = (
-        f"{len(conflicts)} days that {name} and other files of this export both cover have different rows"
+        (
+            f"1 day that {name} and other files of this export both cover has"
+            if n == 1
+            else f"{n} days that {name} and other files of this export both cover have"
+        )
+        + " different rows"
         if by_day
-        else f"{len(conflicts)} records of {name} are also in other files of this export, and the copies differ"
+        else (f"1 record of {name} is" if n == 1 else f"{n} records of {name} are")
+        + " also in other files of this export, and the copies differ"
     )
+    if why != "the copies differ":  # say why only when it adds something
+        what += f" ({why})"
     choices = [
         {"id": "mine", "label": f"the rows in {name}" if by_day else f"the copy in {name}"},
         {"id": "theirs", "label": "the copy already in the table"},
@@ -1879,7 +1889,7 @@ def _repeat_question(name: str, key: str, conflicts, by_day: bool = False, accou
     return {
         "kind": "repeat",
         "column": key,
-        "text": f"{what} ({why}); first: {key} {k}. Which copy is right?",
+        "text": f"{what}; " + ("" if n == 1 else "first: ") + f"{key} {k}. Which copy is right?",
         "examples": examples,
         "choices": choices,
         "recommended": None,
@@ -1899,12 +1909,17 @@ def _repeat_question(name: str, key: str, conflicts, by_day: bool = False, accou
     )
 
 
+def _records(n: int) -> str:
+    return "1 record" if n == 1 else f"{n} records"
+
+
 def _lost_question(name: str, key: str, lost: list) -> dict:
     shown = ", ".join(str(k) for k in lost[:4])
     return {
         "kind": "lost",
         "column": key,
-        "text": f"{len(lost)} records ({key} {shown}) are no longer in {name}. Their other copies are in files that "
+        "text": f"{_records(len(lost))} ({key} {shown}) {'is' if len(lost) == 1 else 'are'} no longer in {name}. "
+        "Their other copies are in files that "
         "are gone, so they would disappear from the table. Remove them?",
         "examples": [str(k) for k in lost[:3]],
         "choices": [

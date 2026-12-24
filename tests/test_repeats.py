@@ -334,3 +334,19 @@ def test_an_answer_about_some_records_does_not_cover_a_new_conflict(catalog, d):
     res = load(catalog, d)
     [w2] = [r for r in res.values() if r.outcome == "waiting"]
     assert w2.question["records"] == ["#5"]
+
+
+def test_question_wording_counts_and_does_not_repeat_itself():
+    from resink_catalog.catalog import _lost_question, _repeat_question
+
+    one = _repeat_question("b.csv", "Name", [("#4", {"a.csv": [], "b.csv": []}, "the copies differ")])
+    assert one["text"].startswith("1 record of b.csv is also in other files of this export, and the copies differ;")
+    assert "(the copies differ)" not in one["text"]
+    two = _repeat_question(
+        "b.csv", "Name", [(k, {"a.csv": [], "b.csv": []}, "nothing shows which copy is newer") for k in ("#4", "#5")]
+    )
+    assert two["text"].startswith("2 records of b.csv are also in other files")
+    assert "(nothing shows which copy is newer); first: Name #4" in two["text"]
+    day = _repeat_question("s.csv", "Booking date", [("2026-10-30", {"a": [], "s.csv": []}, "the copies differ")], True)
+    assert day["text"].startswith("1 day that s.csv and other files of this export both cover has different rows;")
+    assert _lost_question("b.csv", "Name", ["#4"])["text"].startswith("1 record (Name #4) is no longer in b.csv.")
