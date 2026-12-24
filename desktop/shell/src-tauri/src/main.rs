@@ -550,9 +550,24 @@ fn open_ui_window(app: &AppHandle, port: u16, token: &str) -> Result<(), Failure
     // denies every second window and only hands outside http(s) to the system browser.
     #[cfg(target_os = "linux")]
     let _ = _window.with_webview(|wv| {
-        use webkit2gtk::{SettingsExt, WebViewExt};
-        if let Some(s) = WebViewExt::settings(&wv.inner()) {
+        use webkit2gtk::{DownloadExt, SettingsExt, WebContextExt, WebViewExt};
+        let view = wv.inner();
+        if let Some(s) = WebViewExt::settings(&view) {
             s.set_javascript_can_open_windows_automatically(true);
+        }
+        // wry reports a failed download without its reason; WebKit has it. Once per process: the context is shared
+        // by every UI window.
+        static WATCHING_DOWNLOADS: AtomicBool = AtomicBool::new(false);
+        if let Some(ctx) = view.context() {
+            if !WATCHING_DOWNLOADS.swap(true, Ordering::SeqCst) {
+                ctx.connect_download_started(|_, d| {
+                    d.connect_failed(|d, e| {
+                        let dest = d.destination().map(|x| x.to_string()).unwrap_or_default();
+                        let form = if dest.starts_with("file://") { "a file URI" } else if dest.is_empty() { "none" } else { "a path" };
+                        log(&format!("download failed in the webview: {e} (destination given as {form})"));
+                    });
+                });
+            }
         }
     });
     *state.current.lock().unwrap() = label;
