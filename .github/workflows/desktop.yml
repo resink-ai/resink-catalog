@@ -48,8 +48,8 @@ env:
   # A test branch may set these: its own version number for the test build (higher than an earlier test build's, so a
   # person sees which one is installed; nothing else changes), and the run of an earlier test build whose installer
   # this one must upgrade, keeping the data. Empty: the package's version, no such check.
-  DESKTOP_TEST_VERSION: ""
-  DESKTOP_PREVIOUS_RUN: ""
+  DESKTOP_TEST_VERSION: "0.0.5" # Together 2 only: above the 0.0.3 and 0.0.4 of #56
+  DESKTOP_PREVIOUS_RUN: "51550641702" # Together 2 only: the run of #56, whose installer the owner has
 
 jobs:
   linux:
