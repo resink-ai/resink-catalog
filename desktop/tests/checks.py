@@ -1539,7 +1539,7 @@ def check_pick_and_drop():
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     foreign = srv.server_address[1]
     folder = str(Path(ARGS.fixtures) / "data")
-    odd = Path(ARGS.scratch) / "a folder with 'quotes\" and spaces"
+    odd = Path(ARGS.scratch) / "a folder with 'quotes' & spaces"  # a name valid on all three systems
     odd.mkdir(parents=True, exist_ok=True)
     dropped = [str(Path(ARGS.fixtures) / "data" / "orders.csv"), str(odd)]
     home = fresh_home("pick")
