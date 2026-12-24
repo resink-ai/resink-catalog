@@ -8,10 +8,11 @@ import hashlib
 import io
 import json
 import logging
+import os
 import re
 import sqlite3
 import warnings
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from dataclasses import field as dc_field
@@ -30,6 +31,8 @@ from .home import default_home, ensure_home, init_db
 from .lock import CatalogLock
 from .query import cancel_query, column_types, json_value, query_arrow, run_query
 from .readers import (
+    PACKAGE_SUFFIXES,
+    XLSX_SUFFIXES,
     Decisions,
     NeedsAnswer,
     ReadError,
@@ -100,8 +103,25 @@ def _now() -> str:
 
 
 def _group_key(path: Path) -> str:
-    """'sales_2026-10-01.csv' and 'sales_2026-10-02.csv' share the key 'sales_#'."""
-    return DATE_PARTS.sub("#", rp.base_stem(path.stem).lower())
+    """'sales_2026-10-01.csv' and 'sales_2026-10-02.csv' share the key 'sales_#', and so do 'sales Aug 2026.csv' and
+    'sales Sep 2026.csv' ('sales #'), 'may_orders.csv' and 'june_orders.csv' ('#_orders'): a month's name counts as a
+    whole word only ('mark.csv' and 'marketing.csv' are no months). Files of one key are an export only when there
+    are at least two and their columns match (`_plan`); a single file keeps its own name."""
+    return _sheet_key(path.stem)
+
+
+def _sheet_key(member: str) -> str:
+    """'Aug 2026', 'Sep 2026', '2026-10', 'Aug', 'Okt', '8月' and 'Q3' share the key '#': sheets of a workbook named by
+    their period, with or without its year."""
+    key = rp.NAMED_PERIOD.sub("#", rp.base_stem(member).lower())
+    return DATE_PARTS.sub("#", rp.PERIOD_WORD.sub("#", key))
+
+
+def _source_name(s) -> str:
+    """What a file of an export is called in its table's `_source_file`: the file's name, or `book.xlsx#Aug 2026`
+    for a sheet of a workbook (its sheets of one name pattern are an export of their own)."""
+    name = Path(s["path"]).name
+    return f"{name}#{s['member']}" if s["member"] else name
 
 
 def _file_scope(path: str, member: str, digest: str) -> str:
@@ -113,6 +133,8 @@ def _scope(path: str, member: str = "") -> str:
     """Where an answer holds: the file's folder and name pattern (and table, for a database file), so the answer
     about 'orders_2026-10.csv' also holds for 'orders_2026-11.csv' next to it."""
     p = Path(path)
+    if member and p.suffix.lower() in XLSX_SUFFIXES:  # a sheet: the sheets of its name pattern, in the workbooks
+        return f"{p.parent / (_group_key(p) + p.suffix.lower())}::{_sheet_key(member)}"  # of the folder's pattern
     return str(p.parent / (_group_key(p) + p.suffix.lower())) + (f"::{member}" if member else "")
 
 
@@ -759,8 +781,8 @@ class Catalog:
         found: dict[Path, set[str]] = defaultdict(set)
         with closing(self._conn()) as conn:
             for r in conn.execute(
-                "SELECT path, target_table FROM data_sources WHERE format != 'sqlite' AND status NOT IN ('skipped') "
-                "AND target_table != ''"
+                "SELECT path, target_table FROM data_sources WHERE format NOT IN ('sqlite', 'xlsx') "
+                "AND status NOT IN ('skipped') AND target_table != ''"
             ):
                 try:
                     parts = Path(r["path"]).relative_to(root).parts
@@ -777,6 +799,11 @@ class Catalog:
             raise ImportErrorForUser(
                 f"{p.name} is a SQLite database: it has one table per table, so import it as a whole "
                 "(resink-catalog import FILE)"
+            )
+        if fmt == "xlsx":
+            raise ImportErrorForUser(
+                f"{p.name} is an Excel workbook: it has one table per sheet, so add its folder "
+                "(resink-catalog add-folder FOLDER)"
             )
         if not p.is_file() or fmt is None:
             raise ImportErrorForUser(f"not a CSV, Parquet or SQLite file: {p}")
@@ -895,6 +922,10 @@ class Catalog:
     def _read_source(self, src, ask: bool = True, decisions: Decisions | None = None) -> tuple[pa.Table, list[str]]:
         if src["format"] == "sqlite":
             return read_table(Path(src["path"]), src["member"])
+        if src["format"] == "xlsx":
+            from .xlsx_read import read_sheet_notes
+
+            return read_sheet_notes(Path(src["path"]), src["member"], decisions or self._decisions(src, ask))
         return read_file_notes(Path(src["path"]), src["format"], decisions or self._decisions(src, ask))
 
     def _decisions(self, src, ask: bool = True) -> Decisions:
@@ -1057,7 +1088,7 @@ class Catalog:
         for s in self._scope_sources(src):  # the data outranks an answer
             u = (s["date_basis"] or {}).get(column) or {}
             if u.get("basis") == "own" and u.get("order") != choice:
-                raise ImportErrorForUser(f"{Path(s['path']).name} shows {u['order'].replace('_', ' ')} ({u['shown']})")
+                raise ImportErrorForUser(f"{_source_name(s)} shows {u['order'].replace('_', ' ')} ({u['shown']})")
         self._store_answer(_scope(src["path"], src["member"]), "date_order", column, choice, src["id"])
         why = f"column {column}: the date order answered for this export changed to {choice.replace('_', ' ')}"
         todo = [src] + [
@@ -1092,13 +1123,12 @@ class Catalog:
                 b = (s["date_basis"] or {}).get(c) or {}
                 stale = b and b.get("basis") != "own" and b.get("order") not in (order, "text")
                 if s["status"] == "waiting" or (stale and s["status"] in ("imported", "changed", "error")):
-                    why = f"column {c}: read again, because {Path(src['path']).name} shows "
+                    why = f"column {c}: read again, because {_source_name(src)} shows "
                     why += f"{order.replace('_', ' ')} ({u['shown']})"
                     r = self.import_source(s["id"], again=None if s["status"] == "waiting" else why)
                     if stale:
                         notes.append(
-                            f"{Path(s['path']).name} was read again with column {c} "
-                            f"{order.replace('_', ' ')}: {r.outcome}"
+                            f"{_source_name(s)} was read again with column {c} {order.replace('_', ' ')}: {r.outcome}"
                         )
         return notes
 
@@ -1135,6 +1165,16 @@ class Catalog:
                 return self._finish(src, "waiting", error=str(e), status="waiting", question=e.question)
             read, moments = _split_added(read)  # the import's own columns are left out of matching files
             data = apply_types(read, json.loads(src["column_types"] or "{}"))
+            if src["format"] == "xlsx" and src["mode"] == "overwrite" and not self._exists(target):
+                try:  # a new sheet may be an old one renamed: it then goes on in the old sheet's table
+                    renamed = self._renamed_sheet(src, data, decisions)
+                except NeedsAnswer as e:
+                    return self._finish(src, "waiting", error=str(e), status="waiting", question=e.question)
+                if renamed is not None:
+                    with closing(self._conn()) as conn:
+                        src = conn.execute("SELECT * FROM data_sources WHERE id = ?", (source_id,)).fetchone()
+                    target = src["target_table"]
+                    notes = [renamed, *notes]
             before = list(data.schema.names)
             try:
                 data, column_notes = self._columns(src, data, decisions)
@@ -1149,15 +1189,15 @@ class Catalog:
             notes = [*notes, *time_notes]
             if self._exists(target):
                 data = _empty_as_table(data, self.iceberg.load_table(split_name(target)).schema().as_arrow())
-            if src["format"] == "sqlite":
-                # the file changed, but perhaps not this table: then there is nothing new to write
+            if src["format"] in ("sqlite", "xlsx"):
+                # the file changed, but perhaps not this table (or sheet): then there is nothing new to write
                 table_digest = _table_digest(data)
                 if src["table_digest"] == table_digest and self._exists(target):
                     return self._finish(src, "unchanged", rows=data.num_rows, digest=digest, status="imported")
             source_file = None
             if src["mode"] == "append":
-                data = data.append_column(SOURCE_COLUMN, pa.array([path.name] * data.num_rows, pa.string()))
-                source_file = path.name
+                source_file = _source_name(src)
+                data = data.append_column(SOURCE_COLUMN, pa.array([source_file] * data.num_rows, pa.string()))
             try:
                 plan = self._repeats(src, data, decisions)
             except NeedsAnswer as e:  # the file waits; the table keeps its content, the other files still import
@@ -1196,7 +1236,7 @@ class Catalog:
         column; new columns are added; missing ones are left empty (asked when it is the key or the date column
         days are compared by); a column gone and another new is a rename when the shared records prove it,
         otherwise the file asks. See `columns` for the rules. Returns the file with the table's names, and notes."""
-        target, name = src["target_table"], Path(src["path"]).name
+        target, name = src["target_table"], _source_name(src)
         if src["format"] == "sqlite":
             return data, []
         if src["mode"] != "append" or not self._exists(target):
@@ -1386,7 +1426,7 @@ class Catalog:
         larger precision changes the type in place; any other change replaces the column (its values converted
         exactly, in its place), which the cloud refuses after a push: a pushed table gets a larger precision only, and
         a file that needs more waits (`_type_question`). Returns the file with the table's types, and notes."""
-        target, name = src["target_table"], Path(src["path"]).name
+        target, name = src["target_table"], _source_name(src)
         if not self._exists(target):
             return data, []
         table = self.iceberg.load_table(split_name(target))
@@ -1496,7 +1536,7 @@ class Catalog:
         has them; a renamed column's moment follows the table's name. A table made earlier with a moment column
         (from times in UTC) keeps the moment in it and gets the clock as written in `<column> (local)`; times in UTC
         going into a table with both columns fill both, with a note that they are not the shop's time."""
-        target, name = src["target_table"], Path(src["path"]).name
+        target, name = src["target_table"], _source_name(src)
         tschema = self.iceberg.load_table(split_name(target)).schema().as_arrow() if self._exists(target) else None
         tfield = {f.name: f for f in tschema} if tschema is not None else {}
         theirs = {col: added for added, col in added_columns(tschema).items()} if tschema is not None else {}
@@ -1600,8 +1640,8 @@ class Catalog:
                 self._store_answer(scope, "rename", new, "", src["id"])
         else:
             ns = split_name(src["target_table"])[0]
-            own = f"{ns}.{slug(Path(src['path']).stem)}"
-            self._store_answer(scope, "own_table", Path(src["path"]).name, own, src["id"])
+            own = f"{ns}.{slug(src['member'] or Path(src['path']).stem)}"
+            self._store_answer(scope, "own_table", _source_name(src), own, src["id"])
             with closing(self._conn()) as conn, conn:
                 conn.execute(
                     "UPDATE data_sources SET target_table = ?, mode = 'overwrite' WHERE id = ?", (own, src["id"])
@@ -1647,7 +1687,11 @@ class Catalog:
         """Tables of their own made for files of an export (by an older version, for a renamed column, or for the
         first month of an export): one question per export, on its first such file, whether they join the export's
         table. Never merged or dropped without an answer."""
-        sources = [s for s in self.sources() if s["format"] in ("csv", "parquet") and not s["member"]]
+        sources = [
+            s
+            for s in self.sources()
+            if (s["format"] in ("csv", "parquet") and not s["member"]) or (s["format"] == "xlsx" and s["member"])
+        ]
         done = set(self.superseded())
         by_scope: dict[str, list[dict]] = defaultdict(list)
         for s in sources:
@@ -1683,7 +1727,7 @@ class Catalog:
                     or s["status"] != "imported"
                     or t == export
                     or t in done
-                    or (scope, Path(s["path"]).name) in own
+                    or (scope, _source_name(s)) in own
                     or not self._exists(t)
                 ):
                     continue
@@ -1693,13 +1737,11 @@ class Catalog:
             if not apart:
                 continue
             apart.sort(key=lambda s: s["path"])
-            shown = "; ".join(f"{Path(s['path']).name} in {s['target_table']}" for s in apart)
+            shown = "; ".join(f"{_source_name(s)} in {s['target_table']}" for s in apart)
             question = {
                 "kind": "join",
                 "column": None,
-                "text": f"{len(apart)} {'file' if len(apart) == 1 else 'files'} of the export {export} went to "
-                f"{'a table' if len(apart) == 1 else 'tables'} of their own ({shown}), made by an older version or "
-                "before the export had more files. Should they join the export's table?",
+                "text": _join_text(apart, [s for s in group if s["target_table"] == export], export),
                 "examples": [shown],
                 "choices": [
                     {
@@ -1742,7 +1784,7 @@ class Catalog:
                 )
                 conn.execute(
                     "UPDATE data_sources SET target_table = ?, mode = 'append', status = 'changed', question = NULL, "
-                    "error = NULL WHERE id = ?",
+                    "error = NULL, table_digest = NULL WHERE id = ?",  # a sheet is read into its new table, too
                     (export, s["id"]),
                 )
         why = f"read into {export}, as you answered; its old table is no longer updated"
@@ -1751,16 +1793,27 @@ class Catalog:
     def _outside_export(self, src, data: pa.Table) -> list[str]:
         """A file of an export's name pattern that went to a table of its own because it has too little in common
         with the export: say so, never silently."""
-        if src["format"] != "csv" and src["format"] != "parquet":
+        if src["format"] not in ("csv", "parquet", "xlsx"):
             return []
         scope = _scope(src["path"], src["member"])
+        sources = self.sources()
+        p = Path(src["path"])
+        pattern = (p.parent, _group_key(p))
+        # a workbook with one sheet of data is compared with the CSV exports of its name pattern too
+        one_sheet = src["format"] == "xlsx" and not any(
+            s["path"] == src["path"] and s["id"] != src["id"] and s["status"] not in ("skipped", "forgotten")
+            for s in sources
+        )
         export = {
             s["target_table"]
-            for s in self.sources()
+            for s in sources
             if s["id"] != src["id"]
             and s["mode"] == "append"
             and s["target_table"] != src["target_table"]
-            and _scope(s["path"], s["member"]) == scope
+            and (
+                _scope(s["path"], s["member"]) == scope
+                or (one_sheet and (Path(s["path"]).parent, _group_key(Path(s["path"]))) == pattern)
+            )
         }
         notes = []
         for t in sorted(export):
@@ -1770,7 +1823,7 @@ class Catalog:
             have, total = cm.shared_share(cols, data.schema.names)
             if not cm.joins(cols, data.schema.names):
                 notes.append(
-                    f"not added to the export {t}: {Path(src['path']).name} has only {have} of its {total} columns, "
+                    f"not added to the export {t}: {_source_name(src)} has only {have} of its {total} columns, "
                     f"so it went to a table of its own"
                 )
         return notes
@@ -1781,7 +1834,7 @@ class Catalog:
         """How a file of a repeated export goes into its table when its records are also in the export's other
         files: None to append it as always (nothing shared), else a plan. Raises NeedsAnswer when nothing proves
         what to do. See `repeats` for the rules."""
-        target, name = src["target_table"], Path(src["path"]).name
+        target, name = src["target_table"], _source_name(src)
         if src["mode"] != "append" or not self._exists(target):
             return None
         sibs = [
@@ -1801,7 +1854,7 @@ class Catalog:
             {c: r.get(c) for c in cols}
             for r in table.scan(row_filter=NotEqualTo(SOURCE_COLUMN, name)).to_arrow().to_pylist()
         ]
-        if mine_repeats.get("replaced_by") and any(Path(s["path"]).name == mine_repeats["replaced_by"] for s in sibs):
+        if mine_repeats.get("replaced_by") and any(_source_name(s) == mine_repeats["replaced_by"] for s in sibs):
             return _Plan(
                 key=None,
                 file=name,
@@ -1820,21 +1873,19 @@ class Catalog:
         stem = Path(name).stem
         if rp.has_suffix(name):
             pair = [
-                s
-                for s in sibs
-                if not rp.has_suffix(Path(s["path"]).name) and Path(s["path"]).stem == rp.base_stem(stem)
+                s for s in sibs if not rp.has_suffix(_source_name(s)) and Path(s["path"]).stem == rp.base_stem(stem)
             ]
         else:
             pair = [
                 s
                 for s in sibs
-                if rp.has_suffix(Path(s["path"]).name)
+                if rp.has_suffix(_source_name(s))
                 and rp.base_stem(Path(s["path"]).stem) == stem
                 and not _repeat_state(s).get("same_as")
             ]
         if pair:
             other = pair[0]
-            oname = Path(other["path"]).name
+            oname = _source_name(other)
             copy, original = (name, oname) if rp.has_suffix(name) else (oname, name)
             theirs = [r for r in others if r[SOURCE_COLUMN] == oname]
             if rp.multiset(mine, ignore) == rp.multiset(theirs, ignore):
@@ -1918,13 +1969,16 @@ class Catalog:
 
         mine_rec = rp.records(mine, key)
         table_rec: dict = defaultdict(dict)  # key -> {file: rows in the table}
+        rows_of: dict[str, list] = defaultdict(list)
         for r in others:
             table_rec[str(r[key])].setdefault(r[SOURCE_COLUMN], []).append(r)
+            rows_of[r[SOURCE_COLUMN]].append(r)
+        years = rp.name_years({name: mine, **rows_of})  # files named by a month alone: the year of their dates
         states = {s["id"]: _repeat_state(s) for s in sibs}
         states[src["id"]] = _repeat_state(src)
-        by_name = {Path(s["path"]).name: s for s in sibs}
+        by_name = {_source_name(s): s for s in sibs}
         left_out_of = {
-            k: [Path(s["path"]).name for s in sibs if str(k) in states[s["id"]]["left_out"]]
+            k: [_source_name(s) for s in sibs if str(k) in states[s["id"]]["left_out"]]
             for k in {k for s in sibs for k in states[s["id"]]["left_out"]}
         }
         released = [  # records this file's earlier content won, and no longer holds
@@ -1994,10 +2048,10 @@ class Catalog:
             if len(copies) == 1:
                 winners[k], why_of[k] = next(iter(copies)), "the only copy left"
                 continue
-            winner, why = rp.choose(copies, ignore)
+            winner, why = rp.choose(copies, ignore, years)
             if winner is None and by_day:
                 last_day = {name: max(mine_rec, default=None)} | {f: c[1] for f, c in covers.items()}
-                if (newer := _halfway(k, copies, last_day)) is not None:
+                if (newer := _halfway(k, copies, last_day, years)) is not None:
                     winner, why = newer, HALFWAY
             if (
                 by_day
@@ -2128,7 +2182,7 @@ class Catalog:
             data = apply_types(read, s["column_types"] or {})
         except (ReadError, OSError):
             return None
-        data = data.append_column(SOURCE_COLUMN, pa.array([Path(s["path"]).name] * data.num_rows, pa.string()))
+        data = data.append_column(SOURCE_COLUMN, pa.array([_source_name(s)] * data.num_rows, pa.string()))
         if key not in data.schema.names:
             return None
         aligned = _align(data, _SchemaOnly(schema))
@@ -2273,6 +2327,13 @@ class Catalog:
                     self._set_status(s["id"], "missing", "the table is no longer in the database file")
                     report["missing"].append(_label(s))
                     continue
+            if s["format"] == "xlsx":
+                if s["path"] not in inside:
+                    inside[s["path"]] = _sheet_names(path)
+                if inside[s["path"]] is not None and s["member"] not in inside[s["path"]]:
+                    self._set_status(s["id"], "missing", "the sheet is no longer in the workbook")
+                    report["missing"].append(_label(s))
+                    continue
             if file_hash(path) != s["content_hash"]:
                 self._set_status(s["id"], "changed")
                 report["changed"].append(_label(s))
@@ -2305,7 +2366,7 @@ class Catalog:
         its table is renamed instead."""
         src = self.source(source_id)
         if src["status"] == "imported":
-            raise ImportErrorForUser(f"{Path(src['path']).name} is already imported into {src['target_table']}")
+            raise ImportErrorForUser(f"{_source_name(src)} is already imported into {src['target_table']}")
         try:
             ns, name = split_name(table.strip())
         except ValueError as e:
@@ -2427,6 +2488,122 @@ class Catalog:
         for r in rows:
             self.forget_source(r["id"])
         return {"forgotten": [_label(dict(r)) for r in rows]}
+
+    def _renamed_sheet(self, src, data: pa.Table, decisions: Decisions) -> str | None:
+        """A sheet new in a workbook, while a sheet of it with the same columns is gone: the old sheet renamed, when
+        its rows prove it. Then the new sheet takes over the old one's table, and the old source is forgotten;
+        returns the note. Without proof, the sheet waits: the old sheet renamed, or a new sheet with a table of its
+        own. None otherwise.
+
+        Shared rows prove that two columns are the same, not that two sheets are: a rename is proven only when at
+        least half of the rows of the smaller sheet are in both, and at least MIN_SHARED different ones. A row that
+        tells nothing apart is no proof: one that a third sheet of the workbook holds too (a Shipping line on every
+        branch's sheet), or an empty one. When two gone sheets are proven, it asks. The note says how many rows of
+        the old sheet are not in the new one: they are no longer in the table, only in its earlier snapshot."""
+
+        def names(schema: pa.Schema) -> list[str]:  # the sheet's own columns, not those the import adds
+            added = added_columns(schema)
+            return sorted(n for n in schema.names if n not in added and n != SOURCE_COLUMN)
+
+        own = names(data.schema)
+
+        def rows(t: pa.Table) -> Counter:
+            return Counter(
+                r
+                for r in (tuple(x[c] for c in own) for x in t.select(own).to_pylist())
+                if any(v not in (None, "") for v in r)
+            )
+
+        gone, third = [], set()
+        for s in self.sources():
+            if s["path"] != src["path"] or s["format"] != "xlsx" or s["id"] == src["id"]:
+                continue
+            if not self._exists(s["target_table"]):
+                continue
+            if s["status"] == "missing" and s["mode"] == "overwrite":
+                old = self.iceberg.load_table(split_name(s["target_table"])).scan().to_arrow()
+                if names(old.schema) == own:
+                    gone.append((s, old))
+            elif s["status"] == "imported" and s["target_table"] != src["target_table"]:
+                other = self.iceberg.load_table(split_name(s["target_table"])).scan().to_arrow()
+                if names(other.schema) == own:
+                    third |= set(rows(other))
+        if not gone:
+            return None
+        mine = rows(data)
+        facts, proven = {}, []
+        for s, old in gone:
+            theirs = rows(old)
+            telling = {r: n for r, n in (mine & theirs).items() if r not in third}
+            shared = sum(telling.values())
+            smaller = min(sum(mine.values()), sum(theirs.values()))
+            lost = sum((theirs - mine).values())
+            facts[s["member"]] = (shared, len(telling), smaller, lost, sum(theirs.values()))
+            if len(telling) >= cm.MIN_SHARED and 2 * shared >= smaller:
+                proven.append(s)
+        choice, why = None, ""
+        if len(proven) == 1:
+            (s,) = proven
+            shared, _, smaller, _, _ = facts[s["member"]]
+            choice, why = s["member"], f"{shared} of the {smaller} rows of the smaller sheet are the same"
+        else:
+            asked = proven if len(proven) > 1 else [s for s, _ in gone]
+            for s in asked:
+                if decisions.answers.get(("sheet_renamed", s["member"])) == "same":
+                    choice, why = s["member"], "as you answered"
+            if choice is None:
+                left = [s for s in asked if decisions.answers.get(("sheet_renamed", s["member"])) != "new"]
+                if not left or not decisions.ask:
+                    return None
+                s = left[0]
+                shared, distinct, smaller, lost, total = facts[s["member"]]
+                if len(proven) > 1:
+                    reason = (
+                        f"the rows of {len(proven)} gone sheets ({', '.join(p['member'] for p in proven)}) are in it, "
+                        "so its rows do not show which one it is"
+                    )
+                    why_q = "more than one gone sheet shares its rows"
+                else:
+                    reason = (
+                        f"{shared} of the {smaller} rows of the smaller sheet are the same ({distinct} different), "
+                        f"fewer than half, or fewer than {cm.MIN_SHARED} different ones, not counting rows another "
+                        "sheet of the workbook holds too, so nothing shows whether it was renamed"
+                    )
+                    why_q = "the sheets share their columns, but not enough rows to tell"
+                raise NeedsAnswer(
+                    {
+                        "kind": "sheet_renamed",
+                        "column": s["member"],
+                        "text": f"Sheet {src['member']} is new in {Path(src['path']).name}, and sheet {s['member']}, "
+                        f"with the same columns, is gone: {reason}. Is {src['member']} the sheet {s['member']}, "
+                        f"renamed? If it is, {lost} of the {total} rows of {s['member']} are not in "
+                        f"{src['member']} and leave the table (its earlier snapshot keeps them).",
+                        "examples": [s["member"], src["member"]],
+                        "choices": [
+                            {"id": "same", "label": f"renamed: it goes on in {s['target_table']}"},
+                            {"id": "new", "label": f"a new sheet: a table of its own, {src['target_table']}"},
+                        ],
+                        "recommended": None,
+                        "why": why_q,
+                    }
+                )
+        s = next(s for s, _ in gone if s["member"] == choice)
+        _, _, _, lost, total = facts[choice]
+        with closing(self._conn()) as conn, conn:
+            conn.execute("UPDATE data_sources SET target_table = ? WHERE id = ?", (s["target_table"], src["id"]))
+            conn.execute(
+                "UPDATE data_sources SET status = 'forgotten', error = ? WHERE id = ?",
+                (f"the sheet is now called {src['member']}", s["id"]),
+            )
+        kept = (
+            f"; {lost} of the {total} rows of {choice} are not in {src['member']}: they are no longer in the table, "
+            "only in its earlier snapshot"
+            if lost
+            else f"; every row of {choice} is in {src['member']}"
+        )
+        return (
+            f"sheet {choice} is now called {src['member']} ({why}): it goes on in its table {s['target_table']}{kept}"
+        )
 
     def forget_source(self, source_id: int) -> dict:
         """Stop tracking a file. The row stays, as `forgotten`, so adding the folder again does not propose it again;
@@ -2634,11 +2811,11 @@ def _day_column(schema: pa.Schema) -> str | None:
 HALFWAY = "an older file ends on this day, and all its rows of the day are in this later one"
 
 
-def _halfway(day: str, copies: dict, last_day: dict) -> str | None:
+def _halfway(day: str, copies: dict, last_day: dict, years: dict | None = None) -> str | None:
     """The newer file, when an older one was exported partway through a day: the day is the older file's last, the
     file names state periods that show which file is newer, the older file has rows on that day, and every one of
     them (with its count) is in the newer file. So the newer copy is kept and no row is lost. Otherwise None."""
-    periods = {f: rp.period(f) for f in copies}
+    periods = {f: rp.period(f, (years or {}).get(f)) for f in copies}
     if not all(periods.values()):
         return None
     newest = max(copies, key=lambda f: periods[f])
@@ -2790,7 +2967,13 @@ def _digits(col) -> tuple[int, int]:
 def _exact_type(old: pa.DataType, new: pa.DataType, have, coming) -> pa.DataType | None:
     """The type that keeps every value of the table (`have`) and of the file (`coming`) exactly, when the table's
     type must change for the file: integers and decimals become a decimal with enough digits before and after the
-    point (at most 38 in all). None when no such type exists (text and numbers, times and dates)."""
+    point (at most 38 in all). A date column becomes a timestamp when times come (each date is exactly its midnight),
+    and dates go into a timestamp column as their midnight, so the order the files come in does not matter. None when
+    no such type exists (text and numbers, times of day and dates)."""
+    if _plain_timestamp(old) and pa.types.is_date(new):
+        return old
+    if pa.types.is_date(old) and _plain_timestamp(new):
+        return new
     numeric = (pa.types.is_integer, pa.types.is_decimal)
     if not any(k(old) for k in numeric) or not any(k(new) for k in numeric):
         return None
@@ -2807,6 +2990,10 @@ def _exact_type(old: pa.DataType, new: pa.DataType, have, coming) -> pa.DataType
     if pa.types.is_decimal(old) and scale == old.scale and precision <= old.precision:
         return old
     return pa.decimal128(precision, scale)
+
+
+def _plain_timestamp(t: pa.DataType) -> bool:
+    return pa.types.is_timestamp(t) and t.tz is None
 
 
 def _cast_exact(col, t: pa.DataType):
@@ -2961,6 +3148,30 @@ class _Unit:
     skip: str | None = None  # why it is not imported
 
 
+def _workbook_units(p: Path) -> list[_Unit]:
+    """The sheets of a workbook, as units: one per sheet, or one per Excel Table on a sheet with several. A sheet
+    that holds one Excel Table and nothing else of substance stays the sheet: the data set keeps its identity when
+    someone presses Format as Table. Sheets that are not imported say why."""
+    from .xlsx_scan import scan, sheet_members
+
+    try:
+        book = scan(p)
+    except ReadError as e:
+        return [_Unit(p, "", "xlsx", str(e))]
+    units = [_Unit(p, member, "xlsx", skip) for member, skip in sheet_members(book)]
+    return units or [_Unit(p, "", "xlsx", "the workbook has no sheets")]
+
+
+def _sheet_names(p: Path) -> set[str] | None:
+    """The members of a workbook now (None when it cannot be read: its hash then says it changed)."""
+    from .xlsx_scan import scan, sheet_members
+
+    try:
+        return {m for m, _ in sheet_members(scan(p))}
+    except ReadError:
+        return None
+
+
 def _view_reason(o) -> str:
     what = "a virtual table" if o.kind == "virtual" else "a view"
     sql = " ".join((o.sql or "").split())
@@ -2969,16 +3180,29 @@ def _view_reason(o) -> str:
     )
 
 
+def _files(root: Path) -> list[Path]:
+    """The files under `root`, hidden ones left out. A document a Mac stores as a folder (`Book.numbers/`) is one
+    file: it is listed, and nothing inside it is."""
+    out: list[Path] = []
+    for folder, dirs, names in os.walk(root):
+        here = Path(folder)
+        for d in [d for d in dirs if Path(d).suffix.lower() in PACKAGE_SUFFIXES]:
+            dirs.remove(d)
+            out.append(here / d)
+        out.extend(p for p in (here / n for n in names) if p.is_file())
+    return sorted(p for p in out if not p.name.startswith("."))
+
+
 def _discover(root: Path, home: Path | None = None) -> tuple[list[_Unit], dict[str, int]]:
     """The units add-folder works on, and a count of the files that are not data files at all, by extension. The
     catalog's own data directory (`home`) is never read as data: its files are the catalog."""
     units: list[_Unit] = []
     ignored: dict[str, int] = defaultdict(int)
-    for p in sorted(x for x in root.rglob("*") if x.is_file() and not x.name.startswith(".")):
+    for p in _files(root):
         if home is not None and home in p.parents:
             ignored["(the catalog's own data)"] += 1
             continue
-        fmt = detect_format(p)
+        fmt = None if p.is_dir() else detect_format(p)
         if fmt in ("csv", "parquet"):
             units.append(_Unit(p, "", fmt))
         elif fmt == "sqlite":
@@ -2991,6 +3215,10 @@ def _discover(root: Path, home: Path | None = None) -> tuple[list[_Unit], dict[s
                 units.append(_Unit(p, o.name, "sqlite", None if o.kind == "table" else _view_reason(o)))
             if not objects:
                 units.append(_Unit(p, "", "sqlite", "the database has no tables"))
+        elif fmt == "xlsx":
+            units.extend(_workbook_units(p))
+        elif p.name.startswith("~$") and p.suffix.lower() in (".xlsx", ".xlsm", ".xls"):
+            ignored["(Excel lock files: the workbook is open in Excel)"] += 1
         elif (reason := skip_reason(p)) is not None:
             units.append(_Unit(p, "", p.suffix.lower().lstrip(".") or "file", reason))
         else:
@@ -3010,8 +3238,21 @@ def _plan(
 
     plans: dict[tuple[Path, str], dict] = {}
     files = [u.path for u in units if u.format in ("csv", "parquet") and u.skip is None]
+    sheets = [u for u in units if u.format == "xlsx" and u.skip is None]
     heads: dict[Path, list[str] | None] = {}
+    # a workbook with one sheet of data, named like the CSV files of an export, may be a month of that export
+    csv_keys = {(f.parent, _group_key(f)) for f in files}
+    one_sheet = _one_sheet(sheets)
+    book_of = {p: m for p, m in one_sheet.items() if (p.parent, _group_key(p)) in csv_keys}
+    if book_of:
+        from .xlsx_read import sheet_columns
+
+        for p, m in book_of.items():
+            heads[p] = sheet_columns(p, [m])[m]
+        files += list(book_of)
     for f in files:
+        if f in book_of:
+            continue
         try:
             if detect_format(f) == "csv":
                 heads[f] = csv_columns(f)
@@ -3030,7 +3271,15 @@ def _plan(
             groups[(parent, key, i, cols)] = cluster
     # members, table, mode, status, error, member name
     wanted: list[tuple[list[tuple[Path, str]], str, str, str, str | None]] = []
-    for (_, key, _i, cols), members in groups.items():
+    joined: set[Path] = set()  # workbooks that went into a CSV export
+    for (_, key, _i, cols), members in list(groups.items()):
+        books = [f for f in members if f in book_of]
+        if books and (len(books) == len(members) or "#" not in key):  # no CSV file joins them: they are sheets
+            members = [f for f in members if f not in book_of]
+            if not members:
+                continue
+        else:
+            joined.update(books)
         ns = (folders or {}).get(_database_dir(root, members[0])) or database_namespace(root, members[0])
         if not cols:
             for f in members:
@@ -3045,7 +3294,13 @@ def _plan(
                 )
         elif len(members) > 1 and "#" in key:
             wanted.append(
-                ([(m, "") for m in members], f"{ns}.{slug(key.replace('#', ''))}", "append", "proposed", None)
+                (
+                    [(m, book_of.get(m, "")) for m in members],
+                    f"{ns}.{slug(key.replace('#', ''))}",
+                    "append",
+                    "proposed",
+                    None,
+                )
             )
         else:
             for f in members:
@@ -3055,12 +3310,19 @@ def _plan(
             wanted.append(
                 ([(u.path, u.member)], f"{sqlite_namespace(u.path)}.{slug(u.member)}", "overwrite", "proposed", None)
             )
+    wanted.extend(_book_exports([u for u in sheets if u.path not in joined]))
     by_table: dict[str, list[list[tuple[Path, str]]]] = defaultdict(list)
     for members, table, *_ in wanted:
         by_table[table].append(members)
     for members, table, mode, status, error in wanted:
         rivals = [m[0][0] for m in by_table[table] if m is not members]
         owner = (taken or {}).get(table)
+        if owner == str(members[0][0]) and len(members) == 1 and members[0][1] and mode == "overwrite":
+            # the workbook's table is another sheet's of it (a sheet renamed, or a second one added): this sheet is
+            # proposed under its own name, and the import decides whether it goes on in that table (`_renamed_sheet`)
+            path, member = members[0]
+            table = f"{sqlite_namespace(path)}.{slug(member)}"
+            rivals, owner = [m[0][0] for m in by_table[table] if m is not members], (taken or {}).get(table)
         if rivals or owner:
             others = [str(r) for r in rivals] + ([owner] if owner else [])
             status = "clash"
@@ -3070,11 +3332,11 @@ def _plan(
                 "or set the table name in the Folders view"
             )
         for path, member in members:
-            fmt = "sqlite" if member else detect_format(path)
+            fmt = detect_format(path)
             plans[(path, member)] = {"format": fmt, "table": table, "mode": mode, "status": status, "error": error}
     for u in units:
         if u.skip is not None:
-            if u.format == "sqlite" and u.member:
+            if u.format in ("sqlite", "xlsx") and u.member:
                 table = f"{sqlite_namespace(u.path)}.{slug(u.member)}"
             else:
                 table = ""
@@ -3088,7 +3350,98 @@ def _plan(
     return plans
 
 
-def _clusters(members: list[Path], heads: dict) -> list[tuple[tuple, list[Path]]]:
+def _one_sheet(units: list[_Unit]) -> dict[Path, str]:
+    """{workbook: its sheet} for the workbooks with one sheet of data (the others may be covers, hidden, empty)."""
+    members: dict[Path, list[str]] = defaultdict(list)
+    for u in units:
+        members[u.path].append(u.member)
+    return {p: ms[0] for p, ms in members.items() if len(ms) == 1}
+
+
+def _book_exports(units: list[_Unit]) -> list[tuple]:
+    """The sheets of the workbooks as sources. Workbooks in one folder whose names differ only by a period
+    (`sales_2026-08.xlsx`, `sales_2026-09.xlsx`) are an export, as CSV files are: their sheets match by name, or by
+    period when a sheet is named by its month (`Aug 2026` in one, `Sep 2026` in the next), then by columns
+    (`_clusters`), and each matching sheet is appended to one table. The table of a workbook with one sheet of data
+    is named after the file (`sales.sales`), not after the sheet; with several, after the sheet (`sales.orders`).
+    Other workbooks: `_sheet_exports`, one at a time."""
+    from .xlsx_read import sheet_columns
+
+    books: dict[Path, list[str]] = defaultdict(list)
+    for u in units:
+        books[u.path].append(u.member)
+    by_pattern: dict[tuple, list[Path]] = defaultdict(list)
+    for p in books:
+        by_pattern[(p.parent, _group_key(p))].append(p)
+    out: list[tuple] = []
+    for (_parent, key), paths in by_pattern.items():
+        if len(paths) < 2 or "#" not in key:
+            for p in paths:
+                out.extend(_sheet_exports(p, books[p]))
+            continue
+        ns = slug(key.replace("#", " "), sqlite_namespace(paths[0]))
+        one = all(len(books[p]) == 1 for p in paths)
+        by_sheet: dict[str, list[tuple[Path, str]]] = defaultdict(list)
+        for p in sorted(paths):
+            for m in books[p]:
+                by_sheet["" if one else _sheet_key(m)].append((p, m))
+        for skey, items in by_sheet.items():
+            heads: dict[tuple[Path, str], list[str] | None] = {}
+            for p in sorted({p for p, _ in items}):
+                cols = sheet_columns(p, [m for q, m in items if q == p])
+                heads.update({(p, m): c for m, c in cols.items()})
+            for cols, cluster in _clusters(items, heads):
+                if not cols or len(cluster) < 2:
+                    for p, m in cluster:
+                        name = slug(p.stem) if len(books[p]) == 1 else slug(m)
+                        out.append(([(p, m)], f"{sqlite_namespace(p)}.{name}", "overwrite", "proposed", None))
+                else:
+                    table = ns if one or "#" in skey else slug(cluster[0][1])
+                    out.append((cluster, f"{ns}.{table}", "append", "proposed", None))
+    return out
+
+
+def _named_by_period(member: str) -> bool:
+    """A sheet named by a period (`Aug 2026`, `2026-10`, `Oct`, `Q3`), not merely with digits (`Sheet1`)."""
+    stem = rp.base_stem(member)
+    return bool(rp.NAMED_PERIOD.search(stem) or rp.PERIOD.search(stem) or rp.PERIOD_WORD.search(stem))
+
+
+def _sheet_exports(path: Path, members: list[str]) -> list[tuple]:
+    """The sheets of one workbook as sources: one table each, named after the sheet, or after the workbook when it
+    has one sheet of data (`sales_2026.sales_2026`, not `sheet1`); a lone sheet named by its period (`Oct`) is the
+    first sheet of an export, appended to the table the export's sheets will share. Sheets whose names differ only
+    by a period (`Aug 2026`, `Sep 2026`) and whose columns match share one table, by the rule for the files of an
+    export (`_clusters`), and each sheet is appended to it."""
+    from .xlsx_read import sheet_columns
+
+    ns = sqlite_namespace(path)
+    if len(members) == 1:
+        (m,) = members
+        if _named_by_period(m):  # `Oct`: the first sheet of an export, so the next month's sheet goes on in its table
+            rest = _sheet_key(m).replace("#", " ").strip()
+            return [([(path, m)], f"{ns}.{slug(rest) if rest else slug(path.stem)}", "append", "proposed", None)]
+        return [([(path, m)], f"{ns}.{slug(path.stem)}", "overwrite", "proposed", None)]
+    out: list[tuple] = []
+    by_key: dict[str, list[str]] = defaultdict(list)
+    for m in members:
+        by_key[_sheet_key(m)].append(m)
+    for key, group in by_key.items():
+        if len(group) < 2 or "#" not in key:
+            out.extend(([(path, m)], f"{ns}.{slug(m)}", "overwrite", "proposed", None) for m in group)
+            continue
+        heads = sheet_columns(path, group)
+        for cols, cluster in _clusters(group, heads):
+            if not cols or len(cluster) < 2:
+                out.extend(([(path, m)], f"{ns}.{slug(m)}", "overwrite", "proposed", None) for m in cluster)
+            else:
+                rest = key.replace("#", " ").strip()  # sheets named by their period alone: the workbook's name
+                table = slug(rest) if rest else slug(path.stem)
+                out.append(([(path, m) for m in cluster], f"{ns}.{table}", "append", "proposed", None))
+    return out
+
+
+def _clusters(members: list, heads: dict) -> list[tuple[tuple, list]]:
     """Files of one name pattern, as exports: the columns most files have (the oldest file's on a tie) are the
     export's, and every file with at least half of them joins it, also when some of its columns differ (they are
     matched when it is imported). The others form exports of their own the same way. An unreadable file is alone."""
@@ -3103,6 +3456,33 @@ def _clusters(members: list[Path], heads: dict) -> list[tuple[tuple, list[Path]]
         out.append((ref, cluster))
         left = [f for f in left if f not in cluster]
     return out
+
+
+def _join_text(apart: list[dict], export_files: list[dict], export: str) -> str:
+    """The join question in plain words: 'sales_2026-08.xlsx is a data set of its own, and sales_2026-09.xlsx looks
+    like its next month. Put them together in one data set?'"""
+    names = [_source_name(s) for s in apart]
+    files = sorted(_source_name(s) for s in export_files)
+    first = names[0]
+    mine = rp.period(first)
+    later = sorted((p, f) for f in files if (p := rp.period(f)) is not None and mine is not None and p > mine)
+    other = later[0][1] if later else files[0]
+    if len(names) == 1:
+        what = f"{first} is a data set of its own"
+        like = (
+            "looks like its next month" if later and later[0][0][:2] == _next_month(mine) else "looks like more of it"
+        )
+    else:
+        what = f"{', '.join(names[:-1])} and {names[-1]} are data sets of their own"
+        like = "looks like more of them"
+    return f"{what}, and {other} {like}. Put them together in one data set ({export})?"
+
+
+def _next_month(p: tuple | None) -> tuple | None:
+    if p is None:
+        return None
+    y, m = p[0], p[1]
+    return (y + 1, 1) if m == 12 else (y, m + 1)
 
 
 def _label(s: dict) -> str:

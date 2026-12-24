@@ -25,6 +25,7 @@ Anything else (GPL, AGPL, SSPL, source-available, unknown) fails the test.
 | click | 8.5.1 | BSD-3-Clause |
 | cryptography | 50.0.2 | Apache-2.0 OR BSD-3-Clause |
 | duckdb | 1.5.6, 2.0.0 | MIT |
+| et-xmlfile | 2.0.0 | MIT |
 | exceptiongroup | 1.3.1 | MIT |
 | fastapi | 0.162.5, 0.162.6 | MIT |
 | fsspec | 2026.9.0 | BSD-3-Clause |
@@ -48,6 +49,7 @@ Anything else (GPL, AGPL, SSPL, source-available, unknown) fails the test.
 | mmh3 | 5.3.1 | MIT |
 | more-itertools | 11.1.0, 11.2.1 | MIT |
 | numpy | 2.2.6, 2.4.6, 2.5.4 | BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0 |
+| openpyxl | 3.1.5 | MIT |
 | opentelemetry-api | 1.45.2 | Apache-2.0 |
 | pandas | 2.3.3, 3.1.1 | BSD-3-Clause |
 | pyarrow | 25.0.1, 26.0.1 | Apache-2.0 |

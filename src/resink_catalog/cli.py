@@ -158,7 +158,11 @@ def build_parser() -> argparse.ArgumentParser:
         q.add_argument("--home", type=Path, default=None, help="data directory")
         q.add_argument("--json", action="store_true", help="print machine-readable output")
         if name == "import":
-            q.add_argument("path", type=Path, help="a CSV, Parquet or SQLite file, or a folder added with add-folder")
+            q.add_argument(
+                "path",
+                type=Path,
+                help="a CSV, Parquet or SQLite file, or a folder added with add-folder (an Excel workbook: its folder)",
+            )
             q.add_argument("--table", help="target table, 'name' or 'namespace.name' (single file only)")
             q.add_argument("--namespace", help="for a SQLite database: the namespace (default: named after the file)")
             q.add_argument(
@@ -314,7 +318,7 @@ def run_command(args) -> int:
                     + (
                         f"{len(skipped)} data files were skipped (see above)"
                         if skipped
-                        else "no CSV, Parquet or SQLite files found"
+                        else "no CSV, Parquet, SQLite or Excel files found"
                     )
                 )
             _print(args, found, lines)

@@ -6,6 +6,7 @@ import codecs
 import csv
 import decimal
 import hashlib
+import io
 import re
 import tempfile
 from collections.abc import Callable
@@ -22,6 +23,7 @@ import pyarrow.parquet as pq
 CSV_SUFFIXES = {".csv", ".tsv", ".txt"}
 PARQUET_SUFFIXES = {".parquet"}
 SQLITE_SUFFIXES = {".sqlite", ".sqlite3", ".db", ".db3"}
+XLSX_SUFFIXES = {".xlsx", ".xlsm"}  # .xlsm: its macros are never run
 SQLITE_MAGIC = b"SQLite format 3\x00"
 GENERATED = re.compile(r"^column\d+$")
 
@@ -66,7 +68,7 @@ def is_sqlite_file(path: Path) -> bool:
 
 
 def detect_format(path: Path) -> str | None:
-    """csv, parquet or sqlite (by suffix; a `.db` file must also carry the SQLite header), else None."""
+    """csv, parquet, sqlite or xlsx (by suffix; a `.db` file must also carry the SQLite header), else None."""
     suffix = path.suffix.lower()
     if suffix in CSV_SUFFIXES:
         return "csv"
@@ -74,15 +76,20 @@ def detect_format(path: Path) -> str | None:
         return "parquet"
     if suffix in SQLITE_SUFFIXES and is_sqlite_file(path):
         return "sqlite"
+    if suffix in XLSX_SUFFIXES and not path.name.startswith("~$"):  # `~$book.xlsx`: Excel's lock file
+        return "xlsx"
     return None
 
 
+# A document that a Mac may store as a folder (a package): one file to the user, never scanned inside.
+PACKAGE_SUFFIXES = (".numbers",)
+
 # What a user may expect add-folder to import but it does not (yet): reported as skipped, with the reason.
 SKIP_REASONS = {
-    ".xlsx": "spreadsheet: export it as CSV",
-    ".xlsm": "spreadsheet: export it as CSV",
-    ".xls": "spreadsheet: export it as CSV",
-    ".ods": "spreadsheet: export it as CSV",
+    ".xls": "an Excel 97-2003 workbook: open it in Excel and save it as an Excel Workbook (.xlsx)",
+    ".xlsb": "a binary Excel workbook: open it in Excel and save it as an Excel Workbook (.xlsx)",
+    ".ods": "an OpenDocument spreadsheet: save it as an Excel Workbook (.xlsx), or each sheet as CSV",
+    ".numbers": "a Numbers spreadsheet: in Numbers, choose File > Export To > Excel (.xlsx)",
     ".json": "JSON is not supported yet: export it as CSV or Parquet",
     ".jsonl": "JSON lines are not supported yet: export them as CSV or Parquet",
     ".ndjson": "JSON lines are not supported yet: export them as CSV or Parquet",
@@ -182,9 +189,33 @@ DATA_ERRORS = (
 )
 
 
+class Written:
+    """The values of a file as written, read a second time: the checks for dates, times with an offset and exact
+    amounts need them, whatever the file's format. `columns(names, **options)` gives the table with those columns as
+    text (the others as read); `everything(header)` gives every column as text. For a CSV file both read the file
+    again (`of_csv`); for a sheet they come from its cells."""
+
+    def __init__(self, columns: Callable[..., pa.Table], everything: Callable[..., pa.Table]):
+        self.columns, self.everything = columns, everything
+
+    @classmethod
+    def of_csv(cls, utf8: Path, text: frozenset[str] = frozenset()) -> Written:
+        """`text`: the columns that are text whatever they look like (a sheet's codes): read as text every time."""
+        return cls(
+            lambda names, **options: _duck_csv(
+                utf8, sample_size=-1, dtype=dict.fromkeys([*names, *text], "VARCHAR"), **options
+            ),
+            lambda header: _duck_csv(utf8, sample_size=-1, all_varchar=True, header=header),
+        )
+
+
 def _duck_csv(path: Path, **options) -> pa.Table:
     """Read a CSV with a connection of its own: DuckDB's module-level functions share one default connection, and
-    two reads at the same time (two requests of the web UI) would fail with "connection is busy"."""
+    two reads at the same time (two requests of the web UI) would fail with "connection is busy".
+
+    No line is a comment: the sniffer may take `#` for a comment sign when many lines start with it, and then drops
+    each of those lines without a word. Shopify's order names (`#1001`) start every row of an orders export."""
+    options.setdefault("comment", "")
     con = duckdb.connect()
     try:
         return con.read_csv(str(path), **options).to_arrow_table()
@@ -255,26 +286,89 @@ def read_csv_notes(
     """The CSV as an Arrow table, and notes on what was changed to make it importable. Raises NeedsAnswer when the
     file cannot be read without a guess (see `Decisions`)."""
     decisions = decisions or Decisions()
-    notes: list[str] = []
     try:
         text = _decode(path.read_bytes() if _raw is None else _raw)
     except OSError as e:
         raise ReadError(f"cannot read file: {e}") from e
     if not text.strip():
         raise ReadError("the file is empty")
+    return read_text_notes(text, path, decisions)
+
+
+@dataclass
+class SheetFacts:
+    """What a sheet knows that its text does not. Its title rows are already left out (`header`: whether the
+    text's first row is the header for certain), and it counts rows, not lines (a cell can hold a line break).
+
+    text_columns: columns to read as text whatever they look like (a code shown as `00042`, a duration shown as
+    `27:30`), by position. rows: the sheet row of each record of the text, in order (empty rows are not records).
+    hidden: the sheet rows Excel hides (by a filter). render: the text without some sheet rows."""
+
+    text_columns: set[int] = dc_field(default_factory=set)
+    rows: list[int] = dc_field(default_factory=list)
+    hidden: set[int] = dc_field(default_factory=set)
+    render: Callable[[set[int]], str] | None = None
+    header: bool = False
+
+
+def _lines(text: str) -> list[str]:
+    """The lines of a CSV text, split only where a CSV line ends (`\n`, `\r\n`, `\r`), not at the other breaks
+    `str.splitlines` knows (U+2028, a form feed), which can be inside a value."""
+    return list(io.StringIO(text, newline=""))
+
+
+def _records(lines: list[str]) -> list[tuple[int, int]] | None:
+    """(first line, line after the last) of each record of a CSV text, empty lines left out as DuckDB leaves them
+    out: a quoted value can hold line breaks, so rows are counted, not lines. None when it cannot be parsed."""
+    out, start = [], 0
+    reader = csv.reader(lines)
+    try:
+        for row in reader:
+            if row:
+                out.append((start, reader.line_num))
+            start = reader.line_num
+    except csv.Error:
+        return None
+    return out
+
+
+def read_text_notes(
+    text: str, path: Path, decisions: Decisions, sheet: SheetFacts | None = None
+) -> tuple[pa.Table, list[str]]:
+    """The checks of `read_csv_notes` on CSV text: a CSV file's, or a sheet's cells written as text (`xlsx_read`).
+    `path` names the file in notes and finds the other files of its export."""
+    notes: list[str] = []
+    is_sheet = sheet is not None
+    sheet = sheet or SheetFacts()
     with tempfile.TemporaryDirectory() as tmp:
         utf8 = Path(tmp) / "data.csv"  # DuckDB reads UTF-8 only without extensions; transcode once
+        options: dict = {}
+
+        wide: set[str] = set()  # columns of numbers no Arrow number holds (more than 38 digits)
 
         def parse(content: str) -> pa.Table:
             utf8.write_text(content, encoding="utf-8", newline="")
-            return _duck_csv(utf8, sample_size=-1, ignore_errors=False)
+            t = _duck_csv(utf8, sample_size=-1, ignore_errors=False, **options)
+            odd = {i for i, f in enumerate(t.schema) if isinstance(f.type, pa.BaseExtensionType)}  # DuckDB's bignum
+            wide.update(t.schema.names[i] for i in odd)
+            as_text = sheet.text_columns | odd
+            if not as_text:
+                return t
+            generated = t.schema.names == [f"column{i}" for i in range(t.num_columns)]
+            texts = _duck_csv(utf8, sample_size=-1, all_varchar=True, header=not generated)
+            if texts.num_rows != t.num_rows:
+                raise ReadError("the text columns could not be read as text: import it again")
+            for i in sorted(as_text):
+                if i < t.num_columns:
+                    t = t.set_column(i, pa.field(t.schema.names[i], pa.string()), texts.column(i))
+            return t
 
-        text, header = _title_lines(text, notes, decisions)
+        if is_sheet:  # its title rows were found on its cells (`xlsx_read`)
+            header = sheet.header
+        else:
+            text, header = _title_lines(text, notes, decisions)
         if header:  # the header row was found below title lines: it is the header, whatever the sniffer thinks
-
-            def parse(content: str) -> pa.Table:
-                utf8.write_text(content, encoding="utf-8", newline="")
-                return _duck_csv(utf8, sample_size=-1, ignore_errors=False, header=True)
+            options["header"] = True
 
         try:
             table = parse(text)
@@ -300,16 +394,61 @@ def read_csv_notes(
                 table = parse(re.sub(r"\r{2,}\n", "\r\n", text))
             except duckdb.Error:
                 raise ReadError(f"not a readable CSV: {msg}") from e
-        table = _total_row(table, text, parse, notes, decisions)
-        table, moments = _offset_times(table, utf8, bool(header), notes, decisions)
-        table = _settle_dates(table, utf8, path, notes, decisions)
+
+        def without_last() -> pa.Table | None:
+            """The file read again without its last line (None when that cannot be done)."""
+            lines = text.rstrip("\r\n").rsplit("\n", 1)
+            if len(lines) != 2:
+                return None
+            try:
+                return parse(lines[0] + "\n")
+            except duckdb.Error:
+                return None
+
+        generated = table.schema.names == [f"column{i}" for i in range(table.num_columns)]
+        lines = [] if is_sheet else _lines(text)  # a sheet knows its rows (`SheetFacts.rows`)
+        skip = 0 if generated and not header else 1  # the header record
+        records = None if is_sheet else _records(lines)
+        if records is not None:
+            records = records[skip:]
+            if len(records) != table.num_rows:
+                records = None  # the rows cannot be told apart in the text
+        sheet_rows = sheet.rows[skip:] if len(sheet.rows) - skip == table.num_rows else None
+
+        def without(rows: list[int]) -> pa.Table | None:
+            """The file read again without these rows (None when that cannot be done)."""
+            if sheet_rows is not None and sheet.render is not None:
+                content = sheet.render({sheet_rows[r] for r in rows})
+            elif records is not None:
+                gone = {i for r in rows for i in range(*records[r])}
+                content = "".join(line for i, line in enumerate(lines) if i not in gone)
+            else:
+                return None
+            try:
+                return parse(content)
+            except duckdb.Error:
+                return None
+
+        hidden = [r in sheet.hidden for r in sheet_rows] if sheet_rows is not None and sheet.hidden else None
+        for c in sorted(wide):
+            notes.append(f"column {c}: numbers of more than 38 digits, which no number type holds: kept as text")
+        rows_read = table.num_rows
+        table, removed = _subtotal_rows(table, hidden, without, notes, decisions)
+        if removed or is_sheet:  # the Total row is read again without the subtotal rows as well
+            without_last = lambda: without([*removed, rows_read - 1])  # noqa: E731
+        last_line = text.rstrip("\r\n").rsplit("\n", 1)[-1].strip()
+        table = _total_row(table, last_line, without_last, notes, decisions)
+        forced = {table.schema.names[i] for i in sheet.text_columns if i < table.num_columns} | wide
+        written = Written.of_csv(utf8, frozenset(forced))
+        table, moments = _offset_times(table, written, bool(header), notes, decisions)
+        table = _settle_dates(table, written, path, notes, decisions)
         numeric = [f.name for f in table.schema if pa.types.is_floating(f.type) or pa.types.is_integer(f.type)]
         texts, reread = None, ""
         if numeric or any(pa.types.is_string(f.type) for f in table.schema):
             # the values as written, read with the header the table was read with (DuckDB names the columns of a
             # file without one column0, column1, ...), so both reads have the same rows
             has_header = bool(header) or table.schema.names != [f"column{i}" for i in range(table.num_columns)]
-            texts = _duck_csv(utf8, sample_size=-1, all_varchar=True, header=has_header)
+            texts = written.everything(header=has_header)
             if texts.num_rows != table.num_rows or texts.schema.names != table.schema.names:
                 reread = (
                     f"the file read as text gave {texts.num_rows} rows and {texts.num_columns} columns instead of "
@@ -322,6 +461,7 @@ def read_csv_notes(
         # The sniffer gave up (for example rows with different numbers of fields) and read each line as one value.
         raise ReadError("could not detect the delimiter; check that every row has the same number of fields")
     table = _drop_empty_generated_columns(table)
+    table = _whole_doubles(table, texts, notes)
     exact: dict[str, list] = {}
     table = _numbers(table, path, notes, decisions, exact)
     table = _decimals(table, texts, exact, path, notes, decisions, reread)
@@ -367,7 +507,7 @@ def _one_zone(offsets: set[timedelta]) -> bool:
 
 
 def _offset_times(
-    table: pa.Table, utf8: Path, header: bool, notes: list[str], decisions: Decisions
+    table: pa.Table, written: Written, header: bool, notes: list[str], decisions: Decisions
 ) -> tuple[pa.Table, dict[str, pa.Array]]:
     """Times with a UTC offset (`2026-10-01T23:30:00-04:00`, Shopify's `2026-08-31 21:15:53 -0400`). The moment must
     never change silently and the shop's own day must stay visible, so such a column keeps the clock as written in
@@ -383,7 +523,7 @@ def _offset_times(
     raw = None
     if zoned:
         options = {"header": True} if header else {}
-        raw = _duck_csv(utf8, sample_size=-1, dtype=dict.fromkeys(zoned, "VARCHAR"), **options)
+        raw = written.columns(zoned, **options)
         if raw.num_rows != table.num_rows:
             raw = None
     moments: dict[str, pa.Array] = {}
@@ -516,7 +656,7 @@ def _title_lines(text: str, notes: list[str], decisions) -> tuple[str, bool]:
     note. When the rows below are text only, so that the first line could be the header as well, the file asks.
     A file whose first line is its header is read as before. Returns the text from the header on, and whether a
     header was found this way."""
-    lines = text.splitlines(keepends=True)[:LOOK_LINES]
+    lines = _lines(text)[:LOOK_LINES]
     if len(lines) < 3 or any('"' in line and line.count('"') % 2 for line in lines):  # a value over several lines
         return text, False
     best = None
@@ -530,7 +670,39 @@ def _title_lines(text: str, notes: list[str], decisions) -> tuple[str, bool]:
             best = sep, width, rows
     if best is None:
         return text, False
-    sep, width, rows = best
+    _, width, rows = best
+    top = _header_row(rows, width, [line.rstrip("\r\n") for line in lines], notes, decisions)
+    if not top:
+        return text, False
+    return "".join(_lines(text)[top:]), True
+
+
+def grid_header(rows: list[list[str]], notes: list[str], decisions, first: int, word: str = "row") -> int:
+    """`_title_lines` on a grid of cells as written (a sheet's first rows): the index of the header row below title
+    rows, or 0. A cell's line break is part of its value, never a new row."""
+    rows = [r if any(c.strip() for c in r) else [] for r in rows[:LOOK_LINES]]
+    if len(rows) < 3:
+        return 0
+    widths = [sum(1 for _ in r) for r in rows if r]
+    width = max(set(widths), key=widths.count) if widths else 0
+    if width < 2 or widths.count(width) * 5 < len(widths) * 4:
+        return 0
+    shown = [", ".join(" ".join(c.split()) for c in r) for r in rows]
+    return _header_row(rows, width, shown, notes, decisions, first, word)
+
+
+def _header_row(
+    rows: list[list[str]],
+    width: int,
+    shown_lines: list[str],
+    notes: list[str],
+    decisions,
+    first: int = 1,
+    word: str = "line",
+) -> int:
+    """The core of `_title_lines`, on rows of cells as written (a CSV file's lines, or a sheet's rows): the index of
+    the header row below title lines, or 0 when the first row is the header. `shown_lines` are the rows as written,
+    for the question."""
 
     def filled(r: list[str]) -> int:
         return sum(1 for c in r if c.strip())
@@ -539,14 +711,14 @@ def _title_lines(text: str, notes: list[str], decisions) -> tuple[str, bool]:
     while top < len(rows) and (filled(rows[top]) <= 1 or filled(rows[top]) * 4 <= width):
         top += 1
     if top == 0 or top >= len(rows) - 1 or not any(filled(r) for r in rows[:top]):
-        return text, False  # no title line (only empty lines are left to the reader, as before)
+        return 0  # no title line (only empty lines are left to the reader, as before)
     head = rows[top]
     names = [c.strip() for c in head]
     if len(head) != width or not all(names) or len(set(names)) != len(names) or any(_typed(n) for n in names):
-        return text, False
+        return 0
     below = [r for r in rows[top + 1 :] if filled(r)]
     if not below or any(len(r) != width for r in below):
-        return text, False
+        return 0
     data = below[:-1] if TOTAL_LABEL.match(next((c.strip() for c in below[-1] if c.strip()), "")) else below
     proof = [
         names[i]
@@ -559,30 +731,31 @@ def _title_lines(text: str, notes: list[str], decisions) -> tuple[str, bool]:
         answer = decisions.answers.get(("header", ""))
         if answer is None:
             if not decisions.ask:
-                return text, False
+                return 0
             raise NeedsAnswer(
                 {
                     "kind": "header",
                     "column": None,
-                    "text": f"The file starts with {top} lines that look like a title ({shown}), then a row that "
-                    f"could be the header (line {top + 1}: {', '.join(names[:6])}). The rows below are text only, so "
+                    "text": f"The {'sheet' if word == 'row' else 'file'} starts with {top} {word}s that look like a "
+                    f"title ({shown}), then a row that could be the header ({word} {top + first}: "
+                    f"{', '.join(names[:6])}). The rows below are text only, so "
                     "nothing shows which row is the header. Which is it?",
-                    "examples": [line.rstrip("\r\n") for line in lines[: top + 2]],
+                    "examples": shown_lines[: top + 2],
                     "choices": [
-                        {"id": "below", "label": f"line {top + 1} is the header: leave out the lines above it"},
-                        {"id": "first", "label": "line 1 is the header: read the file as it is"},
+                        {"id": "below", "label": f"{word} {top + first} is the header: leave out the {word}s above it"},
+                        {"id": "first", "label": f"{word} {first} is the header: read the file as it is"},
                     ],
                     "recommended": None,
                     "why": "the rows below have no numbers or dates that a header never has",
                 }
             )
         if answer != "below":
-            return text, False
+            return 0
         why = "as you answered"
     else:
         why = f"the rows below it fit its {width} columns and hold numbers or dates in {', '.join(proof[:3])}"
-    notes.append(f"the header is line {top + 1} ({why}); the {top} lines above it were left out: {shown}")
-    return "".join(text.splitlines(keepends=True)[top:]), True
+    notes.append(f"the header is {word} {top + first} ({why}); the {top} {word}s above it were left out: {shown}")
+    return top
 
 
 # ------------------------------------------------------------------ a Total row at the end of a report
@@ -635,10 +808,13 @@ def _total_check(table: pa.Table) -> tuple[str, str, list[str]] | None:
     return label, "match", seen
 
 
-def _total_row(table: pa.Table, text: str, parse: Callable[[str], pa.Table], notes: list[str], decisions) -> pa.Table:
+def _total_row(
+    table: pa.Table, last_line: str, without_last: Callable[[], pa.Table | None], notes: list[str], decisions
+) -> pa.Table:
     """A report's last row labelled `Total` is not data. It is left out when its numbers equal the sums of the rows
     above (and a note says so); when they do not, or cannot be checked, the file asks. The file is read again
-    without the row, so a column the label made text (a date column) gets its type."""
+    without the row (`without_last`), so a column the label made text (a date column) gets its type. `last_line`
+    is the row as written, shown in the question."""
     found = _total_check(table)
     if found is None:
         return table
@@ -655,7 +831,6 @@ def _total_row(table: pa.Table, text: str, parse: Callable[[str], pa.Table], not
         if answer != "drop":
             if not decisions.ask:
                 return table
-            line = text.rstrip("\r\n").rsplit("\n", 1)[-1].strip()
             raise NeedsAnswer(
                 {
                     "kind": "total_row",
@@ -667,7 +842,7 @@ def _total_row(table: pa.Table, text: str, parse: Callable[[str], pa.Table], not
                         else f"it cannot be checked ({what[0]})"
                     )
                     + ". Is it a total to leave out, or a row of data?",
-                    "examples": [line],
+                    "examples": [last_line],
                     "choices": [
                         {"id": "drop", "label": "a total: leave it out"},
                         {"id": "keep", "label": "data: keep it"},
@@ -677,17 +852,165 @@ def _total_row(table: pa.Table, text: str, parse: Callable[[str], pa.Table], not
                 }
             )
         why = "as you answered"
-    lines = text.rstrip("\r\n").rsplit("\n", 1)
-    shorter = None
-    if len(lines) == 2:
-        try:
-            shorter = parse(lines[0] + "\n")
-        except duckdb.Error:
-            shorter = None
+    shorter = without_last()
     if shorter is None or shorter.num_rows != table.num_rows - 1 or shorter.schema.names != table.schema.names:
         shorter = table.slice(0, table.num_rows - 1)  # the row spans lines: leave it out of what was read
     notes.append(f"the last row, labelled {word}, was left out: it is a total, not data; {why}")
     return shorter
+
+
+# ------------------------------------------------------------------ subtotal rows between groups
+
+# `Subtotal East`, `Total for March`, `East total`: a row that adds up the group of rows above it. A plain `Total`
+# is the report's last row (`_total_row`).
+SUBTOTAL_LABEL = re.compile(
+    r"^(sub-?\s?totals?\b.*|totals?\s+(for|of|in)\s+\S.*|totals?\s+[^\d\s:].*|.*\S\s+(sub-?\s?)?totals?:?)$",
+    re.IGNORECASE,
+)
+SUM_SLACK = decimal.Decimal("1e-12")  # what adding doubles can differ by, relative; an amount differs by 0.0001 or more
+
+
+def _same_sum(got: decimal.Decimal, total: decimal.Decimal) -> bool:
+    return abs(got - total) <= max(abs(total), decimal.Decimal(1)) * SUM_SLACK
+
+
+def _subtotal_rows(
+    table: pa.Table,
+    hidden: list[bool] | None,
+    without: Callable[[list[int]], pa.Table | None],
+    notes: list[str],
+    decisions,
+) -> tuple[pa.Table, list[int]]:
+    """Rows labelled as subtotals between groups (`Subtotal East`, `Total for March`) are not data. They are left out
+    when each one's numbers equal the sums of its group (the rows since the previous subtotal), or, for a sheet,
+    the sums of the group's rows that are shown (Excel's SUBTOTAL leaves out rows hidden by a filter); a note says
+    so. When one does not, or cannot be checked, the file asks. A row with text other than its label is data.
+    Returns the table and the positions of the rows left out (`without` reads the file again without them, so a
+    column the labels made text gets its type)."""
+    if table.num_rows < 3:
+        return table, []
+    labels = [f.name for f in table.schema if pa.types.is_string(f.type) or pa.types.is_large_string(f.type)]
+    maybe: set[int] = set()
+    for c in labels:
+        hit = pc.fill_null(pc.match_substring_regex(table.column(c), "(?i)total"), False)
+        maybe.update(pc.indices_nonzero(hit).to_pylist())
+    found: list[tuple[int, str, dict]] = []  # (row, label column, {column: number})
+    for r in sorted(maybe):
+        row = table.slice(r, 1).to_pylist()[0]
+        filled = [(c, v) for c, v in row.items() if v is not None and v != ""]
+        if not filled or not isinstance(filled[0][1], str):
+            continue
+        label = filled[0][1].strip()
+        if not SUBTOTAL_LABEL.match(label) or TOTAL_LABEL.match(label):
+            continue
+        cells = {c: _number(v) for c, v in filled[1:]}
+        if not cells or any(n is None for n in cells.values()):
+            continue  # no numbers, or other text: data
+        found.append((r, filled[0][0], cells))
+    if not found:
+        return table, []
+    columns = {c for _, _, cells in found for c in cells}
+    values = {c: table.column(c).to_pylist() for c in columns}
+    proofs, doubts, shown_only = [], [], 0
+    start = 0
+    for r, label_col, cells in found:
+        group = range(start, r)
+        start = r + 1
+        word = table.column(label_col)[r].as_py().strip()
+        if not group:
+            doubts.append(f"{word} has no rows above it")
+            continue
+
+        got = _group_sums(values, cells, group)
+        if got is None:
+            doubts.append(f"the rows above {word} hold values that are not numbers")
+        elif all(_same_sum(got[c], t) for c, t in cells.items()):
+            proofs.append(f"{word}: " + ", ".join(f"{c} {values[c][r]}" for c in list(cells)[:2]))
+        elif hidden is not None and any(hidden[i] for i in group):
+            seen = _group_sums(values, cells, [i for i in group if not hidden[i]])
+            if seen is not None and all(_same_sum(seen[c], t) for c, t in cells.items()):
+                proofs.append(f"{word}: " + ", ".join(f"{c} {values[c][r]}" for c in list(cells)[:2]))
+                shown_only += 1
+            else:
+                c = next(iter(cells))
+                doubts.append(f"{word}: {c} {values[c][r]} in the row, {got[c]} in the rows of its group")
+        else:
+            c = next(c for c, t in cells.items() if not _same_sum(got[c], t))
+            doubts.append(f"{word}: {c} {values[c][r]} in the row, {got[c]} in the rows of its group")
+    rows = [r for r, _, _ in found]
+    words = [table.column(lc)[r].as_py().strip() for r, lc, _ in found]
+    shown = ", ".join(words[:3]) + (f" and {len(words) - 3} more" if len(words) > 3 else "")
+    if doubts:
+        label_col = found[0][1]
+        answer = decisions.answers.get(("subtotal_rows", label_col))
+        if answer == "keep":
+            notes.append(
+                f"{_subtotals(len(rows))} ({shown}) {'was' if len(rows) == 1 else 'were'} kept as data, as you answered"
+            )
+            return table, []
+        if answer != "drop":
+            if not decisions.ask:
+                return table, []
+            raise NeedsAnswer(
+                {
+                    "kind": "subtotal_rows",
+                    "column": label_col,
+                    "text": (
+                        f"{_rows(len(rows))} between the others "
+                        + ("is labelled as a subtotal" if len(rows) == 1 else "are labelled as subtotals")
+                        + f" ({shown}), but {doubts[0]}. "
+                        + (
+                            "Is it a subtotal to leave out, or a row of data?"
+                            if len(rows) == 1
+                            else "Are they subtotals to leave out, or rows of data?"
+                        )
+                    ),
+                    "examples": words[:5],
+                    "choices": [
+                        {"id": "drop", "label": "subtotals: leave them out"},
+                        {"id": "keep", "label": "data: keep them"},
+                    ],
+                    "recommended": None,
+                    "why": "a row is only left out without asking when its numbers prove it is a subtotal; "
+                    "nothing here shows which it is",
+                }
+            )
+        why = "as you answered"
+    else:
+        why = "each one's numbers equal the sums of the rows of its group above it (" + "; ".join(proofs[:2]) + ")"
+        if shown_only:
+            why += (
+                f"; {shown_only} of them add up only the rows shown in Excel, as Excel's SUBTOTAL does when rows are "
+                "hidden by a filter"
+            )
+    shorter = without(rows)
+    if shorter is None or shorter.num_rows != table.num_rows - len(rows) or shorter.schema.names != table.schema.names:
+        keep = [i for i in range(table.num_rows) if i not in set(rows)]
+        shorter = table.take(pa.array(keep, pa.int64()))
+    notes.append(
+        f"{_subtotals(len(rows))} ({shown}) {'was' if len(rows) == 1 else 'were'} left out: "
+        f"{'it is' if len(rows) == 1 else 'they are'} not data; {why}"
+    )
+    return shorter, rows
+
+
+def _group_sums(values: dict, cells: dict, rows) -> dict | None:
+    """{column: the sum of these rows} for the columns of `cells`; None when a value is not a number."""
+    out = {}
+    for c in cells:
+        nums = [_number(values[c][i]) if values[c][i] not in (None, "") else decimal.Decimal(0) for i in rows]
+        if any(n is None for n in nums):
+            return None
+        out[c] = sum(nums, decimal.Decimal(0))
+    return out
+
+
+def _subtotals(n: int) -> str:
+    return "1 row labelled as a subtotal" if n == 1 else f"{n} rows labelled as subtotals"
+
+
+def _rows(n: int) -> str:
+    return "1 row" if n == 1 else f"{n} rows"
 
 
 # ------------------------------------------------------------------ dates: day first or month first
@@ -755,7 +1078,7 @@ def _span_days(values: list[str], order: str) -> int | None:
     return (max(days) - min(days)).days
 
 
-def _slash_columns(table: pa.Table, utf8: Path) -> tuple[dict, set[str], pa.Table]:
+def _slash_columns(table: pa.Table, written: Written) -> tuple[dict, set[str], pa.Table]:
     """The day/month date columns of a file: {column: (order, proof, separator, values)} (see `_date_order`),
     which of them DuckDB typed as dates, and the file with those columns read as text. A text column whose every
     value is such a date is included: DuckDB uses one date format per file, so a month-first column next to a
@@ -766,7 +1089,7 @@ def _slash_columns(table: pa.Table, utf8: Path) -> tuple[dict, set[str], pa.Tabl
     text = [f.name for f in table.schema if pa.types.is_string(f.type) or pa.types.is_large_string(f.type)]
     if not typed and not text:
         return {}, set(), table
-    raw = _duck_csv(utf8, sample_size=-1, dtype=dict.fromkeys(typed, "VARCHAR")) if typed else table
+    raw = written.columns(sorted(typed)) if typed else table
     found = {}
     for c in [f.name for f in table.schema if f.name in typed or f.name in text]:
         values = [v for v in raw.column(c).to_pylist() if v not in (None, "")]
@@ -789,7 +1112,7 @@ def raw_date_columns(path: Path) -> dict[str, tuple[str | None, str | None, str 
         utf8 = Path(tmp) / "data.csv"
         utf8.write_text(text, encoding="utf-8", newline="")
         try:
-            found, _, _ = _slash_columns(_duck_csv(utf8, sample_size=-1), utf8)
+            found, _, _ = _slash_columns(_duck_csv(utf8, sample_size=-1), Written.of_csv(utf8))
         except duckdb.Error:
             return {}
     return {c: f[:3] for c, f in found.items()}
@@ -832,14 +1155,14 @@ def _date_question(column: str, values: list[str], sep: str, conflict: list[tupl
     }
 
 
-def _settle_dates(table: pa.Table, utf8: Path, path: Path, notes: list[str], decisions: Decisions) -> pa.Table:
+def _settle_dates(table: pa.Table, written: Written, path: Path, notes: list[str], decisions: Decisions) -> pa.Table:
     """DuckDB picks day first or month first for a column like `08/01/2026` even when every value can be read both
     ways. Such a column is read the way something proves: the user's earlier answer, the other files of the same
     export, or another date column of this file. Without proof, or when the proofs disagree, it asks (NeedsAnswer).
     A column whose own values prove the order (a day over 12) is always read that way, whatever other columns, other
     files or an earlier answer say; only an export answered `text` keeps it as text. `decisions.used` records, per
     column, the order used and what it was based on."""
-    every, typed, raw = _slash_columns(table, utf8)
+    every, typed, raw = _slash_columns(table, written)
     if not typed:
         return table
     found = {c: every[c] for c in typed}
@@ -1220,6 +1543,35 @@ def raw_fractions(path: Path) -> dict[str, int]:
             out[f.name] = max(_fraction_digits(n) for n in numbers)
     _fractions_cache[key] = out
     return out
+
+
+WHOLE = re.compile(r"^[+-]?\d+$")
+
+
+def _whole_doubles(table: pa.Table, texts: pa.Table | None, notes: list[str]) -> pa.Table:
+    """A column of whole numbers larger than a 64-bit integer holds. DuckDB 2 reads it as a 128-bit integer
+    (38 digits) or as a number type of its own beyond that (`parse` keeps those as text). DuckDB 1.5, which
+    Python 3.10 gets, reads it as a double and loses digits, without a word. Such a column is read again from its
+    values as written, so every version gives the same: decimal(38,0), or text beyond 38 digits."""
+    if texts is None:
+        return table
+    for f in table.schema:
+        if not pa.types.is_floating(f.type) or f.name not in texts.schema.names:
+            continue
+        written = [v.strip() if v is not None else None for v in texts.column(f.name).to_pylist()]
+        filled = [v for v in written if v]
+        if not filled or not all(WHOLE.match(v) for v in filled):
+            continue
+        at = table.schema.get_field_index(f.name)
+        if any(len(v.lstrip("+-")) > 38 for v in filled):
+            notes.append(f"column {f.name}: numbers of more than 38 digits, which no number type holds: kept as text")
+            table = table.set_column(at, pa.field(f.name, pa.string()), pa.array(written, pa.string()))
+        else:
+            numbers = [decimal.Decimal(v) if v else None for v in written]
+            table = table.set_column(
+                at, pa.field(f.name, pa.decimal128(38, 0)), pa.array(numbers, pa.decimal128(38, 0))
+            )
+    return table
 
 
 def _decimals(

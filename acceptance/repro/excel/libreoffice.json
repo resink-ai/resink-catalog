@@ -1,0 +1,14 @@
+{
+ "orders_2026-10_libreoffice.xlsx": {
+  "made_from": "orders_2026-10.xlsx",
+  "made_from_sha256": "abaf6e3ebefe26b6b554e20f23c13a590ff23707213b3b080e25b5762c32e2f9",
+  "made_with": "LibreOffice 24.2.7.2",
+  "sha256": "37d94e7cae4b7c0d456402b825f86f1694ac6fd23ebb02351b58a4e4e144176b"
+ },
+ "sales_2026_libreoffice.xlsx": {
+  "made_from": "sales_2026.xlsx",
+  "made_from_sha256": "410c148573c4841063a128084686f99177ff7d5a51f6445cdf600746a53b60cf",
+  "made_with": "LibreOffice 24.2.7.2",
+  "sha256": "2db67a5efeade18f8e332787edc5c74b54110f27fb1410847cc32561be2ed375"
+ }
+}
