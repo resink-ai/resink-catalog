@@ -23,8 +23,9 @@ build is published: CI keeps them 3 days as workflow artifacts, for testing.
 
 ## How it works
 
-1. The app starts the engine: `<engine> serve --port 0 --no-browser --exit-with-parent`, with its stdin a pipe that
-   the app holds open.
+1. The app starts the engine first: `<engine> serve --port 0 --no-browser --exit-with-parent`, with its stdin a pipe
+   that the app holds open. Then it opens a plain start window ("Starting the catalog…"), so the webview's set-up
+   and the engine's start (about 1.5 s) overlap.
 2. The engine prints `resink-catalog <version> listening on http://127.0.0.1:<port>/#token=<token>` as its first line.
    The app reads the port and the access token from it and never writes that line anywhere.
 3. When `/healthz` answers, the app opens the UI window on `http://127.0.0.1:<port>/`. The URL has no token: the
@@ -37,6 +38,11 @@ build is published: CI keeps them 3 days as workflow artifacts, for testing.
    other calls on the same handle and the server never finished starting.
 
 Other things the app does:
+
+- **A plain error page.** When the engine cannot start, or stops while the app is open, the window shows a plain
+  message ("The catalog engine stopped unexpectedly. Your data is safe on disk."), a **Restart engine** button, and
+  the engine's own output (a traceback, say) and the log folder behind **Details**. When the engine says why it
+  stopped (`error: the catalog is being restored; ...`), that sentence is the message.
 
 - **Single instance.** Opening the app a second time focuses the first window; there is only ever one engine.
 - **The same catalog as the command line.** The app uses the default catalog folder (`~/.resink-catalog`, or

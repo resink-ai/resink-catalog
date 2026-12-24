@@ -373,6 +373,7 @@ class App:
         self.engine_pid = None
         self.port = None
         self.version = None
+        self.spawned_s = self.window_s = None
 
     def wait_ready(self, timeout: float = 90) -> float | None:
         hit = wait_log(self.t_ms, r"ui page loaded|error shown", timeout)
@@ -385,6 +386,10 @@ class App:
         pt = log_since(self.t_ms, r"engine listening on port (\d+)")
         if pt:
             self.port = int(re.search(r"port (\d+)", pt[1]).group(1))
+        w = log_since(self.t_ms, r"start window created")
+        if sp and w:  # both in unix ms: how long after launch each happened
+            self.spawned_s = (sp[0] - self.t_ms) / 1000
+            self.window_s = (w[0] - self.t_ms) / 1000
         if not hit or "error shown" in hit[1]:
             return None
         self.ready = (hit[0] - self.t_ms) / 1000
@@ -621,10 +626,17 @@ def check_start_times():
     app.wait_ready()
     import_via_api(app)
     app.quit()
+    order = []
     for i in range(ARGS.runs):
         app = App(home, f"later-{i}")
         later.append(app.wait_ready())
+        order.append((app.spawned_s, app.window_s))
         app.quit()
+    record(
+        "engine starts before the window",
+        all(a is not None and b is not None and a <= b for a, b in order),
+        "engine spawned / start window created, seconds after launch: " + ", ".join(f"{a} / {b}" for a, b in order),
+    )
     ok = all(x is not None for x in first + later)
     med = lambda xs: round(statistics.median([x for x in xs if x is not None]), 2) if any(xs) else None  # noqa: E731
     record(
@@ -803,6 +815,98 @@ def check_ui_webdriver():
     record(
         "data imported in the UI is there (read through MCP)", c == {"orders": "1000", "events": "5000"}, json.dumps(c)
     )
+
+
+def check_restart_webdriver():
+    """Linux only (WebDriver): the engine dies while the app is open; the window shows the plain error page with the
+    engine's output behind Details; "Restart engine" brings the UI back with a new engine, on the same catalog."""
+    from selenium import webdriver
+    from selenium.webdriver.common.by import By
+    from selenium.webdriver.common.options import ArgOptions
+    from selenium.webdriver.support import expected_conditions as EC
+    from selenium.webdriver.support.ui import WebDriverWait
+
+    name = "engine dies while the app is open: plain error page, Details, Restart engine"
+    home = fresh_home("restart")
+    env = dict(os.environ, RESINK_CATALOG_HOME=str(home))
+    drv = subprocess.Popen(
+        [ARGS.tauri_driver, "--port", "4444"],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=open(Path(ARGS.scratch) / "tauri-driver-restart.log", "w"),
+    )
+    time.sleep(1.5)
+    opts = ArgOptions()
+    opts.set_capability("browserName", "wry")
+    opts.set_capability("tauri:options", {"application": ARGS.app_cmd[0]})
+    d = None
+    steps = []
+    try:
+        t0 = time.time() * 1000
+        d = webdriver.Remote(command_executor="http://127.0.0.1:4444", options=opts)
+        loaded = wait_log(t0, r"ui page loaded", 90)
+        sp = log_since(t0, r"engine spawned pid (\d+)")
+        assert loaded and sp, "the UI did not load"
+        pid = int(re.search(r"pid (\d+)", sp[1]).group(1))
+        t1 = time.time() * 1000
+        os.kill(pid, signal.SIGKILL)
+        assert wait_log(t1, r"error shown", 15), "no error shown"
+
+        def on_start_page():
+            for h in d.window_handles:
+                d.switch_to.window(h)
+                if not d.current_url.startswith("http://127.0.0.1:"):
+                    els = d.find_elements(By.ID, "restart")
+                    if els and els[0].is_displayed():
+                        return True
+            return False
+
+        WebDriverWait(d, 20, ignored_exceptions=(Exception,)).until(lambda _: on_start_page())
+        msg = d.find_element(By.ID, "message").text
+        steps.append(f"message {msg!r}")
+        d.find_element(By.TAG_NAME, "summary").click()
+        detail = d.find_element(By.ID, "detail").text
+        steps.append(f"Details opened: {detail.splitlines()[0][:80]!r}")
+        f = Path(ARGS.out) / "screens" / "engine-died-error-page.png"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        d.save_screenshot(str(f))
+        t2 = time.time() * 1000
+        d.find_element(By.ID, "restart").click()
+        again = wait_log(t2, r"ui page loaded", 60)
+        sp2 = log_since(t2, r"engine spawned pid (\d+)")
+        steps.append(f"after Restart engine: new engine {sp2 and sp2[1]!r}, UI loaded {bool(again)}")
+        WebDriverWait(d, 30, ignored_exceptions=(Exception,)).until(
+            lambda _: any(
+                d.switch_to.window(h) or d.current_url.startswith("http://127.0.0.1:") for h in d.window_handles
+            )
+        )
+        w = WebDriverWait(d, 30)
+        w.until(
+            EC.visibility_of_element_located(
+                (By.XPATH, "//h1[normalize-space()='Home'] | //h2[normalize-space()='Home']")
+            )
+        )
+        steps.append("Home visible again")
+        ok = (
+            "stopped unexpectedly" in msg
+            and "exited" in detail
+            and bool(again)
+            and bool(sp2)
+            and int(re.search(r"pid (\d+)", sp2[1]).group(1)) != pid
+        )
+        record(name, ok, "; ".join(steps), screenshot=str(f))
+    except Exception as e:
+        record(name, False, "; ".join(steps) + f"; FAILED: {type(e).__name__}: {str(e)[:400]}")
+    finally:
+        if d:
+            try:
+                d.quit()
+            except Exception:
+                pass
+        drv.terminate()
+        drv.wait(timeout=10)
+        time.sleep(2)
+        kill_all()
 
 
 def check_ui_screens_plain():
@@ -1105,6 +1209,7 @@ def main():
         "engine": check_engine_alone,
         "parent": check_exit_with_parent,
         "ui": check_ui_webdriver if (IS_LINUX and ARGS.tauri_driver) else check_ui_screens_plain,
+        "restart": check_restart_webdriver if (IS_LINUX and ARGS.tauri_driver) else (lambda: None),
         "mcp": check_mcp,
         "times": check_start_times,
         "memory": check_idle_memory,

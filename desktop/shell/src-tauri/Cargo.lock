@@ -2481,6 +2481,7 @@ dependencies = [
 name = "resink-catalog-desktop"
 version = "0.0.0"
 dependencies = [
+ "serde",
  "tauri",
  "tauri-build",
  "tauri-plugin-single-instance",

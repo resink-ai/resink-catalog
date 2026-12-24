@@ -8,8 +8,15 @@
 <body>
   <main>
     <h1>Resink Catalog</h1>
-    <p id="status" role="status">Starting the catalog…</p>
-    <pre id="detail" hidden></pre>
+    <p id="starting" role="status">Starting the catalog…</p>
+    <section id="failed" hidden>
+      <p id="message" role="alert"></p>
+      <button id="restart" type="button">Restart engine</button>
+      <details>
+        <summary>Details</summary>
+        <pre id="detail"></pre>
+      </details>
+    </section>
   </main>
   <script src="start.js"></script>
 </body>
