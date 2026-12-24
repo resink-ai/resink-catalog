@@ -1,0 +1,10 @@
+:root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
+main { max-width: 44rem; margin: 18vh auto; padding: 0 1.5rem; }
+h1 { font-weight: 600; }
+#message { font-weight: 600; }
+button { font: inherit; padding: .45rem 1rem; border-radius: 6px; border: 1px solid rgba(127,127,127,.5); cursor: pointer; }
+button:disabled { cursor: default; opacity: .6; }
+details { margin-top: 1.5rem; }
+summary { cursor: pointer; }
+pre { white-space: pre-wrap; font-size: 13px; padding: 1rem; border-radius: 6px; background: rgba(127,127,127,.12);
+      max-height: 40vh; overflow: auto; }
