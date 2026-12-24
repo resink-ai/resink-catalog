@@ -388,3 +388,5 @@ button.link:hover:not(:disabled) { background: none; color: var(--accent-hover);
 .copyable .row { margin: 0 0 4px; }
 .copyable pre, .connect-claude pre { margin: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); overflow-x: auto; font-size: 12.5px; }
 .copyable pre code, .connect-claude pre code { background: none; border: 0; padding: 0; font-size: inherit; }
+.home-status { max-width: 40rem; font-size: 14px; padding: 12px 14px; margin: 0.5rem 0 1rem; }
+.home-status strong { font-size: 15px; }

@@ -40,11 +40,25 @@ test("Home shows the counts, recent work, and problems that link to where they a
   expect(within(screen.getByLabelText("Recent pushes")).getAllByRole("cell", { name: "chinook.tracks" })).toHaveLength(2); // the data set and its cloud name
 });
 
-test("Home with nothing to fix says so", async () => {
+test("Home with nothing to fix says so in one calm line, and shows no pushes to somebody who does not use the cloud", async () => {
   routes({ "GET /api/v1/overview": { ...overview, counts: { namespaces: 1, tables: 1, rows: 0, size_bytes: 0, sources: 0 }, problems: [], recent_imports: [], recent_pushes: [] } });
   render(<Home go={vi.fn()} />);
-  expect(await screen.findByText("All clear")).toBeInTheDocument();
+  expect(await screen.findByText("Everything is fine")).toBeInTheDocument();
+  expect(screen.queryByLabelText("Problems to act on")).not.toBeInTheDocument();
   expect(screen.getByText("No imports yet.")).toBeInTheDocument();
+  expect(screen.queryByLabelText("Recent pushes")).not.toBeInTheDocument();
+});
+
+test("Home shows what the last import of each data set noted, and Recent pushes once the person is signed in to the cloud", async () => {
+  localStorage.setItem("rc-import-notes", JSON.stringify({ "chinook.tracks": { at: "2026-12-03T10:00:00+00:00", notes: ["3 repeated rows left out"] } }));
+  routes({
+    "GET /api/v1/overview": { ...overview, problems: [], recent_pushes: [], recent_imports: [...overview.recent_imports, { ...overview.recent_imports[0], at: "2026-12-01T10:00:00+00:00" }] },
+    "GET /api/v1/cloud": { signed_in: true, login: { state: "idle" } },
+  });
+  render(<Home go={vi.fn()} />);
+  expect(await screen.findByRole("status")).toHaveTextContent(/Everything is fine.*Last import/);
+  expect(within(screen.getByLabelText("Recent imports")).getAllByText("3 repeated rows left out")).toHaveLength(1); // on the latest import only
+  expect(await screen.findByLabelText("Recent pushes")).toHaveTextContent("Nothing pushed yet.");
 });
 
 const profile = {
