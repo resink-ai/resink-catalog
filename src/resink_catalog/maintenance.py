@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .backup import referenced_files
 from .catalog import Catalog
-from .lock import CatalogInUse, CatalogLock
+from .lock import OPEN_ELSEWHERE, CatalogInUse, CatalogLock
 from .restore_journal import recover
 
 log = logging.getLogger(__name__)
@@ -55,8 +55,8 @@ def cleanup(home: Path | str, min_age_seconds: float = DEFAULT_MIN_AGE_SECONDS, 
         lock = CatalogLock(home, exclusive=True)
     except CatalogInUse:
         raise CleanupRefused(
-            f"the catalog at {home} is open in another process (a running `serve` or `mcp`, or an import); "
-            "stop it and run cleanup again"
+            f"the catalog at {home} {OPEN_ELSEWHERE}, so an import may be running. Close it (quit the app) "
+            "and run cleanup again"
         ) from None
     try:
         recover(home)
