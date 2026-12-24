@@ -38,7 +38,8 @@ test("Home and the sidebar show the same number, and Home lists the waiting file
   const side = screen.getByRole("complementary");
   expect(await within(side).findByRole("button", { name: /3 files need attention/ })).toBeInTheDocument();
   const problems = await screen.findByLabelText("Problems to act on");
-  expect(within(problems).getByRole("heading")).toHaveTextContent("3 files need attention");
+  expect(within(screen.getByRole("main")).getByRole("status")).toHaveTextContent("3 files need attention"); // Home's one line
+  expect(within(problems).getByRole("heading")).toHaveTextContent("What to do");
   const items = within(problems).getAllByRole("listitem").map((li) => li.textContent ?? "");
   expect(items[0]).toMatch(/Files waiting for your answer/); // waiting first
   expect(problems).not.toHaveTextContent("title dropped");

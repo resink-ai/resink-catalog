@@ -49,8 +49,9 @@ export function Home({ go }: { go: (to: string) => void }) {
     if (noted.has(table)) return null;
     noted.add(table);
     const n = importNotes(table);
-    return n ? n.notes.join(" · ") : <span className="muted">None</span>;
+    return n ? n.notes.join(" · ") : null;
   };
+  const anyNotes = ov.recent_imports.some((r) => importNotes(r.table)); // no column of empty cells
   if (c.tables === 0 && c.sources === 0 && todo.count === 0) return <Welcome go={go} />; // nothing yet: one thing to do
   return (
     <div>
@@ -82,7 +83,7 @@ export function Home({ go }: { go: (to: string) => void }) {
 
       {todo.count > 0 && (
         <section aria-label="Problems to act on">
-          <h3>{attentionText(todo.count)}</h3>
+          <h3>What to do</h3>
           <ul className="problems">
               {todo.waiting.length > 0 && (
                 <li>
@@ -128,7 +129,7 @@ export function Home({ go }: { go: (to: string) => void }) {
                     <th scope="col">Data set</th>
                     <th scope="col" className="num">Rows</th>
                     <th scope="col">Imported</th>
-                    <th scope="col">Notes</th>
+                    {anyNotes && <th scope="col">Notes</th>}
                   </tr>
                 </thead>
                 <tbody>
@@ -137,7 +138,7 @@ export function Home({ go }: { go: (to: string) => void }) {
                       <td>{link(`/data/${r.table}`, r.table)}</td>
                       <td className="num">{r.rows === null ? "?" : r.rows.toLocaleString()}</td>
                       <td>{when(r.at)}</td>
-                      <td className="small">{notesOf(r.table)}</td>
+                      {anyNotes && <td className="small">{notesOf(r.table)}</td>}
                     </tr>
                   ))}
                 </tbody>
