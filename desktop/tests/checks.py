@@ -1892,6 +1892,11 @@ def check_previous_version():
         api(old.port, old.token(), "/api/v1/roots", {"path": str(folder)})
         api(old.port, old.token(), "/api/v1/sources/import", {"root": str(folder)}, timeout=300)
         answer_waiting(old, asked)
+        # the next month: the bank renamed a column, a question the owner answers once
+        shutil.copytree(shop / "stage2" / "exports", folder, dirs_exist_ok=True)
+        api(old.port, old.token(), "/api/v1/sources/scan", {"apply": True}, timeout=300)
+        api(old.port, old.token(), "/api/v1/sources/import", {"root": str(folder)}, timeout=300)
+        answer_waiting(old, asked)
         api(old.port, old.token(), "/api/v1/queries", {"name": saved, "sql": OCTOBER_TOTAL})
         api(old.port, old.token(), "/api/v1/tables/shopify.orders_export/notes", {"body": note})
 
