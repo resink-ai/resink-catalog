@@ -106,6 +106,16 @@ def log_since(t_ms: float, pattern: str) -> tuple[int, str] | None:
     return None
 
 
+def logs_since(t_ms: float, pattern: str) -> list[str]:
+    """Every desktop.log line at or after t_ms matching pattern (for evidence)."""
+    out = []
+    for line in desktop_log():
+        m = re.match(r"(\d+) \+\d+ms (.*)", line)
+        if m and int(m.group(1)) >= t_ms - 5 and re.search(pattern, m.group(2)):
+            out.append(m.group(2))
+    return out
+
+
 def wait_log(t_ms: float, pattern: str, timeout: float = 120) -> tuple[int, str] | None:
     end = time.time() + timeout
     while time.time() < end:
@@ -942,13 +952,16 @@ def check_outside_webdriver():
     opts.set_capability("tauri:options", {"application": ARGS.app_cmd[0]})
     d = None
 
-    def browser_got(part, timeout=10):
+    def browser_got(part, timeout=10.0):
         end = time.time() + timeout
-        while time.time() < end:
+        while True:
             if opened.exists() and part in opened.read_text():
                 return True
+            if time.time() >= end:
+                return False
             time.sleep(0.2)
-        return False
+
+    leaving = r"opened in the system browser|could not open|new window|navigation refused|download"
 
     def ui_window():
         for h in d.window_handles:
@@ -1008,13 +1021,14 @@ def check_outside_webdriver():
         t1 = time.time() * 1000
         add_link("rc-file", "file:///etc/hostname").click()
         time.sleep(1)
+        # WebKit itself already refuses an http page's file: link before asking the shell; either way it must
+        # neither load in our window nor reach the system browser
         refused = log_since(t1, r"navigation refused: file:")
         item(
             "a file: link is refused (only http and https leave the app)",
-            bool(refused)
-            and d.current_url.startswith(base)
-            and "/etc/hostname" not in (opened.read_text() if opened.exists() else ""),
-            f"logged {refused and refused[1]!r}; window still on the engine {d.current_url.startswith(base)}",
+            d.current_url.startswith(base) and "/etc/hostname" not in (opened.read_text() if opened.exists() else ""),
+            f"window still on the engine {d.current_url.startswith(base)}; not in the browser; refused by "
+            f"{'the shell (logged)' if refused else 'the webview before it reached the shell'}",
         )
 
         # the cloud sign-in for push: a table, its Push tab, Sign in
@@ -1022,6 +1036,7 @@ def check_outside_webdriver():
         data = str(Path(ARGS.fixtures) / "data")
         api(port, tok, "/api/v1/roots", {"path": data})
         api(port, tok, "/api/v1/sources/import", {"root": data})
+        t3 = time.time() * 1000
         d.get(f"{base}/tables/data.orders")
         w.until(EC.element_to_be_clickable((By.XPATH, "//button[@role='tab'][normalize-space()='Push']"))).click()
         w.until(EC.element_to_be_clickable((By.XPATH, "//button[normalize-space()='Sign in']"))).click()
@@ -1032,8 +1047,9 @@ def check_outside_webdriver():
         item(
             "Sign in (push) and 'Open the sign-in page again' open the sign-in page in the system browser",
             got and n >= 2 and len(d.window_handles) == handles and d.current_url.startswith(base),
-            f"sign-in pages opened in the browser: {n}; windows {len(d.window_handles)}; our window still on the "
-            f"engine {d.current_url.startswith(base)}",
+            f"after Sign in the browser got it {got}; sign-in pages opened in the browser: {n}; windows "
+            f"{len(d.window_handles)}; our window still on the engine {d.current_url.startswith(base)}; "
+            f"log {logs_since(t3, leaving)}",
         )
 
         # Download CSV from the SQL screen
@@ -1046,7 +1062,8 @@ def check_outside_webdriver():
         item(
             "Download CSV saves the result to the Downloads folder",
             bool(hit) and "saved" in hit[1] and "order_id" in head,
-            f"{hit and hit[1]!r}; files {[f.name for f in files]}; first line {head[:60]!r}",
+            f"{hit and hit[1]!r}; files {[f.name for f in files]}; first line {head[:60]!r}; "
+            f"log {logs_since(t2, leaving)}",
         )
 
         # the clipboard, from a click (a user gesture), as a Copy button would do it

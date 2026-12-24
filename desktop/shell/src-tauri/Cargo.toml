@@ -15,6 +15,10 @@ tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 tauri-plugin-opener = "2"
 
+# the same WebKitGTK binding Tauri uses (Cargo.lock), only to change one webview setting on Linux
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = "3.1"
+
 [profile.release]
 strip = true
 opt-level = "s"

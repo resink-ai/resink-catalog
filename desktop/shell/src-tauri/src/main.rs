@@ -450,6 +450,27 @@ fn download_destination(dir: &Path, suggested: &Path) -> PathBuf {
     p
 }
 
+/// WebKitGTK's GTK 3 API (webkit2gtk-4.1, the one Tauri uses) takes and gives the download destination as a file://
+/// URI, not a path; wry passes our path through as it is, and the download then fails. Elsewhere it is a path.
+fn for_the_webview(p: PathBuf) -> PathBuf {
+    if cfg!(target_os = "linux") {
+        if let Ok(u) = Url::from_file_path(&p) {
+            return PathBuf::from(u.as_str());
+        }
+    }
+    p
+}
+
+fn from_the_webview(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if s.starts_with("file://") {
+        if let Some(path) = Url::parse(&s).ok().and_then(|u| u.to_file_path().ok()) {
+            return path;
+        }
+    }
+    p
+}
+
 /// A UI window replaces the current one (the start window, or the UI window of an engine that was restarted). Its
 /// initialization script runs before the page's own scripts on every load, and only hands the token to the engine's
 /// origin.
@@ -496,10 +517,11 @@ fn open_ui_window(app: &AppHandle, port: u16, token: &str) -> Result<(), Failure
                         return false;
                     };
                     let _ = std::fs::create_dir_all(&dir);
-                    *destination = download_destination(&dir, destination);
+                    *destination = for_the_webview(download_destination(&dir, destination));
                     true
                 }
                 tauri::webview::DownloadEvent::Finished { path, success, .. } => {
+                    let path = path.map(from_the_webview);
                     let name = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
                     log(&format!("download finished: {} ({})", name.unwrap_or_default(), if success { "saved" } else { "failed" }));
                     if let (true, Some(p)) = (success, path) {
@@ -522,7 +544,17 @@ fn open_ui_window(app: &AppHandle, port: u16, token: &str) -> Result<(), Failure
     if let Some(p) = pos {
         b = b.position(p.x as f64, p.y as f64);
     }
-    b.build().map_err(|e| Failure::new("Resink Catalog could not open its window.", e.to_string()))?;
+    let _window = b.build().map_err(|e| Failure::new("Resink Catalog could not open its window.", e.to_string()))?;
+    // Sign in (push) calls window.open() once the engine has the sign-in URL, after an await: WebKitGTK then no
+    // longer counts the click and drops the popup before on_new_window sees it. Let it through: on_new_window still
+    // denies every second window and only hands outside http(s) to the system browser.
+    #[cfg(target_os = "linux")]
+    let _ = _window.with_webview(|wv| {
+        use webkit2gtk::{SettingsExt, WebViewExt};
+        if let Some(s) = WebViewExt::settings(&wv.inner()) {
+            s.set_javascript_can_open_windows_automatically(true);
+        }
+    });
     *state.current.lock().unwrap() = label;
     if let Some(w) = prev {
         let _ = w.destroy();
@@ -655,6 +687,19 @@ mod tests {
         assert_eq!(classify(&u("file:///etc/passwd"), 4000), Target::Refused);
         assert_eq!(classify(&u("javascript:alert(1)"), 4000), Target::Refused);
         assert_eq!(classify(&u("mailto:someone@example.com"), 4000), Target::Refused);
+    }
+
+    #[test]
+    fn download_paths_as_the_webview_wants_them() {
+        use super::{for_the_webview, from_the_webview};
+        let p = std::env::temp_dir().join("a b (1).csv");
+        let w = for_the_webview(p.clone());
+        if cfg!(target_os = "linux") {
+            assert!(w.to_string_lossy().starts_with("file:///"));
+            assert!(w.to_string_lossy().ends_with("/a%20b%20(1).csv"));
+        }
+        assert_eq!(from_the_webview(w), p);
+        assert_eq!(from_the_webview(p.clone()), p);
     }
 
     #[test]
