@@ -45,6 +45,7 @@ from .readers import (
     type_name,
 )
 from .restore_journal import recover as recover_interrupted_restore
+from .schema_rules import push_under_new_name
 from .sqlite_reader import list_objects, read_table
 from .store import DEFAULT_NAMESPACE, open_iceberg, slug, split_name
 
@@ -301,24 +302,19 @@ class Catalog:
             blockers.append("non-Parquet data files")
         if t.metadata.format_version not in (1, 2):
             blockers.append(f"format version {t.metadata.format_version}")
-        if since := self.local_only(f"{split_name(name)[0]}.{split_name(name)[1]}"):
-            blockers.append(f"kept on this computer only since {since}")
-        blockers += self._pushed_conflicts(t, ".".join(split_name(name)))
+        local = ".".join(split_name(name))
+        for ws, cloud, since in self._left_behind(local):
+            blockers.append(
+                f"kept on this computer only since {since}: its cloud copy {cloud} (workspace {ws}) is no longer "
+                f"updated; {push_under_new_name(local)}"
+            )
+        blockers += self._pushed_conflicts(t, local)
         return blockers
 
     def _pushed_conflicts(self, t, name: str) -> list[str]:
         """A change since a push that the cloud refuses (a first push starts after such a change instead)."""
         from .schema_rules import last_refused
 
-        with closing(self._conn()) as conn:
-            pushed = [
-                r[0]
-                for r in conn.execute(
-                    "SELECT last_pushed_snapshot_id FROM push_state WHERE table_name = ? "
-                    "AND last_pushed_snapshot_id IS NOT NULL",
-                    (name,),
-                )
-            ]
         history, snap = [], t.current_snapshot()
         while snap is not None:
             history.append(snap)
@@ -326,9 +322,12 @@ class Catalog:
         history.reverse()
         ids = [s.snapshot_id for s in history]
         out = []
-        for last in pushed:
+        for _, cloud, last in self._cloud_copies(name):
             if last in ids and (refused := last_refused(t, history[ids.index(last) :])):
-                out.append(f"since the last push, {refused[1]}, which the cloud refuses")
+                out.append(
+                    f"since the last push to {cloud}, {refused[1]}, which the cloud refuses; "
+                    + push_under_new_name(name)
+                )
         return sorted(set(out))
 
     # -------------------------------------------------------------- tags and notes (design section 5)
@@ -909,7 +908,7 @@ class Catalog:
                 # a column without any value is text only by default: it is no proof that the column is text, and it
                 # takes the type of the first values (`_retype_empty`), unless the table was pushed
                 empty = self._empty_columns(target, [c for c in text if c != SOURCE_COLUMN])
-                pushed = self._pushed(target) and not self.local_only(target)
+                pushed = self._pushed(target)
                 text_columns = {
                     c: (
                         f"{target} (which has no value in it yet, but was pushed to the cloud, and the cloud would "
@@ -1314,19 +1313,37 @@ class Catalog:
         return {n for n in names if rows.column(n).null_count == rows.num_rows}
 
     def _pushed(self, target: str) -> bool:
-        with closing(self._conn()) as conn:
-            return (
-                conn.execute(
-                    "SELECT 1 FROM push_state WHERE table_name = ? AND last_pushed_snapshot_id IS NOT NULL", (target,)
-                ).fetchone()
-                is not None
-            )
+        """Whether the table has a cloud copy that is still updated (one left as it was, by "keep this table on this
+        computer only", is not)."""
+        return bool(self._cloud_copies(target))
 
-    def local_only(self, name: str) -> str | None:
-        """Since when a pushed table is kept on this computer only (answered for one of its files), or None."""
+    def _cloud_copies(self, name: str) -> list[tuple[str, str, int]]:
+        """(workspace, cloud name, last pushed snapshot) of each cloud copy of a table that is still updated."""
         with closing(self._conn()) as conn:
-            row = conn.execute("SELECT since FROM local_only WHERE table_name = ?", (name,)).fetchone()
-        return row["since"] if row else None
+            rows = conn.execute(
+                "SELECT p.workspace_id, p.target, p.last_pushed_snapshot_id FROM push_state p WHERE p.table_name = ? "
+                "AND p.last_pushed_snapshot_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM local_only l WHERE "
+                "l.table_name = p.table_name AND l.workspace_id = p.workspace_id AND l.target = p.target)",
+                (name,),
+            ).fetchall()
+        return [tuple(r) for r in rows]
+
+    def local_only(self, name: str, workspace: str | None = None, target: str | None = None) -> str | None:
+        """Since when a cloud copy of a table is left as it was, the table kept on this computer only (answered for
+        one of its files), or None. Without `workspace` and `target`: any copy of the table."""
+        sql, args = "SELECT min(since) AS since FROM local_only WHERE table_name = ?", [name]
+        if workspace is not None and target is not None:
+            sql, args = sql + " AND workspace_id = ? AND target = ?", [name, workspace, target]
+        with closing(self._conn()) as conn:
+            return conn.execute(sql, args).fetchone()["since"]
+
+    def _left_behind(self, name: str) -> list[tuple[str, str, str]]:
+        """(workspace, cloud name, since) of each cloud copy of a table that is no longer updated."""
+        with closing(self._conn()) as conn:
+            rows = conn.execute(
+                "SELECT workspace_id, target, since FROM local_only WHERE table_name = ? ORDER BY 2, 1", (name,)
+            ).fetchall()
+        return [tuple(r) for r in rows]
 
     def _change_types(self, src, data: pa.Table) -> tuple[pa.Table, list[str]]:
         """A column of the table takes another type when every value already in it stays exactly the same: an empty
@@ -1354,7 +1371,7 @@ class Catalog:
         if not differ:
             return data, []
         rows = table.scan(selected_fields=tuple(f.name for f in differ)).to_arrow()
-        pushed = self._pushed(target) and not self.local_only(target)
+        pushed = self._pushed(target)
         notes, needs = [], []
         for f in differ:
             old = schema.field(f.name).type
@@ -1398,38 +1415,41 @@ class Catalog:
 
     def _replace_column(self, target: str, col: str, new: pa.DataType, convert: bool) -> None:
         """Replace a column by one of type `new` in its place; with `convert`, its values are written again, exactly
-        converted (`_exact_type` checked that they fit), in one copy-on-write overwrite."""
+        converted (`_exact_type` checked that they fit). The schema change and the rows are one Iceberg commit (one
+        transaction), so a reader, or a catalog stopped half way, sees the old table or the new one, never the column
+        without its values."""
         table = self.iceberg.load_table(split_name(target))
         rows = table.scan().to_arrow() if convert else None
         names = table.schema().as_arrow().names
         doc = table.schema().find_field(col).doc
         before = names[names.index(col) - 1] if names.index(col) else None
-        with table.update_schema() as update:
-            update.delete_column(col)
-        table = self.iceberg.load_table(split_name(target))
-        with table.update_schema() as update:
-            update.add_column(col, _iceberg_type(new), doc=doc)
-            if before is None:
-                update.move_first(col)
-            else:
-                update.move_after(col, before)
-        if rows is not None and rows.num_rows:
-            table = self.iceberg.load_table(split_name(target))
-            rows = rows.set_column(
-                rows.schema.get_field_index(col), pa.field(col, new), _cast_exact(rows.column(col), new)
-            )
-            with warnings.catch_warnings():
-                warnings.filterwarnings("ignore", message="Delete operation did not match any records")
-                table.overwrite(_align(rows, table))
+        with table.transaction() as tx:
+            with tx.update_schema() as update:
+                update.delete_column(col)
+            with tx.update_schema() as update:
+                update.add_column(col, _iceberg_type(new), doc=doc)
+                if before is None:
+                    update.move_first(col)
+                else:
+                    update.move_after(col, before)
+            if rows is not None and rows.num_rows:
+                rows = rows.set_column(
+                    rows.schema.get_field_index(col), pa.field(col, new), _cast_exact(rows.column(col), new)
+                )
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", message="Delete operation did not match any records")
+                    tx.overwrite(_align(rows, tx.table_metadata))
 
     def _answer_type(self, src, q: dict, choice: str) -> list[ImportResult]:
         """ "Keep this table on this computer only": the cloud copy stays as it was at the last push, push refuses the
         table from now on, and its types may change again. "A table of its own": as for columns."""
         if choice == "own_table":
             return self._answer_columns(src, q, "own_table")
+        target = src["target_table"]
         with closing(self._conn()) as conn, conn:
-            conn.execute(
-                "INSERT OR IGNORE INTO local_only (table_name, since) VALUES (?, ?)", (src["target_table"], _now())
+            conn.executemany(
+                "INSERT OR IGNORE INTO local_only (table_name, workspace_id, target, since) VALUES (?, ?, ?, ?)",
+                [(target, ws, cloud, _now()) for ws, cloud, _ in self._cloud_copies(target)],
             )
         return [self.import_source(src["id"])]
 
@@ -2784,7 +2804,8 @@ def _type_question(name: str, target: str, needs: list) -> dict:
             {
                 "id": "local_only",
                 "label": f"keep {target} on this computer only from now on: its cloud copy stays as it was at the "
-                "last push and is no longer updated, and push refuses the table",
+                "last push and is no longer updated, and push refuses it. To push the table again later, push it "
+                f"under a new name (resink-catalog push {target} --to NAMESPACE.NAME): a new cloud copy",
             },
         ],
         "recommended": None,

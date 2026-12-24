@@ -2,6 +2,8 @@
 the files of an export are imported in does not change the table; not on a table pushed to the cloud."""
 
 import json
+import re
+import shlex
 from decimal import Decimal
 from pathlib import Path
 
@@ -10,6 +12,7 @@ import pyarrow.parquet as pq
 import pytest
 from fake_cloud import schema_refused
 from push_helpers import make_pusher
+from pyiceberg.table import Transaction
 
 from resink_catalog.catalog import Catalog
 from resink_catalog.cloud.http import CloudError
@@ -201,6 +204,35 @@ def test_a_pushed_table_that_needs_more_digits_after_the_point_asks(cloud, devic
         with pytest.raises(CloudError) as e:
             make_pusher(catalog, device, cloud).push(table)
         assert e.value.problem.get("code") == "local_only"
+        before = cloud.table_view("ws_main", *table.split("."))
+        label = next(c["label"] for c in r.question["choices"] if c["id"] == "local_only")
+        # the way back, as the choice, the refusal and the blocker write it: a push under a new name
+        for text in (label, e.value.problem["resolution"][0]["detail"], *catalog.push_blockers(table)):
+            assert advice(text) == ["resink-catalog", "push", table, "--to", "NAMESPACE.NAME"], text
+        follow(catalog, device, cloud, e.value.problem["resolution"][0]["detail"], "copies.pay")
+        assert cloud.table_view("ws_main", *table.split(".")) == before  # the old copy stays as it was
+        assert catalog._pushed(table)  # the new copy is updated as usual: a change it refuses asks again
+
+
+ADVICE = re.compile(r"resink-catalog push \S+ --to NAMESPACE\.NAME")
+
+
+def advice(text: str) -> list[str]:
+    m = ADVICE.search(text)
+    return shlex.split(m.group(0)) if m else []
+
+
+def follow(catalog, device, cloud, text: str, new_name: str) -> None:
+    """Do what the text advises, exactly as written, with a new name for NAMESPACE.NAME: the push must work, and the
+    new cloud table must hold every row of the local one."""
+    _, _, local, flag, _ = advice(text)
+    assert flag == "--to"
+    rep = make_pusher(catalog, device, cloud).push(local, target=new_name)
+    assert rep.snapshots > 0
+    live = {t.file.file_path for t in catalog.iceberg.load_table(tuple(local.split("."))).scan().plan_files()}
+    assert len(cloud.table_view("ws_main", *new_name.split("."))["live"]) == len(live)
+    assert make_pusher(catalog, device, cloud).push(local, target=new_name).snapshots == 0
+    assert not [b for b in catalog.push_blockers(local) if new_name in b]
 
 
 def test_a_first_push_after_a_replaced_column_starts_at_the_change(cloud, device, catalog, tmp_path):
@@ -242,3 +274,40 @@ def test_a_change_the_cloud_refuses_after_a_push_is_a_blocker_and_nothing_is_sen
         make_pusher(catalog, device, cloud).push(table)
     assert e.value.problem.get("code") == "schema_conflict"
     assert cloud.table_view("ws_main", *table.split(".")) == before
+    for text in (e.value.problem["resolution"][0]["detail"], *catalog.push_blockers(table)):
+        assert advice(text) == ["resink-catalog", "push", table, "--to", "NAMESPACE.NAME"], text
+    follow(catalog, device, cloud, e.value.problem["resolution"][0]["detail"], "copies.pay")
+    assert cloud.table_view("ws_main", *table.split(".")) == before
+
+
+def test_a_replaced_column_is_one_commit_a_stop_half_way_leaves_the_table_as_it_was(catalog, tmp_path, monkeypatch):
+    d = tmp_path / "pay"
+    pq_file(d, "pay_2026-08.parquet", [1, 2], [10, 25], pa.int64())
+    pq_file(d, "pay_2026-09.parquet", [3, 4], [11, 26], pa.int64())
+    catalog.add_folder(d)
+    catalog.import_folder(d)
+    (table,) = {s["target_table"] for s in catalog.sources()}
+    ident = tuple(table.split("."))
+    t = catalog.iceberg.load_table(ident)
+    original, schema, snaps = t.scan().to_arrow().sort_by("id"), t.schema(), len(t.snapshots())
+
+    def stop(*a, **k):
+        raise KeyboardInterrupt("the app is stopped after the schema change")
+
+    monkeypatch.setattr(Transaction, "overwrite", stop)
+    with pytest.raises(KeyboardInterrupt):
+        catalog._replace_column(table, "amount", D2, convert=True)
+    monkeypatch.undo()
+    catalog.close()
+    again = Catalog(tmp_path / "home")
+    try:
+        t = again.iceberg.load_table(ident)
+        assert t.schema() == schema and len(t.snapshots()) == snaps
+        assert t.scan().to_arrow().sort_by("id").equals(original)  # every value as it was
+        commits = len(t.metadata.metadata_log)
+        again._replace_column(table, "amount", D2, convert=True)
+        t = again.iceberg.load_table(ident)
+        assert t.scan().to_arrow().sort_by("id").column("amount").to_pylist() == [Decimal(v) for v in (10, 25, 11, 26)]
+        assert len(t.metadata.metadata_log) == commits + 1  # the schema change and the rows: one commit
+    finally:
+        again.close()

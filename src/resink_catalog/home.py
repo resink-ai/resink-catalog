@@ -58,9 +58,14 @@ CREATE TABLE IF NOT EXISTS superseded (  -- a table whose files now go to an exp
     since TEXT NOT NULL,
     goes_to TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS local_only (  -- a pushed table kept on this computer only, as answered (schema version 11)
-    table_name TEXT PRIMARY KEY,
-    since TEXT NOT NULL
+-- a cloud copy of a table that is no longer updated: the table is kept on this computer only, as answered (schema
+-- version 11); a push under a new name makes a new copy, which is updated as usual
+CREATE TABLE IF NOT EXISTS local_only (
+    table_name TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    target TEXT NOT NULL,
+    since TEXT NOT NULL,
+    PRIMARY KEY (table_name, workspace_id, target)
 );
 CREATE TABLE IF NOT EXISTS repeats_unconfirmed (
     table_name TEXT PRIMARY KEY

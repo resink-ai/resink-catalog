@@ -44,7 +44,7 @@ from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
 from pyiceberg.manifest import DataFileContent, FileFormat, ManifestContent, ManifestEntryStatus
 
 from ..catalog import Catalog
-from ..schema_rules import last_refused
+from ..schema_rules import last_refused, push_under_new_name
 from ..store import split_name
 from .http import Api, CloudError, fail
 from .signin import Device
@@ -152,7 +152,7 @@ def ancestry(table) -> tuple[list, bool]:
     return out, complete
 
 
-def new_snapshots(table, cloud_last: int | None) -> list:
+def new_snapshots(table, cloud_last: int | None, local: str = "") -> list:
     """The snapshots to send, oldest first. A first push of a table whose history has a change the cloud refuses (a
     column replaced while it held nothing, or changed to a type that keeps every value exactly) starts at the last
     such change: that snapshot is sent whole (`snapshot_delta(full=True)`), the ones before it stay local only."""
@@ -194,31 +194,31 @@ def new_snapshots(table, cloud_last: int | None) -> list:
     todo = history[ids.index(cloud_last) + 1 :]
     refused = last_refused(table, history[ids.index(cloud_last) :])
     if refused is not None:
-        raise schema_conflict_problem(refused[1])
+        raise schema_conflict_problem(local or ".".join(table.name()[-2:]), refused[1])
     return todo
 
 
-def local_only_problem(local: str, since: str) -> CloudError:
+def local_only_problem(local: str, cloud: str, since: str) -> CloudError:
     return CloudError(
         "kept on this computer only",
         {
             "title": "Kept on this computer only",
             "code": "local_only",
             "detail": f"{local} is kept on this computer only since {since}, as answered for one of its files: its "
-            "cloud copy stays as it was at the last push and is no longer updated. Nothing was sent.",
-            "resolution": [{"action": "use_new_table_name", "detail": "push to a new name with --to NAMESPACE.NAME"}],
+            f"cloud copy {cloud} stays as it was at the last push and is no longer updated. Nothing was sent.",
+            "resolution": [{"action": "use_new_table_name", "detail": push_under_new_name(local)}],
         },
     )
 
 
-def schema_conflict_problem(why: str) -> CloudError:
+def schema_conflict_problem(local: str, why: str) -> CloudError:
     return CloudError(
         "schema conflict",
         {
             "title": "A column changed in a way the cloud refuses",
             "code": "schema_conflict",
             "detail": f"since the last push, {why}; the cloud table cannot follow. Nothing was sent.",
-            "resolution": [{"action": "use_new_table_name", "detail": "push to a new name with --to NAMESPACE.NAME"}],
+            "resolution": [{"action": "use_new_table_name", "detail": push_under_new_name(local)}],
         },
     )
 
@@ -493,9 +493,9 @@ class Pusher:
             raise other_source_problem(local, report.cloud_name)
         cloud_last = state.get("last_pushed_source_snapshot_id") if state.get("exists") else None
         report.cloud_table_id = state.get("cloud_table_id")
-        if self.cat.local_only(local):
-            raise local_only_problem(local, self.cat.local_only(local))
-        todo = new_snapshots(table, cloud_last)
+        if since := self.cat.local_only(local, ws, report.target):  # this copy is left as it was; a new name is not
+            raise local_only_problem(local, report.target, since)
+        todo = new_snapshots(table, cloud_last, local)
         report.planned_snapshots = len(todo)
         first_full = cloud_last is None and bool(todo) and todo[0].parent_snapshot_id is not None
         if first_full:
