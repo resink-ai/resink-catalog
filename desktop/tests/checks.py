@@ -1642,6 +1642,144 @@ def check_pick_and_drop():
         srv.shutdown()
 
 
+OCTOBER_TOTAL = (
+    'SELECT sum("Total") - sum("Refunded Amount") FROM shopify.orders_export '
+    """WHERE "Financial Status" IS NOT NULL AND substr(CAST("Created at" AS VARCHAR), 1, 7) = '2026-10'"""
+)
+
+
+def owner_choice(path: str, q: dict) -> str | None:
+    """What the shop's owner answers (acceptance/run.py, owner_answer): the truth of the fictional shop's files."""
+    p = Path(path).as_posix()
+    if q.get("kind") == "columns" and "/bank_statement_" in p and q.get("pairs") == [["Payee", "Counterparty"]]:
+        return "rename"  # the bank renamed Payee to Counterparty in November
+    if q.get("kind") == "date_order" and "/bank_statement_" in p:
+        return "day_first"  # a European bank
+    if q.get("kind") == "total_row":
+        return "drop" if "/sales_over_time_" in p else "keep"
+    return None
+
+
+def check_owner_path():
+    """The path the owner cares about, with the fictional shop of the acceptance tests and its answer key: install,
+    choose the shop folder (the system window's answer injected), import, answer the waiting questions, read the
+    October total; the next month's files arrive (the corrected October export, November); quit, upgrade, the
+    same total. The page's part goes through the engine's API, as the screens do."""
+    shop = Path(ARGS.fixtures) / "shop"
+    if not (shop / "answer_key.json").exists():
+        record("the owner's path", False, f"no shop fixture in {shop}")
+        return
+    key = json.loads((shop / "answer_key.json").read_text(encoding="utf-8"))
+    first = key["files"]["stage1/shopify/orders_export_2026-10.csv"]["kept_by_created_month"]["2026-10"]
+    truth = key["monthly"]["2026-10"]["order_month_kept"]
+    folder = Path(ARGS.scratch) / "Fernhill Tea Co"
+    shutil.rmtree(folder, ignore_errors=True)
+    shutil.copytree(shop / "stage1" / "exports", folder)
+    home = fresh_home("owner")
+    t0 = time.time()
+    steps: list[str] = []
+    asked: list[str] = []
+
+    def item(what, ok, evidence):
+        record(f"the owner's path: {what}", ok, evidence)
+
+    def october(app) -> str | None:
+        r = api(app.port, app.token(), "/api/v1/query", {"sql": OCTOBER_TOTAL})
+        v = r["rows"][0][0] if r.get("rows") else None
+        return None if v is None else f"{float(v):.2f}"
+
+    def answer_waiting(app) -> None:
+        for _ in range(10):
+            waiting = api(app.port, app.token(), "/api/v1/questions")
+            if not waiting:
+                return
+            for src in waiting:
+                q = src.get("question") or {}
+                choice = owner_choice(src["path"], q) or q.get("recommended")
+                asked.append(f"{Path(src['path']).name}: {q.get('kind')} -> {choice}")
+                api(app.port, app.token(), f"/api/v1/sources/{src['id']}/answer", {"choice": choice})
+
+    app = App(
+        home,
+        "owner",
+        env_extra={
+            "RESINK_DESKTOP_TEST_PROBE": "1",
+            "RESINK_DESKTOP_TEST_PICK_FOLDER": str(folder),
+            "RESINK_DESKTOP_TEST_PICK_FILE": "cancel",
+        },
+    )
+    app2 = None
+    try:
+        if app.wait_ready() is None:
+            item("the app starts", False, "no UI")
+            return
+        steps.append(f"version {app.version}, UI after {app.ready:.1f}s")
+        picked = None
+        end = time.time() + 30
+        while picked is None and time.time() < end:
+            for line in logs_since(app.t_ms, r"page title: rc-probe:"):
+                r = json.loads(line.split("page title: rc-probe:", 1)[1])
+                if r.get("origin") == f"http://127.0.0.1:{app.port}":
+                    picked = (r.get("folder") or {}).get("ok")
+            time.sleep(0.3)
+        item(
+            "the shop folder is chosen in the system's window (answer injected)",
+            picked == str(folder),
+            f"pickPath('folder') gave {picked!r}",
+        )
+        if picked != str(folder):
+            return
+        t = time.time()
+        api(app.port, app.token(), "/api/v1/roots", {"path": picked})
+        res = api(app.port, app.token(), "/api/v1/sources/import", {"root": picked}, timeout=300)
+        answer_waiting(app)
+        kinds = sorted({x.get("outcome") for x in res})
+        oct1 = october(app)
+        steps.append(f"imported {len(res)} files ({', '.join(map(str, kinds))}) in {time.time() - t:.1f}s")
+        item(
+            "after the first import the October total is the files' own",
+            oct1 == first,
+            f"October total {oct1}, the answer key for these files {first}; " + "; ".join(steps),
+        )
+        # next month: the corrected October export replaces the old one, November arrives
+        shutil.copytree(shop / "stage2" / "exports", folder, dirs_exist_ok=True)
+        t = time.time()
+        api(app.port, app.token(), "/api/v1/sources/scan", {"apply": True}, timeout=300)
+        api(app.port, app.token(), "/api/v1/roots", {"path": picked})
+        api(app.port, app.token(), "/api/v1/sources/import", {"root": picked}, timeout=300)
+        answer_waiting(app)
+        left = api(app.port, app.token(), "/api/v1/questions")
+        oct2 = october(app)
+        item(
+            "the next month's files and the waiting questions answered: October is true",
+            oct2 == truth and bool(asked) and not left,
+            f"October total {oct2}, the answer key {truth}; questions answered {asked}; still waiting {len(left)}; "
+            f"{time.time() - t:.1f}s",
+        )
+        app.quit()
+        if not ARGS.upgrade_to:
+            return
+        r = ARGS.install(ARGS.upgrade_to)
+        app2 = App(home, "owner-upgraded")
+        app2.wait_ready()
+        oct3 = october(app2) if app2.port else None
+        item(
+            "after quitting and upgrading, the same October total",
+            r.returncode == 0 and app2.version not in (None, app.version) and oct3 == oct2,
+            f"{app.version} -> {app2.version} (installer exit {r.returncode}); October total {oct3}; "
+            f"the whole path took {time.time() - t0:.0f}s",
+        )
+    except Exception as e:
+        item("ran through", False, f"{type(e).__name__}: {str(e)[:300]}; " + "; ".join(steps))
+    finally:
+        for a in (app, app2):
+            if a is not None and a.p.poll() is None:
+                a.quit()
+        kill_all()
+        if ARGS.upgrade_to and ARGS.downgrade_to:  # the later checks expect version A installed
+            ARGS.install(ARGS.downgrade_to)
+
+
 def check_single_instance():
     home = fresh_home("single")
     app = App(home, "single-1")
@@ -1877,6 +2015,7 @@ def main():
         "single": check_single_instance,
         "cli": check_cli_and_app,
         "pick": check_pick_and_drop,
+        "owner": check_owner_path,
         "window": check_one_window,
         "killimport": check_kill_during_import,
         "error": check_start_error,
