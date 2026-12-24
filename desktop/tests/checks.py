@@ -888,7 +888,8 @@ def check_restart_webdriver():
         )
         steps.append("Home visible again")
         ok = (
-            "stopped unexpectedly" in msg and "last finished version" in msg
+            "stopped unexpectedly" in msg
+            and "last finished version" in msg
             and "exited" in detail
             and bool(again)
             and bool(sp2)
