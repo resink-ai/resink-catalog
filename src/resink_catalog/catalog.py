@@ -469,8 +469,7 @@ class Catalog:
             table = self.iceberg.create_table((ns, tbl), schema=data.schema)
             created = True
         if not created:
-            with table.update_schema() as update:
-                update.union_by_name(data.schema)
+            _union(table, data.schema)
             table = self.iceberg.load_table((ns, tbl))
             data = _align(data, table)
         with warnings.catch_warnings():
@@ -877,8 +876,20 @@ class Catalog:
         if target and self._exists(target):
             try:
                 schema = self.iceberg.load_table(split_name(target)).schema().as_arrow()
+                text = [f.name for f in schema if pa.types.is_string(f.type) or pa.types.is_large_string(f.type)]
+                # a column without any value is text only by default: it is no proof that the column is text, and it
+                # takes the type of the first values (`_retype_empty`), unless the table was pushed
+                empty = self._empty_columns(target, [c for c in text if c != SOURCE_COLUMN])
+                pushed = self._pushed(target)
                 text_columns = {
-                    f.name: target for f in schema if pa.types.is_string(f.type) or pa.types.is_large_string(f.type)
+                    c: (
+                        f"{target} (which has no value in it yet, but was pushed to the cloud, and the cloud would "
+                        "refuse a type change)"
+                        if c in empty
+                        else target
+                    )
+                    for c in text
+                    if c not in empty or pushed
                 }
             except Exception:  # an unreadable table is reported by the import itself
                 pass
@@ -1067,8 +1078,10 @@ class Catalog:
                 data, column_notes = self._columns(src, data, decisions)
             except NeedsAnswer as e:  # the file waits; the table keeps its content, the other files still import
                 return self._finish(src, "waiting", error=str(e), status="waiting", question=e.question)
+            data, retype_notes = self._retype_empty(src, data)
+            notes = [*notes, *column_notes, *retype_notes]
             data, time_notes, fills = self._times(src, data, dict(zip(before, data.schema.names, strict=True)), moments)
-            notes = [*notes, *column_notes, *time_notes]
+            notes = [*notes, *time_notes]
             if self._exists(target):
                 data = _empty_as_table(data, self.iceberg.load_table(split_name(target)).schema().as_arrow())
             if src["format"] == "sqlite":
@@ -1256,6 +1269,82 @@ class Catalog:
                 f"{'column' if len(free_gone) == 1 else 'columns'} {', '.join(free_gone)} of {target} "
                 f"{'is' if len(free_gone) == 1 else 'are'} not in {name}: its rows have "
                 f"{'it' if len(free_gone) == 1 else 'them'} empty"
+            )
+        return data, notes
+
+    def _empty_columns(self, target: str, names: list[str]) -> set[str]:
+        """The columns of a table that have no value in any row."""
+        if not names:
+            return set()
+        rows = self.iceberg.load_table(split_name(target)).scan(selected_fields=tuple(names)).to_arrow()
+        return {n for n in names if rows.column(n).null_count == rows.num_rows}
+
+    def _pushed(self, target: str) -> bool:
+        with closing(self._conn()) as conn:
+            return (
+                conn.execute(
+                    "SELECT 1 FROM push_state WHERE table_name = ? AND last_pushed_snapshot_id IS NOT NULL", (target,)
+                ).fetchone()
+                is not None
+            )
+
+    def _retype_empty(self, src, data: pa.Table) -> tuple[pa.Table, list[str]]:
+        """A column of the table with no value in any row takes the type of the first file that brings values of
+        another type (`Cancelled at` of an export whose first file had no cancelled order), so the order the files
+        are imported in does not change the table. The column is replaced (it holds nothing to convert), in its
+        place. Not for a table pushed to the cloud: the cloud would refuse the change."""
+        target, name = src["target_table"], Path(src["path"]).name
+        if not self._exists(target):
+            return data, []
+        table = self.iceberg.load_table(split_name(target))
+        schema = table.schema().as_arrow()
+        ours = added_columns(schema)
+        differ = [
+            f
+            for f in data.schema
+            if f.name in schema.names
+            and f.name != SOURCE_COLUMN
+            and f.name not in ours
+            and data.column(f.name).null_count < data.num_rows
+            and (
+                type_name(f.type) != type_name(schema.field(f.name).type)
+                or bool(getattr(f.type, "tz", None)) != bool(getattr(schema.field(f.name).type, "tz", None))
+            )
+        ]
+        empty = self._empty_columns(target, [f.name for f in differ])
+        if not empty:
+            return data, []
+        notes = []
+        if self._pushed(target):  # the cloud would refuse the change: text, as the table has it
+            for f in differ:
+                t = schema.field(f.name).type
+                if f.name in empty and (pa.types.is_string(t) or pa.types.is_large_string(t)):
+                    i = data.schema.get_field_index(f.name)
+                    data = data.set_column(i, pa.field(f.name, pa.string()), data.column(i).cast(pa.string()))
+                    notes.append(
+                        f"column {f.name}: kept as text, as it is in the table {target}, which has no value in it yet "
+                        f"but was pushed to the cloud, and the cloud would refuse a type change; its values are "
+                        f"{type_name(f.type)} values"
+                    )
+            return data, notes
+        for f in differ:
+            if f.name not in empty:
+                continue
+            names = table.schema().as_arrow().names
+            before = names[names.index(f.name) - 1] if names.index(f.name) else None
+            with table.update_schema() as update:
+                update.delete_column(f.name)
+            table = self.iceberg.load_table(split_name(target))
+            with table.update_schema() as update:
+                update.union_by_name(pa.schema([f.with_nullable(True)]))
+                if before is None:
+                    update.move_first(f.name)
+                else:
+                    update.move_after(f.name, before)
+            table = self.iceberg.load_table(split_name(target))
+            notes.append(
+                f"column {f.name} of {target} had no value in any row, so it takes the type of the values in {name} "
+                f"({type_name(f.type)}) instead of {type_name(schema.field(f.name).type)}"
             )
         return data, notes
 
@@ -1912,8 +2001,7 @@ class Catalog:
         """Write a file's rows and the changes to the other files' rows, in one commit, copy-on-write (no delete
         files, so push keeps accepting the table)."""
         table = self.iceberg.load_table(split_name(name))
-        with table.update_schema() as update:
-            update.union_by_name(plan.keep.schema)
+        _union(table, plan.keep.schema)
         table = self.iceberg.load_table(split_name(name))
         target = table.schema().as_arrow()
         keep = _align(plan.keep, table)
@@ -2514,6 +2602,17 @@ def _about(doc: str | None) -> str | None:
         if doc
         else None
     )
+
+
+def _union(table, schema: pa.Schema) -> None:
+    """Add the columns the table does not have yet; a column the import added goes beside its column, as in a table
+    made from the file."""
+    have = table.schema().as_arrow().names
+    with table.update_schema() as update:
+        update.union_by_name(schema)
+        for added, col in added_columns(schema).items():
+            if added not in have and col in schema.names:
+                update.move_after(added, col)
 
 
 def _empty_as_table(data: pa.Table, schema: pa.Schema) -> pa.Table:
