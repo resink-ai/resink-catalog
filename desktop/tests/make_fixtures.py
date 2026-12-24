@@ -1,7 +1,9 @@
-"""Small test files: data/orders.csv (CSV) and data/events.parquet (Parquet), one folder -> namespace `data`."""
+"""Small test files: data/orders.csv (CSV) and data/events.parquet (Parquet), one folder -> namespace `data`; and
+shop/: the fictional shop of the acceptance tests (acceptance/generate.py) with its answer key, for the owner's path."""
 
 import csv
 import random
+import subprocess
 import sys
 from pathlib import Path
 
@@ -28,3 +30,5 @@ pq.write_table(
     out / "events.parquet",
 )
 print(f"fixtures in {out}")
+generate = Path(__file__).resolve().parents[2] / "acceptance" / "generate.py"
+subprocess.run([sys.executable, str(generate), str(Path(sys.argv[1]) / "shop")], check=True)
