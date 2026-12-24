@@ -363,3 +363,23 @@ def test_a_later_file_with_an_empty_time_column_takes_the_tables_type(catalog, t
     assert q(
         catalog, f'SELECT count(*) FROM {table} WHERE "Cancelled at" IS NULL AND "Cancelled at (UTC)" IS NULL'
     ) == [[3]]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "2026-02-30 10:00:00 -0400",
+        "2026-10-01 10:00:60 -0400",
+        "2026-10-01 10:00:00 +99:00",
+        "2026-10-01 24:00:00 -0400",
+    ],
+)
+def test_a_time_that_is_not_real_keeps_the_column_as_text_with_a_note(catalog, tmp_path, bad):
+    d = tmp_path / "shop"
+    put(d, "orders_2026-10.csv", HEAD, "#1,2026-10-01 23:30:00 -0400,1.00", f"#2,{bad},2.00")
+    r = load(catalog, d)["orders_2026-10.csv"]
+    assert r.outcome == "created", r.error
+    assert types(catalog, r.table)["Created at"] == "string" and "Created at (UTC)" not in types(catalog, r.table)
+    assert q(catalog, f'SELECT "Created at" FROM {r.table} WHERE "Name" = \'#2\'') == [[bad]]
+    note = next(n for n in r.notes if "Created at" in n)
+    assert repr(bad) in note and "not a real one" in note

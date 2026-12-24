@@ -403,6 +403,15 @@ def _offset_times(
                 "table and import again"
             )
             continue
+        bad = next((v for v, m in zip(filled, found, strict=True) if _moment(m) is None), None)
+        if bad is not None:  # `2026-02-30`, second 60, offset +99:00: not a time, whatever its form
+            if name in zoned:
+                table = table.set_column(index, name, column)
+            notes.append(
+                f"column {name}: kept as text: {bad!r} looks like a time with a UTC offset but is not a real one "
+                "(no such date, time or offset), so no value of the column is converted"
+            )
+            continue
         if all(m.group(8) == "Z" for m in found):
             if name in text:  # DuckDB did not read them as times: read them here, as one moment column
                 table = table.set_column(index, name, _moments(values)[1])
@@ -422,19 +431,32 @@ def _offset_times(
     return table, moments
 
 
+MAX_OFFSET = timedelta(hours=14)  # the largest offset in use (Kiribati); -12:00 the smallest
+
+
+def _moment(m: re.Match) -> tuple[datetime, datetime] | None:
+    """The clock as written and the moment in UTC of a value matching OFFSET_TIME; None if it is no real time."""
+    y, mo, d, h, mi, sec, frac, off = m.groups()
+    if off != "Z" and len(off.replace(":", "")) == 5 and int(off.replace(":", "")[3:]) >= 60:
+        return None
+    offset = _offset(off)
+    if not -timedelta(hours=12) <= offset <= MAX_OFFSET:
+        return None
+    try:
+        wall = datetime(int(y), int(mo), int(d), int(h), int(mi), int(sec or 0), int((frac or "0").ljust(6, "0")))
+        return wall, (wall - offset).replace(tzinfo=timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
 def _moments(values: list) -> tuple[pa.Array, pa.Array]:
-    """The clock as written and the moment in UTC of each value (the values all match OFFSET_TIME, or are empty)."""
+    """The clock as written and the moment in UTC of each value (every filled one is a real time, see `_moment`)."""
     walls, utc = [], []
     for v in values:
         m = OFFSET_TIME.match(v.strip()) if v not in (None, "") and v.strip() else None
-        if m is None:
-            walls.append(None)
-            utc.append(None)
-            continue
-        y, mo, d, h, mi, sec, frac, off = m.groups()
-        wall = datetime(int(y), int(mo), int(d), int(h), int(mi), int(sec or 0), int((frac or "0").ljust(6, "0")))
-        walls.append(wall)
-        utc.append((wall - _offset(off)).replace(tzinfo=timezone.utc))
+        both = _moment(m) if m else None
+        walls.append(both[0] if both else None)
+        utc.append(both[1] if both else None)
     return pa.array(walls, pa.timestamp("us")), pa.array(utc, pa.timestamp("us", tz="UTC"))
 
 
