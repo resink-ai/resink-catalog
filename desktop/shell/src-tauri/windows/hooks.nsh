@@ -18,6 +18,11 @@
   nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d = $$env:RESINK_INSTDIR.TrimEnd('\') + '\'; $$app = $$d + $$env:RESINK_APP_EXE; $$all = @(Get-CimInstance Win32_Process); $$n = 0; foreach ($$p in $$all) { if ($$p.Name -eq 'resink-catalog-engine.exe' -and $$p.ExecutablePath -and $$p.ExecutablePath.StartsWith($$d, [StringComparison]::OrdinalIgnoreCase)) { $$par = @($$all | Where-Object { $$_.ProcessId -eq $$p.ParentProcessId }); if (-not ($$par.Count -gt 0 -and $$par[0].ExecutablePath -eq $$app)) { $$n++ } } }; Write-Output $$n"`
   Pop $0 ; the exit code, or "error" / "timeout"
   Pop $1 ; the output: the number of engines in use
+  ; one line per look, for support and the desktop checks
+  FileOpen $2 "$TEMP\resink-catalog-install-check.log" a
+  FileSeek $2 0 END
+  FileWrite $2 "engines in use under $INSTDIR: exit $0, output $1$\r$\n"
+  FileClose $2
   ${If} $0 != 0
     StrCpy $1 0
   ${EndIf}

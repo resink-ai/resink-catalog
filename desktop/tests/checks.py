@@ -1861,6 +1861,10 @@ def check_engine_in_use():
             except subprocess.TimeoutExpired:
                 p.kill()
 
+    ARGS.install(ARGS.downgrade_to)  # start from version A: the upgrade checks before leave B installed
+    hook_log = Path(os.environ.get("TEMP", tempfile.gettempdir())) / "resink-catalog-install-check.log"
+    hook_log.unlink(missing_ok=True)
+    looked = lambda: hook_log.read_text(errors="replace").strip().splitlines()[-1:] if hook_log.exists() else []  # noqa: E731
     app = App(fresh_home("inuse-app"), "inuse-app")  # first: a new App waits for engines left over
     claude = mcp(exe, "inuse-claude")
     foreign = mcp(other / "engine" / "resink-catalog-engine.exe", "inuse-foreign")
@@ -1876,7 +1880,7 @@ def check_engine_in_use():
             r.returncode != 0 and version() == v0 and claude.poll() is None and app.p.poll() is None,
             f"installer exit {r.returncode} after {blocked_s:.1f}s; installed version {v0} -> {version()}; "
             f"Claude's engine still running {claude.poll() is None}; the app still running {app.p.poll() is None}; "
-            f"console {(r.stdout + r.stderr).strip()[:200]!r}",
+            f"console {(r.stdout + r.stderr).strip()[:200]!r}; the installer looked: {looked()}",
         )
         stop(claude)
         t = time.time()
@@ -1886,7 +1890,8 @@ def check_engine_in_use():
             r.returncode == 0 and version() not in (None, v0) and foreign.poll() is None,
             f"installer exit {r.returncode} after {time.time() - t:.1f}s; installed version {v0} -> {version()}; "
             f"the other install folder's engine still running {foreign.poll() is None}; "
-            f"the app was running: closed by the installer {wait_gone(app.p.pid, 15) is not None}",
+            f"the app was running: closed by the installer {wait_gone(app.p.pid, 15) is not None}; "
+            f"the installer looked: {looked()}",
         )
         v1 = version()
         r = ARGS.install(ARGS.upgrade_to)
