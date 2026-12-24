@@ -125,3 +125,61 @@ def test_five_digits_in_another_file_of_the_export_keep_the_column_as_before_in_
         assert types(cat, r.table)["rate"] == "double"
     finally:
         cat.close()
+
+
+def test_a_total_row_and_title_lines_keep_the_amounts_exact(tmp_path):
+    t, notes = read_csv_notes(put(tmp_path, "total.csv", "sku,amount,qty\nA1,12.50,1\nB2,7.25,2\nTotal,19.75,3\n"))
+    assert any("labelled Total, was left out" in n for n in notes)
+    assert t.column("amount").to_pylist() == [D("12.50"), D("7.25")]
+    title = "Stock count - 31 Oct 2026,,\n,,\nsku,amount,qty\nA1,12.50,1\nB2,7.25,2\n\n"
+    t, notes = read_csv_notes(put(tmp_path, "title.csv", title))
+    assert any("the header is line 3" in n for n in notes)
+    assert t.column("amount").to_pylist() == [D("12.50"), D("7.25")]
+
+
+def test_a_file_whose_values_as_written_cannot_be_read_again_says_its_amounts_are_approximate(tmp_path, monkeypatch):
+    real = readers._duck_csv
+
+    def fewer(path, **options):  # the second read, as text, gives another number of rows
+        t = real(path, **options)
+        return t.slice(1) if options.get("all_varchar") else t
+
+    monkeypatch.setattr(readers, "_duck_csv", fewer)
+    t, notes = read_csv_notes(put(tmp_path, "f.csv", "sku,amount\nA1,12.50\nB2,7.25\n"))
+    assert str(t.column("amount").type) == "double"
+    assert any(n.startswith("column amount: stored as an approximate number (a double), not exactly") for n in notes)
+
+
+def test_a_leading_or_trailing_point_is_a_plain_number(tmp_path):
+    t, notes = read_csv_notes(put(tmp_path, "f.csv", "x,y\n.99,5.\n1.50,1.25\n"))
+    assert t.column("x").to_pylist() == [D(".99"), D("1.50")] and str(t.column("x").type) == "decimal128(18, 2)"
+    assert t.column("y").to_pylist() == [D("5"), D("1.25")] and str(t.column("y").type) == "decimal128(18, 2)"
+
+
+@pytest.mark.parametrize("value,stored", [("1E-3", "0.001"), ("1.5E3", "1500.000")])
+def test_an_exponent_into_a_decimal_column_is_its_exact_value(catalog, tmp_path, value, stored):
+    d = tmp_path / "shop"
+    put(d, "prices_2026-07.csv", "sku,price\nA0,1.00\n")
+    put(d, "prices_2026-08.csv", "sku,price\nA1,12.125\n")
+    load(catalog, d)
+    put(d, "prices_2026-09.csv", f"sku,price\nC3,{value}\n")
+    r = load(catalog, d)["prices_2026-09.csv"]
+    assert r.outcome == "updated", r.error
+    assert catalog.query_json(f"SELECT price FROM {r.table} WHERE sku = 'C3'")["rows"] == [[stored]]
+
+
+def test_a_value_no_decimal_holds_into_a_decimal_column_waits_and_is_never_rounded(catalog, tmp_path):
+    d = tmp_path / "shop"
+    put(d, "prices_2026-07.csv", "sku,price\nA0,1.00\n")
+    put(d, "prices_2026-08.csv", "sku,price\nA1,12.50\n")
+    load(catalog, d)
+    put(d, "prices_2026-09.csv", "sku,price\nC3,1234567890123456789012345678901234567.5\n")
+    r = load(catalog, d)["prices_2026-09.csv"]
+    assert r.outcome == "waiting" and r.question["kind"] == "type_change", r.error
+    assert [c["id"] for c in r.question["choices"]] == ["own_table"] and r.question["recommended"] is None
+    table = "shop.prices"
+    assert catalog.query_json(f"SELECT price FROM {table} ORDER BY sku")["rows"] == [["1.00"], ["12.50"]]
+    (done,) = catalog.answer(r.source_id, "own_table")
+    assert done.outcome == "created" and done.table != table, done.error
+    assert types(catalog, done.table)["price"] == "double" and types(catalog, table)["price"] == "decimal(18, 2)"
+    assert catalog.questions() == []

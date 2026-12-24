@@ -304,13 +304,18 @@ def read_csv_notes(
         table, moments = _offset_times(table, utf8, bool(header), notes, decisions)
         table = _settle_dates(table, utf8, path, notes, decisions)
         numeric = [f.name for f in table.schema if pa.types.is_floating(f.type) or pa.types.is_integer(f.type)]
-        texts = (
-            _duck_csv(utf8, sample_size=-1, all_varchar=True, **({"header": True} if header else {}))
-            if numeric or any(pa.types.is_string(f.type) for f in table.schema)
-            else None
-        )
-        if texts is not None and texts.num_rows != table.num_rows:
-            texts = None
+        texts, reread = None, ""
+        if numeric or any(pa.types.is_string(f.type) for f in table.schema):
+            # the values as written, read with the header the table was read with (DuckDB names the columns of a
+            # file without one column0, column1, ...), so both reads have the same rows
+            has_header = bool(header) or table.schema.names != [f"column{i}" for i in range(table.num_columns)]
+            texts = _duck_csv(utf8, sample_size=-1, all_varchar=True, header=has_header)
+            if texts.num_rows != table.num_rows or texts.schema.names != table.schema.names:
+                reread = (
+                    f"the file read as text gave {texts.num_rows} rows and {texts.num_columns} columns instead of "
+                    f"{table.num_rows} and {table.num_columns}, so its values as written are not known"
+                )
+                texts = None
     if table.num_columns == 0:
         raise ReadError("the file is empty")
     if table.num_columns == 1 and re.search(r"[,;\t|]", table.schema.names[0]):
@@ -319,7 +324,7 @@ def read_csv_notes(
     table = _drop_empty_generated_columns(table)
     exact: dict[str, list] = {}
     table = _numbers(table, path, notes, decisions, exact)
-    table = _decimals(table, texts, exact, path, notes, decisions)
+    table = _decimals(table, texts, exact, path, notes, decisions, reread)
     table = _empty_quoted_cells(table, notes)
     names = _clean_names(table.schema.names)
     renamed = dict(zip(table.schema.names, names, strict=True))
@@ -1154,7 +1159,8 @@ def _numbers(
 
 
 DECIMAL_DIGITS = 4  # at most this many digits after the point: amounts (money, rates); more: measurements, doubles
-PLAIN_NUMBER = re.compile(r"[-+]?\d+(\.(\d+))?")
+PLAIN_NUMBER = re.compile(r"[-+]?(\d+(\.\d*)?|\.\d+)")  # 12, 12.50, .99, 5.
+ANY_NUMBER = re.compile(r"[-+]?(\d+(\.\d*)?|\.\d+)([eE][-+]?\d+)?")  # also 1E-3
 _fractions_cache: dict = {}
 
 
@@ -1168,14 +1174,15 @@ def _whole_digits(d: decimal.Decimal) -> int:
     return max(len(t.digits) + t.exponent, 1) if isinstance(t.exponent, int) else 1
 
 
-def _exact_numbers(values: list) -> list | None:
-    """The values of a column as Decimals, exactly as written (`12.5`, `7.25`, `10`); None when one is not a plain
-    number (an exponent, `inf`)."""
+def _exact_numbers(values: list, exponent: bool = False) -> list | None:
+    """The values of a column as Decimals, exactly as written (`12.5`, `7.25`, `10`, `.99`, `5.`); None when one is
+    not a plain number (`inf`, or an exponent such as `1E-3`, unless `exponent`: then it is the exact value)."""
+    pattern = ANY_NUMBER if exponent else PLAIN_NUMBER
     out = []
     for v in values:
         if v in (None, ""):
             out.append(None)
-        elif PLAIN_NUMBER.fullmatch(v.strip()):
+        elif pattern.fullmatch(v.strip()):
             out.append(decimal.Decimal(v.strip()))
         else:
             return None
@@ -1216,7 +1223,13 @@ def raw_fractions(path: Path) -> dict[str, int]:
 
 
 def _decimals(
-    table: pa.Table, texts: pa.Table | None, exact: dict, path: Path, notes: list[str], decisions: Decisions
+    table: pa.Table,
+    texts: pa.Table | None,
+    exact: dict,
+    path: Path,
+    notes: list[str],
+    decisions: Decisions,
+    reread: str = "",
 ) -> pa.Table:
     """Amounts become exact decimals: a number column where at least one value has a fraction, none more than
     DECIMAL_DIGITS digits after the point and none an exponent (`12.5`, `10`, `7.25`; `$1,234.50` after `_numbers`).
@@ -1242,11 +1255,16 @@ def _decimals(
         is_float, is_int = pa.types.is_floating(f.type), pa.types.is_integer(f.type)
         if not (is_float or is_int):
             continue
+        before = decisions.table_types.get(name)
+        into_decimal = before is not None and pa.types.is_decimal(before)
         if name in exact:
             numbers = exact[name]
         elif texts is not None and name in texts.schema.names:
-            numbers = _exact_numbers(texts.column(name).to_pylist())
+            # into a decimal column, `1E-3` is read as the exact 0.001: the column is exact already
+            numbers = _exact_numbers(texts.column(name).to_pylist(), exponent=into_decimal)
         else:
+            if is_float and reread:
+                notes.append(f"column {name}: stored as an approximate number (a double), not exactly: {reread}")
             continue
         if numbers is None or all(n is None for n in numbers):
             continue
@@ -1254,7 +1272,6 @@ def _decimals(
         if is_int and _identifier(name, [str(n) for n in filled]):
             continue
         most = max(_fraction_digits(n) for n in filled)
-        before = decisions.table_types.get(name)
         if before is not None and pa.types.is_floating(before):
             if most:
                 notes.append(
@@ -1262,7 +1279,7 @@ def _decimals(
                     "earlier version made; to store exact amounts, drop the table and import again"
                 )
             continue
-        if before is not None and pa.types.is_decimal(before):
+        if into_decimal:
             scale = max(before.scale, most)
         else:
             others = sibling_digits(name)

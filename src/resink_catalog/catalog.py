@@ -1393,11 +1393,14 @@ class Catalog:
             return data, []
         rows = table.scan(selected_fields=tuple(f.name for f in differ)).to_arrow()
         pushed = self._pushed(target)
-        notes, needs = [], []
+        notes, needs, approx = [], [], []
         for f in differ:
             old = schema.field(f.name).type
             empty = rows.column(f.name).null_count == rows.num_rows
             new = f.type if empty else _exact_type(old, f.type, rows.column(f.name), data.column(f.name))
+            if new is None and pa.types.is_decimal(old) and pa.types.is_floating(f.type):
+                approx.append((f.name, old))  # never rounded into the decimal column: the file waits
+                continue
             if new is None:
                 continue  # no type keeps every value: as before (text stays text, with a note)
             i = data.schema.get_field_index(f.name)
@@ -1430,6 +1433,8 @@ class Catalog:
                 else f"column {f.name} of {target} is now {_type_text(new)} instead of {_type_text(old)}, for the "
                 f"values of {name}; every value already in it is exactly the same"
             )
+        if approx:
+            raise NeedsAnswer(_approximate_question(name, target, approx, data))
         if needs:
             raise NeedsAnswer(_type_question(name, target, needs))
         return data, notes
@@ -2836,6 +2841,34 @@ def _type_question(name: str, target: str, needs: list) -> dict:
         ],
         "recommended": None,
         "why": "values are never rounded, and a change the cloud refuses would only fail at the next push",
+    }
+
+
+def _approximate_question(name: str, target: str, approx: list, data: pa.Table) -> dict:
+    """A file whose column could only be read as an approximate number (a double: more than 38 digits, or a number
+    the reader could not take as written) for a column that holds exact amounts in the table. Its values are never
+    rounded into the table, so the file waits; its own table keeps them as they were read."""
+    what = "; ".join(f"column {c} is {_type_text(t)} in {target}" for c, t in approx)
+    examples = []
+    for c, _ in approx[:3]:
+        v = next((x for x in data.column(c).to_pylist() if x is not None), None)
+        examples.append(f"{c}: {v!r} in {name}")
+    return {
+        "kind": "type_change",
+        "column": approx[0][0],
+        "text": f"{what}, where every amount is exact, but {name} has values that no decimal of at most 38 digits, "
+        "with the table's digits after the point, holds exactly, so they were read as approximate numbers. They are "
+        "never rounded into the table. Which is it?",
+        "examples": examples,
+        "choices": [
+            {
+                "id": "own_table",
+                "label": f"a table of its own: do not add {name} to {target}; there the column is an approximate "
+                "number (a double), as read",
+            },
+        ],
+        "recommended": None,
+        "why": "an approximate number in an exact column would change its values, and the app never rounds amounts",
     }
 
 
