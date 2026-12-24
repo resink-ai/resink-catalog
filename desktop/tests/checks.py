@@ -1432,6 +1432,90 @@ def check_kill_during_import():
         kill_all()
 
 
+def check_cli_and_app():
+    """The command line and the app on one catalog at the same time. Reading and importing work side by side; the two
+    commands that need the catalog to themselves (restore, cleanup) refuse with a plain message that names the app."""
+    home = fresh_home("cli-and-app")
+    app = App(home, "cli-and-app")
+    if app.wait_ready() is None:
+        record("command line while the app is open", False, "the app did not start")
+        app.quit()
+        return
+    env = dict(os.environ, RESINK_CATALOG_HOME=str(home))
+
+    def cli(*args, timeout=120):
+        return subprocess.run(ARGS.engine_cmd + list(args), capture_output=True, text=True, env=env, timeout=timeout)
+
+    def item(what, ok, evidence):
+        record(f"command line while the app is open: {what}", ok, evidence)
+
+    csv = Path(ARGS.scratch) / "cli-rows.csv"
+    csv.write_text("id,name\n" + "".join(f"{i},row {i}\n" for i in range(250)))
+    r = cli("import", str(csv), "--table", "data.cli_rows")
+    seen = None
+    if r.returncode == 0:
+        try:
+            q = api(app.port, app.token(), "/api/v1/query", {"sql": "select count(*) as n from data.cli_rows"})
+            seen = re.findall(r"\d+", json.dumps(q.get("rows", q)))
+        except Exception as e:
+            seen = [f"{type(e).__name__}: {e}"]
+    item(
+        "an import from the command line shows in the app",
+        r.returncode == 0 and bool(seen) and "250" in seen,
+        f"exit {r.returncode}; the app counts {seen}; {(r.stderr or r.stdout).strip()[-160:]!r}",
+    )
+
+    t = time.time()
+    p = subprocess.Popen(
+        ARGS.engine_cmd + ["serve", "--port", "0", "--no-browser"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    m = re.search(r"127\.0\.0\.1:(\d+)/", p.stdout.readline())
+    up = False
+    while m and time.time() - t < 60:
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{m.group(1)}/healthz", timeout=1)
+            up = True
+            break
+        except Exception:
+            time.sleep(0.05)
+    p.terminate()
+    try:
+        p.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        p.kill()
+    item("a second `serve` starts beside the app", up, f"healthy after {round(time.time() - t, 2)}s" if up else "no")
+
+    dest = Path(ARGS.scratch) / "cli-and-app-backup"
+    shutil.rmtree(dest, ignore_errors=True)
+    r = cli("backup", str(dest))
+    item("backup works", r.returncode == 0, (r.stdout or r.stderr).strip()[-160:])
+
+    for what, args in (("restore", ["restore", str(dest), "--replace"]), ("cleanup", ["cleanup"])):
+        r = cli(*args)
+        msg = r.stderr.strip()
+        plain = "Resink Catalog app" in msg and "Traceback" not in msg and "quit the app" in msg
+        item(f"{what} is refused with a message that names the app", r.returncode != 0 and plain, f"{msg[-300:]!r}")
+    rows_ok = False
+    try:
+        q = api(app.port, app.token(), "/api/v1/query", {"sql": "select count(*) as n from data.cli_rows"})
+        rows_ok = "250" in re.findall(r"\d+", json.dumps(q.get("rows", q)))
+    except Exception:
+        pass
+    app.quit()
+    r = cli("cleanup")
+    item(
+        "after the app is closed, cleanup runs and the table is still there",
+        r.returncode == 0 and rows_ok,
+        f"app still had 250 rows after the refusals: {rows_ok}; cleanup exit {r.returncode}: "
+        f"{(r.stdout or r.stderr).strip()[-120:]!r}",
+    )
+    shutil.rmtree(dest, ignore_errors=True)
+
+
 def check_single_instance():
     home = fresh_home("single")
     app = App(home, "single-1")
@@ -1665,6 +1749,7 @@ def main():
         "times": check_start_times,
         "memory": check_idle_memory,
         "single": check_single_instance,
+        "cli": check_cli_and_app,
         "window": check_one_window,
         "killimport": check_kill_during_import,
         "error": check_start_error,

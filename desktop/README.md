@@ -59,6 +59,10 @@ Other things the app does:
   "Resink Catalog 0.0.4 is installed. This window still runs version 0.0.3." with **Restart now** and **Later**.
   Restart now stops the engine and starts the new version, which waits until the old one has exited. There is no
   automatic updater yet.
+- **The command line and the app together.** `resink-catalog import`, `backup`, `serve` and `mcp` work while the app
+  is open on the same catalog, and the app sees what they import. `restore` and `cleanup` need the catalog to
+  themselves; they refuse with "the catalog at ... is open in another program: the Resink Catalog app, ...
+  Close it (quit the app) and run restore again".
 - **Single instance.** Opening the app a second time focuses the first window; there is only ever one engine.
 - **The same catalog as the command line.** The app uses the default catalog folder (`~/.resink-catalog`, or
   `RESINK_CATALOG_HOME`), so `resink-catalog` commands and MCP clients see the same tables.
