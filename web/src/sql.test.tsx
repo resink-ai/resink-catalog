@@ -31,10 +31,10 @@ test("names are quoted only when they need it", () => {
 test("the schema browser inserts names at the cursor, quoted when needed, and drops the default namespace", async () => {
   routes({ "GET /api/v1/explore": explore });
   render(<SqlView />);
-  await userEvent.selectOptions(await screen.findByLabelText("Default namespace"), "pagila");
-  const browser = screen.getByLabelText("Schema browser");
-  await userEvent.click(within(browser).getByRole("button", { name: "pagila, 1 table" }));
-  await userEvent.click(within(browser).getByRole("button", { name: "chinook, 1 table" }));
+  await userEvent.selectOptions(await screen.findByLabelText("Folder for names alone"), "pagila");
+  const browser = screen.getByLabelText("Data sets and columns");
+  await userEvent.click(within(browser).getByRole("button", { name: "pagila, 1 data set" }));
+  await userEvent.click(within(browser).getByRole("button", { name: "chinook, 1 data set" }));
   await userEvent.click(within(browser).getByRole("button", { name: "Insert pagila.customer" }));
   expect(box()).toHaveValue("customer"); // a name in the default namespace is written plain
   await userEvent.click(within(browser).getByRole("button", { name: "Insert chinook.customer" }));
@@ -47,7 +47,7 @@ test("the schema browser inserts names at the cursor, quoted when needed, and dr
 test("the schema is handed to the editor for autocomplete, with the default namespace", async () => {
   routes({ "GET /api/v1/explore": explore });
   render(<SqlView />);
-  await userEvent.selectOptions(await screen.findByLabelText("Default namespace"), "pagila");
+  await userEvent.selectOptions(await screen.findByLabelText("Folder for names alone"), "pagila");
   expect(JSON.parse(box().dataset.schema!)).toEqual({ "pagila.customer": ["id", "First Name"], "chinook.customer": ["id"] });
   expect(box().dataset.defaultSchema).toBe("pagila");
 });
@@ -55,7 +55,7 @@ test("the schema is handed to the editor for autocomplete, with the default name
 test("Run sends the whole query, or only the selected text, with the default namespace and a query id", async () => {
   const f = routes({ "GET /api/v1/explore": explore, "POST /api/v1/query": ok });
   render(<SqlView />);
-  await userEvent.selectOptions(await screen.findByLabelText("Default namespace"), "pagila");
+  await userEvent.selectOptions(await screen.findByLabelText("Folder for names alone"), "pagila");
   await userEvent.type(box(), "select 1; select 2");
   await userEvent.click(screen.getByRole("button", { name: "Run" }));
   await screen.findByRole("cell", { name: "2" });
@@ -114,10 +114,10 @@ test("several tabs keep their own text and namespace, and survive a reload", asy
   await userEvent.click(screen.getByRole("button", { name: "New query tab" }));
   expect(box()).toHaveValue("");
   await userEvent.type(box(), "select 'b'");
-  await userEvent.selectOptions(screen.getByLabelText("Default namespace"), "chinook");
+  await userEvent.selectOptions(screen.getByLabelText("Folder for names alone"), "chinook");
   await userEvent.click(screen.getByRole("tab", { name: "Query 1" }));
   expect(box()).toHaveValue("select 'a'");
-  expect(screen.getByLabelText("Default namespace")).toHaveValue("");
+  expect(screen.getByLabelText("Folder for names alone")).toHaveValue("");
   first.unmount();
   render(<SqlView />); // a reload: tabs come back from this browser's storage
   expect(await screen.findAllByRole("tab")).toHaveLength(2);

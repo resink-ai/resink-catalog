@@ -7,5 +7,6 @@ export default defineConfig({
   plugins: [react()],
   build: { outDir: "../src/resink_catalog/static", emptyOutDir: true },
   server: { proxy: { "/api": "http://127.0.0.1:8765", "/iceberg": "http://127.0.0.1:8765" } },
-  test: { environment: "jsdom", setupFiles: ["./src/test-setup.ts"], globals: true, exclude: ["e2e/**", "e2e-spider/**", "node_modules/**"] },
+  // styles.css is read in theme.test.ts (its contrast); other CSS stays out of the tests
+  test: { css: { include: [/styles\.css/] }, environment: "jsdom", setupFiles: ["./src/test-setup.ts"], globals: true, exclude: ["e2e/**", "e2e-spider/**", "node_modules/**"] },
 });

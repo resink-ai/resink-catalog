@@ -271,6 +271,9 @@ def test_r3_at_the_deadline_the_connection_is_cut_and_the_worker_exits():
         first = api.client
         with pytest.raises(RequestMaybeSent):
             api.request("GET", "/push/v0/capabilities")
+        # First whether the cut reached the connection (the product's part): if it did not, the server's next byte
+        # goes through and `closed` is never set. Then whether this test's worker returned: a failure there, after a cut
+        # that worked, is only the thread's timing on a slow runner.
         assert closed.wait(3)  # the server saw the connection closed while it was still sending
         deadline = time.monotonic() + 1.0
         while set(_http_workers()) - earlier and time.monotonic() < deadline:
