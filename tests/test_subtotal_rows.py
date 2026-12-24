@@ -24,7 +24,7 @@ Total,,870.75,8
 
 def write(tmp_path: Path, text: str, name: str = "report.csv") -> Path:
     p = tmp_path / name
-    p.write_text(text)
+    p.write_text(text, encoding="utf-8", newline="")  # the text exactly: UTF-8, its own line breaks
     return p
 
 
@@ -105,6 +105,10 @@ def test_long_digit_codes_in_a_csv_file_keep_every_digit(tmp_path):
     text = "parcel,tracking\na,1234567890123456\nb,123456789012345678901\n"
     t, _ = read_csv_notes(write(tmp_path, text))
     assert [str(v) for v in t.column("tracking").to_pylist()] == ["1234567890123456", "123456789012345678901"]
+    assert str(t.schema.field("tracking").type) == "decimal128(38, 0)"  # DuckDB 1.5 (Python 3.10) read a double
+    most = "1" * 38
+    t, _ = read_csv_notes(write(tmp_path, f"n\n{most}\n-{'9' * 38}\n", "most.csv"))
+    assert [str(v) for v in t.column("n").to_pylist()] == [most, "-" + "9" * 38]
     forty = "9876543210987654321098765432109876543210"
     t, notes = read_csv_notes(write(tmp_path, f"code\n{forty}\n1{forty[1:]}\n", "wide.csv"))
     assert t.column("code").to_pylist() == [forty, "1" + forty[1:]]  # DuckDB alone gives an opaque bignum
