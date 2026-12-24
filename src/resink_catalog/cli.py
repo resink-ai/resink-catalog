@@ -61,7 +61,7 @@ def _hold_catalog(home: Path) -> CatalogLock:
     return hold
 
 
-def serve(home: Path, port: int, open_browser: bool) -> None:  # noqa: PLR0913
+def serve(home: Path, port: int, open_browser: bool, exit_with_parent: bool = False) -> None:  # noqa: PLR0913
     ensure_home(home)
     hold = _hold_catalog(home)  # held for the life of the server, even while idle, so `restore` refuses
     init_db(home)
@@ -79,8 +79,16 @@ def serve(home: Path, port: int, open_browser: bool) -> None:  # noqa: PLR0913
     app = create_app(token, home)
     app.state.hold = hold  # a restore from the app gives it up for the exclusive lock and takes it back
     config = uvicorn.Config(app, log_level="warning")
+    server = uvicorn.Server(config)
+    if exit_with_parent:
+        from .parent_watch import watch_parent
+
+        def stop() -> None:
+            server.should_exit = True  # uvicorn's own graceful stop, as on Ctrl+C
+
+        watch_parent(stop)
     try:
-        uvicorn.Server(config).run(sockets=[sock])
+        server.run(sockets=[sock])
     finally:
         if app.state.hold is not None:
             app.state.hold.release()
@@ -94,6 +102,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=int, default=DEFAULT_PORT, help="0 picks a free port")
     p.add_argument("--home", type=Path, default=None, help="data directory")
     p.add_argument("--no-browser", action="store_true", help="do not open the browser")
+    p.add_argument(
+        "--exit-with-parent",
+        action="store_true",
+        help="stop when stdin closes: for an app that starts the catalog and keeps a pipe to it open",
+    )
     m = sub.add_parser("mcp", help="MCP server on stdio, for Claude Code, Codex and other MCP clients")
     m.add_argument("--home", type=Path, default=None, help="data directory")
     k = sub.add_parser("agent-kit", help="install skill files for Claude Code and Codex")
@@ -172,6 +185,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--column", help="to change a date order answered earlier for a file that imported: the column (if several)"
     )
     qs = sub.add_parser("questions", help="list the files that wait for an answer, with their questions")
+    tb = sub.add_parser(
+        "tables", help="list the tables, with their rows; a table that no longer receives files says so"
+    )
     rn = sub.add_parser("rename", help="rename a table; the files it came from follow it")
     rn.add_argument("table", help="'name' or 'namespace.name'")
     rn.add_argument("to", help="the new name, 'namespace.name'")
@@ -180,7 +196,7 @@ def build_parser() -> argparse.ArgumentParser:
     dr.add_argument("--yes", action="store_true", help="do not ask first")
     fg = sub.add_parser("forget", help="stop tracking a file (or the files of a table); no table is touched")
     fg.add_argument("what", help="a table 'namespace.name', or the path of a file")
-    for q in (an, qs, rn, dr, fg):
+    for q in (an, qs, tb, rn, dr, fg):
         q.add_argument("--home", type=Path, default=None, help="data directory")
         q.add_argument("--json", action="store_true", help="print machine-readable output")
     return parser
@@ -385,6 +401,13 @@ def run_command(args) -> int:
             _print(args, waiting, lines or ["no file waits for an answer"])
             if waiting:
                 return WAITING
+        elif args.command == "tables":
+            tables = cat.list_tables()
+            lines = [
+                f"{t['name']:40} {t['rows']:>10} rows" + (f"   ({t['superseded']})" if t.get("superseded") else "")
+                for t in tables
+            ]
+            _print(args, tables, lines or ["no tables yet"])
         elif args.command == "answer":
             results = cat.answer(_source_id(cat, args.source), args.choice, args.column)
             lines = _result_lines(results)
@@ -584,7 +607,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"{len(files)} file(s)")
         return 0
     if args.command == "serve":
-        serve(args.home or default_home(), args.port, not args.no_browser)
+        serve(args.home or default_home(), args.port, not args.no_browser, args.exit_with_parent)
         return 0
     return run_command(args)
 

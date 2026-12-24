@@ -133,14 +133,23 @@ def test_repeated_exports_share_a_table_and_reimport_replaces_only_that_file(tmp
     assert (df["_source_file"] == "report_2026-10-02.csv").sum() == 3
 
 
-def test_timestamps_with_an_offset_keep_their_wall_clock_as_text(tmp_path, catalog):
+def test_timestamps_with_an_offset_keep_their_wall_clock_and_gain_the_moment(tmp_path, catalog):
     f = tmp_path / "flights.csv"
     f.write_text(
         "id,departed,utc\n1,2017-09-10 09:50:00+03,2017-09-10 09:50:00+00\n2,2017-09-11 10:00:00+03,2017-09-11 10:00:00+00\n"
     )
     r = catalog.import_file(f, "d.flights")
     t = catalog.iceberg.load_table(("d", "flights"))
-    assert str(t.schema().find_field("departed").field_type) == "string"  # not an instant converted to UTC
-    assert catalog.read_table("d.flights")["departed"].tolist() == ["2017-09-10 09:50:00+03", "2017-09-11 10:00:00+03"]
-    assert "timestamptz" in str(t.schema().find_field("utc").field_type)  # all UTC: the instant is the wall clock
-    assert len(r.notes) == 1 and "column departed" in r.notes[0] and "UTC offset" in r.notes[0]
+    kinds = {x.name: str(x.field_type) for x in t.schema().fields}
+    # the clock as written (not an instant converted to UTC), and the moment beside it; +00 is an offset too
+    assert kinds == {
+        "id": "long",
+        "departed": "timestamp",
+        "departed (UTC)": "timestamptz",
+        "utc": "timestamp",
+        "utc (UTC)": "timestamptz",
+    }
+    df = catalog.read_table("d.flights")
+    assert [str(x) for x in df["departed"]] == ["2017-09-10 09:50:00", "2017-09-11 10:00:00"]
+    assert [x.isoformat() for x in df["departed (UTC)"]] == ["2017-09-10T06:50:00+00:00", "2017-09-11T07:00:00+00:00"]
+    assert len(r.notes) == 2 and "column departed" in r.notes[0] and "UTC offset (+03:00)" in r.notes[0]
