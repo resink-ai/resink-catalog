@@ -2,16 +2,34 @@ import type { ReactNode } from "react";
 import { formatCell } from "./api";
 import { Icon, type IconName } from "./icons";
 
+const DATE_TIME = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+
+/** Numbers and dates are right-aligned in even-width figures, so a column of them reads down. */
+export function columnKinds(columns: string[], rows: unknown[][]): ("num" | "date" | null)[] {
+  return columns.map((_, j) => {
+    let kind: "num" | "date" | null = null;
+    for (const r of rows) {
+      const v = r[j];
+      if (v === null || v === undefined) continue;
+      const k = typeof v === "number" ? "num" : typeof v === "string" && DATE_TIME.test(v) ? "date" : null;
+      if (k === null || (kind !== null && k !== kind)) return null;
+      kind = k;
+    }
+    return kind;
+  });
+}
+
 export function DataTable({ columns, rows, caption }: { columns: string[]; rows: unknown[][]; caption?: string }) {
   if (columns.length === 0) return <p className="muted">No columns.</p>;
+  const kinds = columnKinds(columns, rows);
   return (
     <div className="table-wrap">
       <table className="data">
         {caption && <caption className="sr-only">{caption}</caption>}
         <thead>
           <tr>
-            {columns.map((c) => (
-              <th key={c} scope="col">
+            {columns.map((c, j) => (
+              <th key={j} scope="col" className={kinds[j] ? "num" : undefined}>
                 {c}
               </th>
             ))}
@@ -21,8 +39,8 @@ export function DataTable({ columns, rows, caption }: { columns: string[]; rows:
           {rows.map((r, i) => (
             <tr key={i}>
               {r.map((v, j) => (
-                <td key={j} className={typeof v === "number" ? "num" : undefined}>
-                  {formatCell(v)}
+                <td key={j} className={kinds[j] || typeof v === "number" ? "num" : undefined}>
+                  {kinds[j] === "date" ? String(v).replace("T", " ") : formatCell(v)}
                 </td>
               ))}
             </tr>

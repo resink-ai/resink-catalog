@@ -156,16 +156,18 @@ test("saved queries: save with a name, refuse a taken name until replace is chos
   });
   render(<SqlView />);
   await userEvent.type(await screen.findByLabelText("SQL query"), "select 42");
-  await userEvent.click(screen.getByRole("button", { name: /Saved \(0\)/ }));
+  expect(within(screen.getByLabelText("Saved queries")).getByText(/Nothing saved yet/)).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Save…" }));
   await userEvent.type(screen.getByLabelText("Save this query as"), "Answer");
   await userEvent.click(screen.getByRole("button", { name: "Save" }));
   const open = await screen.findByRole("button", { name: "Open saved query Answer" });
-  expect(screen.getByRole("button", { name: /Saved \(1\)/ })).toBeInTheDocument();
+  expect(within(screen.getByRole("group", { name: "Other saved queries" })).getByText("Answer")).toBeInTheDocument();
   await userEvent.click(open);
   expect(screen.getAllByRole("tab")).toHaveLength(2);
   expect(screen.getByLabelText("SQL query")).toHaveValue("select 42");
   await userEvent.click(screen.getByRole("button", { name: "Delete saved query Answer" }));
-  await waitFor(() => expect(screen.getByText("Nothing saved yet.")).toBeInTheDocument());
+  await userEvent.click(screen.getByRole("button", { name: "Delete" })); // asked first
+  await waitFor(() => expect(screen.getByText(/Nothing saved yet/)).toBeInTheDocument());
 });
 
 test("a taken saved-query name is refused with the server's words, and Replace sends overwrite", async () => {
@@ -183,7 +185,7 @@ test("a taken saved-query name is refused with the server's words, and Replace s
   vi.stubGlobal("fetch", f);
   render(<SqlView />);
   await userEvent.type(await screen.findByLabelText("SQL query"), "select 1");
-  await userEvent.click(screen.getByRole("button", { name: /Saved/ }));
+  await userEvent.click(screen.getByRole("button", { name: "Save…" }));
   await userEvent.type(screen.getByLabelText("Save this query as"), "A");
   await userEvent.click(screen.getByRole("button", { name: "Save" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("exists already");
@@ -270,7 +272,7 @@ test("Home: a problem's file links straight to it in Folders, and counts say 1 f
 test("saving a query from an earlier version says the version is not kept", async () => {
   routes({ "GET /api/v1/explore": bigExplore(1, 1), "GET /api/v1/queries": [], "POST /api/v1/queries": { id: 1, name: "old", sql: "select 1", namespace: "db0", created_at: "", updated_at: "" } });
   render(<SqlView search="?table=db0.t0&snapshot=42" />);
-  await userEvent.click(await screen.findByRole("button", { name: /^Saved/ }));
+  await userEvent.click(await screen.findByRole("button", { name: "Save…" }));
   expect(screen.getAllByRole("note").some((n) => /keeps only the SQL/.test(n.textContent ?? ""))).toBe(true); // before saving
   await userEvent.type(screen.getByLabelText("Save this query as"), "old");
   await userEvent.click(screen.getByRole("button", { name: "Save" }));
