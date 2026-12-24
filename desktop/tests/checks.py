@@ -689,6 +689,15 @@ def check_idle_memory():
     record(f"idle memory after {ARGS.idle}s (2 tables imported)", None, txt, processes=rows)
 
 
+# the page is up: its main menu (the screens before and after the new look both have it, with Home)
+UI_READY = "//nav[@aria-label='Main']//a[normalize-space()='Home']"
+
+
+def old_look(d) -> bool:
+    """The screens before the new look have a Tables entry in the main menu; the new look calls it Data."""
+    return bool(d.find_elements("xpath", "//nav[@aria-label='Main']//a[normalize-space()='Tables']"))
+
+
 def check_ui_webdriver():
     """Linux only: drive the real app in WebKitGTK through tauri-driver (WebKitWebDriver)."""
     from selenium import webdriver
@@ -743,27 +752,43 @@ def check_ui_webdriver():
             d.save_screenshot(str(f))
             shots[name] = str(f)
 
-        w.until(
-            EC.visibility_of_element_located(
-                (By.XPATH, "//h1[normalize-space()='Home'] | //h2[normalize-space()='Home']")
-            )
-        )
-        steps.append(f"Home visible {time.time() - t:.1f}s after the WebDriver session was requested")
+        w.until(EC.visibility_of_element_located((By.XPATH, UI_READY)))
+        steps.append(f"the page up {time.time() - t:.1f}s after the WebDriver session was requested")
+        old = old_look(d)
         assert "token" not in d.current_url, "the token stayed in the address"
         steps.append("token removed from the address bar")
         shot("1-home-empty")
-        nav("Folders").click()
-        box = w.until(EC.element_to_be_clickable((By.ID, "folder-path")))
+        if old:
+            nav("Folders").click()
+            box = w.until(EC.element_to_be_clickable((By.ID, "folder-path")))
+        else:  # Data, then Folders; in the app the folder is chosen in the system's window, or typed
+            nav("Data").click()
+            click(
+                w.until(
+                    EC.element_to_be_clickable((By.XPATH, "//nav[@aria-label='Data']//a[normalize-space()='Folders']"))
+                ),
+                "Folders",
+            )
+            click(
+                w.until(EC.element_to_be_clickable((By.XPATH, "//button[normalize-space()='Type a path instead']"))),
+                "Type a path instead",
+            )
+            box = w.until(EC.element_to_be_clickable((By.ID, "place-path")))
         box.send_keys(str(Path(ARGS.fixtures) / "data"))
-        d.find_element(By.XPATH, "//button[normalize-space()='Propose']").click()
-        w.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, "[role=status]"), "proposed"))
+        d.find_element(By.XPATH, "//button[normalize-space()='Propose' or normalize-space()='Find files']").click()
+        w.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, "[role=status]"), "proposed" if old else "found"))
         steps.append("Folders: " + d.find_element(By.CSS_SELECTOR, "[role=status]").text)
         shot("2-folders-proposed")
-        d.find_element(By.XPATH, "//button[starts-with(normalize-space(),'Import ') and contains(.,'pending')]").click()
+        d.find_element(
+            By.XPATH,
+            "//button[starts-with(normalize-space(),'Import ') and contains(.,'pending')]"
+            if old
+            else "//button[starts-with(normalize-space(),'Import ') and contains(.,' file')]",
+        ).click()
         w.until(EC.text_to_be_present_in_element((By.CSS_SELECTOR, "[role=status]"), "imported"))
         steps.append("Import: " + d.find_element(By.CSS_SELECTOR, "[role=status]").text)
         shot("3-folders-imported")
-        nav("Tables").click()
+        nav("Tables" if old else "Data").click()
         ns = w.until(
             EC.element_to_be_clickable((By.XPATH, "//*[@role='tree']//button[starts-with(@aria-label,'data,')]"))
         )
@@ -771,17 +796,23 @@ def check_ui_webdriver():
         click(
             w.until(EC.element_to_be_clickable((By.XPATH, "//*[@role='tree']//a[normalize-space()='orders']"))), "table"
         )
-        w.until(EC.visibility_of_element_located((By.XPATH, "//*[self::h1 or self::h2][contains(.,'data.orders')]")))
+        w.until(
+            EC.visibility_of_element_located(
+                (By.XPATH, "//*[self::h1 or self::h2][contains(.,'data.orders') or normalize-space()='orders']")
+            )
+        )
         steps.append("Tables: data.orders opened")
         shot("4-table-orders")
         try:
-            d.find_element(By.XPATH, "//*[@role='tab'][normalize-space()='Sample rows']").click()
+            d.find_element(
+                By.XPATH, "//*[@role='tab'][normalize-space()='Sample rows' or normalize-space()='Rows']"
+            ).click()
             w.until(EC.visibility_of_element_located((By.XPATH, "//th[normalize-space()='amount']")))
             shot("5-table-sample-rows")
             steps.append("sample rows shown")
         except Exception as e:  # not fatal
             steps.append(f"sample rows tab: {type(e).__name__}")
-        nav("SQL").click()
+        nav("SQL" if old else "Queries").click()
         ed = w.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "[aria-label='SQL query']")))
         ed.click()
         ed.send_keys(
@@ -893,11 +924,7 @@ def check_restart_webdriver():
             )
         )
         w = WebDriverWait(d, 30)
-        w.until(
-            EC.visibility_of_element_located(
-                (By.XPATH, "//h1[normalize-space()='Home'] | //h2[normalize-space()='Home']")
-            )
-        )
+        w.until(EC.visibility_of_element_located((By.XPATH, UI_READY)))
         steps.append("Home visible again")
         ok = (
             "stopped unexpectedly" in msg
@@ -1002,11 +1029,7 @@ def check_outside_webdriver():
         d = webdriver.Remote(command_executor="http://127.0.0.1:4444", options=opts)
         WebDriverWait(d, 90, ignored_exceptions=(Exception,)).until(lambda _: ui_window())
         w = WebDriverWait(d, 60)
-        w.until(
-            EC.visibility_of_element_located(
-                (By.XPATH, "//h1[normalize-space()='Home'] | //h2[normalize-space()='Home']")
-            )
-        )
+        w.until(EC.visibility_of_element_located((By.XPATH, UI_READY)))
         pt = log_since(t0, r"engine listening on port (\d+)")
         port = int(re.search(r"port (\d+)", pt[1]).group(1))
         base = f"http://127.0.0.1:{port}"
@@ -1046,16 +1069,26 @@ def check_outside_webdriver():
         api(port, tok, "/api/v1/roots", {"path": data})
         api(port, tok, "/api/v1/sources/import", {"root": data})
         t3 = time.time() * 1000
-        d.get(f"{base}/tables/data.orders")
-        w.until(EC.element_to_be_clickable((By.XPATH, "//button[@role='tab'][normalize-space()='Push']"))).click()
+        # before the new look Sign in opens the page itself and offers it again; in the new look it offers the link
+        old = old_look(d)
+        d.get(f"{base}/tables/data.orders" if old else f"{base}/data/data.orders")
+        w.until(
+            EC.element_to_be_clickable(
+                (By.XPATH, "//button[@role='tab'][normalize-space()='Push' or normalize-space()='Cloud']")
+            )
+        ).click()
         w.until(EC.element_to_be_clickable((By.XPATH, "//button[normalize-space()='Sign in']"))).click()
-        got = browser_got("/v1/device/authorize", 15)
-        w.until(EC.element_to_be_clickable((By.XPATH, "//a[normalize-space()='Open the sign-in page again']"))).click()
+        got = browser_got("/v1/device/authorize", 15) if old else None
+        again = "Open the sign-in page again" if old else "Open the sign-in page"
+        w.until(EC.element_to_be_clickable((By.XPATH, f"//a[normalize-space()='{again}']"))).click()
         time.sleep(1)
         n = opened.read_text().count("/v1/device/authorize") if opened.exists() else 0
         item(
-            "Sign in (push) and 'Open the sign-in page again' open the sign-in page in the system browser",
-            got and n >= 2 and len(d.window_handles) == handles and d.current_url.startswith(base),
+            f"Sign in (push) and '{again}' open the sign-in page in the system browser",
+            (got or not old)
+            and n >= (2 if old else 1)
+            and len(d.window_handles) == handles
+            and d.current_url.startswith(base),
             f"after Sign in the browser got it {got}; sign-in pages opened in the browser: {n}; windows "
             f"{len(d.window_handles)}; our window still on the engine {d.current_url.startswith(base)}; "
             f"log {logs_since(t3, leaving)}",
@@ -1063,7 +1096,7 @@ def check_outside_webdriver():
 
         # Download CSV from the SQL screen
         t2 = time.time() * 1000
-        d.get(f"{base}/sql?table=data.orders")
+        d.get(f"{base}/sql?table=data.orders" if old else f"{base}/queries?table=data.orders")
         w.until(EC.element_to_be_clickable((By.XPATH, "//button[normalize-space()='Download CSV']"))).click()
         hit = wait_log(t2, r"download finished: .*", 30)
         time.sleep(1)
@@ -1516,6 +1549,99 @@ def check_cli_and_app():
     shutil.rmtree(dest, ignore_errors=True)
 
 
+def check_pick_and_drop():
+    """The one shell function the engine's page gets (window.resinkDesktop.pickPath) and dropped paths, on all three
+    systems without WebDriver: the shell's test hooks inject the dialog's answers and a drop, and a probe script
+    writes what every call returned into the page title, which the shell logs. A second local origin, let into the
+    window by a test hook, must get nothing."""
+    import http.server
+    import threading
+
+    site = Path(ARGS.scratch) / "foreign-site"
+    site.mkdir(parents=True, exist_ok=True)
+    (site / "index.html").write_text("<!doctype html><title>foreign</title><p>another local page</p>")
+
+    class Quiet(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **k):
+            super().__init__(*a, directory=str(site), **k)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    foreign = srv.server_address[1]
+    folder = str(Path(ARGS.fixtures) / "data")
+    odd = Path(ARGS.scratch) / "a folder with 'quotes' & spaces"  # a name valid on all three systems
+    odd.mkdir(parents=True, exist_ok=True)
+    dropped = [str(Path(ARGS.fixtures) / "data" / "orders.csv"), str(odd)]
+    home = fresh_home("pick")
+    app = App(
+        home,
+        "pick",
+        env_extra={
+            "RESINK_DESKTOP_TEST_PROBE": "1",
+            "RESINK_DESKTOP_TEST_FOREIGN_PORT": str(foreign),
+            "RESINK_DESKTOP_TEST_PICK_FOLDER": folder,
+            "RESINK_DESKTOP_TEST_PICK_FILE": "cancel",
+            "RESINK_DESKTOP_TEST_DROP": json.dumps(dropped),
+        },
+    )
+
+    def item(what, ok, evidence):
+        record(f"choose files and folders: {what}", ok, evidence)
+
+    try:
+        if app.wait_ready() is None:
+            item("the app starts", False, "no UI")
+            return
+        engine = f"http://127.0.0.1:{app.port}"
+        probes: dict = {}
+        drop = None
+        end = time.time() + 40
+        while time.time() < end and (len(probes) < 2 or drop is None):
+            for line in logs_since(app.t_ms, r"page title: rc-"):
+                body = line.split("page title: ", 1)[1]
+                if body.startswith("rc-probe:"):
+                    r = json.loads(body[len("rc-probe:") :])
+                    probes[r.get("origin")] = r
+                elif body.startswith("rc-dropped:"):
+                    drop = json.loads(body[len("rc-dropped:") :])
+            time.sleep(0.3)
+        mine = probes.get(engine, {})
+        other = probes.get(f"http://127.0.0.1:{foreign}", {})
+        denied = lambda r: isinstance(r, dict) and "err" in r  # noqa: E731
+        item(
+            "the engine's page picks a folder (the injected answer) and gets null for a cancelled file",
+            mine.get("api") == "object"
+            and mine.get("folder") == {"ok": folder}
+            and mine.get("file") == {"ok": None}
+            and denied(mine.get("other")),
+            f"api {mine.get('api')}; folder {mine.get('folder')}; file {mine.get('file')}; other kind "
+            f"{mine.get('other')}",
+        )
+        item(
+            "the engine's page gets nothing else from the shell (restart, dialog and file plugins refused)",
+            bool(mine) and all(denied(mine.get(k)) for k in ("restart", "dialog", "fs")),
+            f"restart {mine.get('restart')}; dialog {mine.get('dialog')}; fs {mine.get('fs')}",
+        )
+        item(
+            "another local page in the same window gets nothing: no resinkDesktop, every command refused",
+            bool(other)
+            and other.get("api") == "undefined"
+            and all(denied(other.get(k)) for k in ("direct", "restart", "dialog", "fs")),
+            f"{json.dumps(other)[:400] if other else 'the other page never reported'}",
+        )
+        item(
+            "dropped paths reach the engine's page as resink:paths-dropped",
+            drop == dropped,
+            f"got {drop!r}; {logs_since(app.t_ms, r'paths dropped|drop ignored')}",
+        )
+    finally:
+        app.quit()
+        srv.shutdown()
+
+
 def check_single_instance():
     home = fresh_home("single")
     app = App(home, "single-1")
@@ -1750,6 +1876,7 @@ def main():
         "memory": check_idle_memory,
         "single": check_single_instance,
         "cli": check_cli_and_app,
+        "pick": check_pick_and_drop,
         "window": check_one_window,
         "killimport": check_kill_during_import,
         "error": check_start_error,
