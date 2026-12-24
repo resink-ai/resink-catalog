@@ -223,7 +223,7 @@ def read_csv_notes(
 
             def parse(content: str) -> pa.Table:
                 utf8.write_text(content, encoding="utf-8", newline="")
-                return duckdb.read_csv(str(utf8), sample_size=-1, ignore_errors=False, header=True).to_arrow_table()
+                return _duck_csv(utf8, sample_size=-1, ignore_errors=False, header=True)
 
         try:
             table = parse(text)
