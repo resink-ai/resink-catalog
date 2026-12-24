@@ -24,6 +24,8 @@ from .iceberg_rest import build_router
 from .mcp_server import build_server
 from .query import QueryError
 from .readers import detect_format
+from .restore_live import LiveRestore
+from .restore_live import build_router as build_restore_router
 
 PUBLIC_PATHS = frozenset({"/healthz"})
 PROTECTED_PREFIXES = ("/api/", "/iceberg/", "/mcp")  # everything else is the page's own static files
@@ -159,6 +161,25 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
 
     mcp_app = build_server(catalog).streamable_http_app(streamable_http_path="/")
     cloud = CloudUi(catalog)
+    home_dir = Path(home) if home else default_home()
+    app.state.hold = None  # serve hands its lock over (cli.serve), so a restore can give it up and take it back
+    app.state.cloud_jobs = lambda: cloud.jobs
+    live = LiveRestore(app, home_dir)
+    app.state.restore = live
+
+    @app.middleware("http")
+    async def restore_gate(request: Request, call_next):
+        """While a restore runs, nothing else reads or writes the catalog (inside the token check)."""
+        path = request.url.path
+        if not (path + "/").startswith(PROTECTED_PREFIXES):
+            return await call_next(request)
+        rid = live.enter(path)
+        if isinstance(rid, str):
+            return JSONResponse({"detail": rid}, status_code=503, headers={"Retry-After": "2"})
+        try:
+            return await call_next(request)
+        finally:
+            live.leave(rid)
 
     @app.middleware("http")
     async def require_token(request: Request, call_next):
@@ -198,7 +219,8 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
             on_drop=lambda name: catalog()._table_dropped(name),
         )
     )
-    app.include_router(connect.build_router(Path(home) if home else default_home()))  # the Claude desktop app
+    app.include_router(connect.build_router(home_dir))  # the Claude desktop app
+    app.include_router(build_restore_router(live))  # back up and restore, from the app's own page only
     app.mount("/mcp", mcp_app)  # MCP over HTTP, behind the same token as every other route
 
     @app.exception_handler(ImportErrorForUser)

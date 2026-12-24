@@ -76,11 +76,14 @@ def serve(home: Path, port: int, open_browser: bool) -> None:  # noqa: PLR0913
     print(f"resink-catalog {__version__} listening on {url}", flush=True)
     if open_browser:
         webbrowser.open(url)
-    config = uvicorn.Config(create_app(token, home), log_level="warning")
+    app = create_app(token, home)
+    app.state.hold = hold  # a restore from the app gives it up for the exclusive lock and takes it back
+    config = uvicorn.Config(app, log_level="warning")
     try:
         uvicorn.Server(config).run(sockets=[sock])
     finally:
-        hold.release()
+        if app.state.hold is not None:
+            app.state.hold.release()
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -234,7 +234,7 @@ def _stage(src: Path, stage: Path, manifest: dict) -> None:
         raise BackupError(f"the backup does not contain {len(missing)} table metadata file(s), e.g. {missing[0]}")
 
 
-def restore(src: Path | str, home: Path | str, replace: bool = False) -> dict:
+def restore(src: Path | str, home: Path | str, replace: bool = False, locked: bool = False) -> dict:
     """Restore the backup `src` into `home`. Refuses a home that already has a catalog unless `replace` is set, in which
     case the old catalog.db (with its -wal/-shm/-journal files) and warehouse are moved into a new
     `.restore-replaced-*` directory, never deleted. Refuses while any process has the catalog open. All-or-nothing:
@@ -251,7 +251,7 @@ def restore(src: Path | str, home: Path | str, replace: bool = False) -> dict:
     if (home / "catalog.db").exists() and not replace:
         raise BackupError(f"{home} already has a catalog; pass --replace to move it aside and restore")
     try:
-        lock = CatalogLock(home, exclusive=True)
+        lock = None if locked else CatalogLock(home, exclusive=True)  # `locked`: the caller holds it (live restore)
     except CatalogInUse:
         raise BackupError(
             in_use_message(home)
@@ -266,7 +266,8 @@ def restore(src: Path | str, home: Path | str, replace: bool = False) -> dict:
             raise BackupError(f"{home} already has a catalog; pass --replace to move it aside and restore")
         manifest = _swap_in(src, home, manifest)
     finally:
-        lock.release()
+        if lock is not None:
+            lock.release()
     return manifest
 
 
