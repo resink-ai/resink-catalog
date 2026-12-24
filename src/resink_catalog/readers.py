@@ -847,13 +847,10 @@ def raw_number_marks(path: Path) -> dict[str, set[str]]:
     with tempfile.TemporaryDirectory() as tmp:
         utf8 = Path(tmp) / "data.csv"
         utf8.write_text(text, encoding="utf-8", newline="")
-        con = duckdb.connect()  # a connection of its own: the module's default one is shared by threads
         try:
-            return _column_marks(con.read_csv(str(utf8), sample_size=-1, all_varchar=True).to_arrow_table())
+            return _column_marks(_duck_csv(utf8, sample_size=-1, all_varchar=True))
         except duckdb.Error:
             return {}
-        finally:
-            con.close()
 
 
 def _mark_question(name: str, values: list[str]) -> dict:
