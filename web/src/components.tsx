@@ -19,8 +19,8 @@ export function columnKinds(columns: string[], rows: unknown[][]): ("num" | "dat
   });
 }
 
-/** A table of rows. A cell is right aligned when it is a number, or when `types` says its column is one (an exact amount
- * comes as text). */
+/** A table of rows. A cell is right aligned when it is a number or a date, or when `types` says its column is a number
+ * (an exact amount comes as text). */
 export function DataTable({ columns, rows, caption, types }: { columns: string[]; rows: unknown[][]; caption?: string; types?: string[] }) {
   if (columns.length === 0) return <p className="muted">No columns.</p>;
   const kinds = columnKinds(columns, rows);

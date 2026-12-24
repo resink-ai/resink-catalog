@@ -464,15 +464,17 @@ test("a SQLite table shows its database and table, and a skipped file shows why 
     "GET /api/v1/sources": sources,
   });
   render(<FoldersView go={() => {}} />);
-  expect((await screen.findAllByText("shop.sqlite")).length).toBe(2); // the table and the view of that database
-  expect(screen.getByText("› orders")).toBeInTheDocument();
+  // the database is one entry: its own row, its tables under it
+  const db = await screen.findByRole("rowheader", { name: /^shop\.sqlite/ });
+  expect(db).toHaveTextContent("shop.sqlite database · 1 table, 1 not imported (see below)");
+  expect(screen.getByRole("row", { name: /^orders shop\.orders/ })).toBeInTheDocument();
   const aside = screen.getByRole("list", { name: "Not imported from d" }); // information, under the table
   expect(screen.getByText("Not imported: 2, and why")).toBeInTheDocument();
-  expect(within(aside).getByText(/a view: the catalog has tables, not views/)).toBeInTheDocument();
+  expect(within(aside).getByRole("list", { name: "Not imported from shop.sqlite" })).toHaveTextContent(/^Table big_orders: a view: the catalog has tables, not views/);
   expect(within(aside).getByText(/spreadsheet: export it as CSV/)).toBeInTheDocument();
-  expect(screen.getAllByRole("row")).toHaveLength(2); // header + the one table; the skipped ones are not rows to act on
+  expect(screen.getAllByRole("row")).toHaveLength(3); // header, the database, its one table; skipped ones are not rows to act on
   expect(screen.getAllByRole("button", { name: "Review" })).toHaveLength(1); // only the table can be reviewed
-  expect(screen.getByRole("button", { name: "Import 1 file" })).toBeInTheDocument(); // skipped files are not pending
+  expect(screen.getByRole("button", { name: "Import 1 table" })).toBeInTheDocument(); // skipped ones are not pending
 });
 
 // ---------- rename, drop, and files whose table was dropped ----------

@@ -232,8 +232,7 @@ test("exact amounts come as text: their type makes them numbers, right aligned a
   expect(points(money, "day", "total", "bar").pts.map((p) => p.y)).toEqual([1234.5, 10]);
   render(<DataTable caption="Money" columns={money.columns} types={money.types} rows={money.rows} />);
   const cells = within(screen.getByRole("table", { name: "Money" })).getAllByRole("cell");
-  // the amounts by their type; the days because dates are right aligned too; the zip codes stay text
-  expect(cells.map((c) => c.className)).toEqual(["num", "num", "", "num", "num", ""]);
+  expect(cells.map((c) => c.className)).toEqual(["num", "num", "", "num", "num", ""]); // dates read down as well
   expect(cells[1]).toHaveTextContent("1234.50"); // as exact as it came
 });
 

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type Author, type Details, type Explore, type Note, type Sample, type TableInfo } from "./api";
 import { Badge, DataTable, ErrorNote, statusTone, statusWords, typeWords } from "./components";
-import { bytes, fileName, plural } from "./format";
+import { bytes, fileName, partName, plural } from "./format";
 import { Icon } from "./icons";
 import { importNotes } from "./importNotes";
 import { ProfilePanel } from "./ProfilePanel";
@@ -43,7 +43,7 @@ export function TablesView({ selected, go }: { selected: string | null; go: (to:
         <h2>Data sets</h2>
         {empty && (
           <p className="muted">
-            No data yet. Add a folder of CSV, Parquet or SQLite files under <a href="/data/folders" onClick={(e) => { e.preventDefault(); go("/data/folders"); }}>Folders</a>.
+            No data yet. Add a folder of Excel, CSV, Parquet or SQLite files under <a href="/data/folders" onClick={(e) => { e.preventDefault(); go("/data/folders"); }}>Folders</a>.
           </p>
         )}
         {!empty && <Tree data={data} selected={selected} go={go} />}
@@ -329,7 +329,7 @@ export function DetailsPanel({ d, go }: { d: Details; go?: (to: string) => void 
           {d.sources.map((s) => (
             <li key={s.id}>
               <code title={s.path}>{fileName(s.path)}</code>
-              {s.member ? ` (${s.member})` : ""} <Badge tone={statusTone(s.status)}>{statusWords(s.status)}</Badge>{" "}
+              {s.member ? `, ${partName(s.path, s.member)}` : ""} <Badge tone={statusTone(s.status)}>{statusWords(s.status)}</Badge>{" "}
               <a href="/data/folders" onClick={(e) => { e.preventDefault(); go?.("/data/folders"); }}>Open in Folders</a>
             </li>
           ))}

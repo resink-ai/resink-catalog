@@ -2,10 +2,10 @@ import { useEffect, useState } from "react";
 import { api, type Overview, type Source } from "./api";
 import { Icon } from "./icons";
 import { importNotes } from "./importNotes";
-import { attention } from "./attention";
+import { attention, spreadsheetText, unreadSpreadsheets } from "./attention";
 import { attentionText } from "./Health";
 import { Badge, ErrorNote } from "./components";
-import { bytes, fileName } from "./format";
+import { bytes, fileName, partName, sourceName } from "./format";
 import { questionLink } from "./QuestionPanel";
 import { Welcome } from "./Welcome";
 
@@ -21,7 +21,9 @@ export function Home({ go }: { go: (to: string) => void }) {
   const [waiting, setWaiting] = useState<Source[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [cloud, setCloud] = useState(false);
+  const [unread, setUnread] = useState<Source[]>([]); // spreadsheets the app could not read: one calm line
   useEffect(() => {
+    api.sources().then((all) => setUnread(unreadSpreadsheets(all)), () => setUnread([]));
     api.overview().then(setOv).catch((e) => setError(e.message));
     api.questions().then(setWaiting).catch(() => setWaiting([]));
     api.cloud().then((c) => setCloud(c.signed_in), () => setCloud(false));
@@ -74,6 +76,11 @@ export function Home({ go }: { go: (to: string) => void }) {
           </span>
         </div>
       )}
+      {unread.length > 0 && (
+        <p className="home-aside" aria-label="Spreadsheets not imported">
+          <span className="muted">{spreadsheetText(unread)}</span> {link(`/data/folders?source=${unread[0].id}`, "See why in Folders")}
+        </p>
+      )}
       <div className="stats" aria-label="Counts">
         {stat(c.namespaces === 1 ? "folder" : "folders", c.namespaces.toLocaleString())}
         {stat(c.tables === 1 ? "data set" : "data sets", c.tables.toLocaleString())}
@@ -92,7 +99,8 @@ export function Home({ go }: { go: (to: string) => void }) {
                     {todo.waiting.map((w) => (
                       <li key={w.id} className="small">
                         <code>{fileName(w.path)}</code>
-                        {w.member ? ` (${w.member})` : ""} {link(questionLink(w.id), "Answer the question", `Answer the question about ${fileName(w.path)}`)}
+                        {w.member ? `, ${partName(w.path, w.member)}` : ""}{" "}
+                        {link(questionLink(w.id), "Answer the question", `Answer the question about ${sourceName(w.path, w.member)}`)}
                       </li>
                     ))}
                   </ul>
@@ -105,7 +113,7 @@ export function Home({ go }: { go: (to: string) => void }) {
                     {p.items.map((i) => (
                       <li key={i.id} className="small">
                         {link(`/data/folders?source=${i.id}`, <code>{fileName(i.path)}</code>, `Open ${fileName(i.path)} in Folders`)}
-                        {i.member ? ` (${i.member})` : ""} <span className="muted">{i.why ?? ""}</span>
+                        {i.member ? `, ${partName(i.path, i.member)}` : ""} <span className="muted">{i.why ?? ""}</span>
                       </li>
                     ))}
                     {p.count > p.items.length && <li className="muted small">and {p.count - p.items.length} more</li>}
