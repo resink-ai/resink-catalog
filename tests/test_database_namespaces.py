@@ -154,13 +154,13 @@ def test_add_folder_reads_only_the_start_of_a_large_csv(tmp_path, catalog, monke
     big.write_text("id,name\n" + "\n".join(f"{i},name number {i}" for i in range(120_000)) + "\n")
     assert big.stat().st_size > 2 * readers.HEAD_BYTES
     sizes = []
-    real = readers.duckdb.read_csv
+    real = readers._duck_csv
 
     def spy(path, *a, **k):
         sizes.append(__import__("os").path.getsize(path))
         return real(path, *a, **k)
 
-    monkeypatch.setattr(readers.duckdb, "read_csv", spy)
+    monkeypatch.setattr(readers, "_duck_csv", spy)
     (s,) = catalog.add_folder(tmp_path / "exports")
     assert s["status"] == "proposed" and s["target_table"] == "db.big"
     assert sizes and max(sizes) <= readers.HEAD_BYTES  # a piece of the file, never all of it

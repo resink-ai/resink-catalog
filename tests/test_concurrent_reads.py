@@ -43,8 +43,11 @@ def test_an_internal_error_is_not_called_an_unreadable_csv(tmp_path, monkeypatch
     p = tmp_path / "f.csv"
     p.write_text("a,b\n1,2\n")
 
+    class Busy(duckdb.Error):  # like ResourceInUseException, which not every DuckDB version has
+        pass
+
     def busy(path, **options):
-        raise duckdb.ResourceInUseException("connection is busy with another call")
+        raise Busy("connection is busy with another call")
 
     monkeypatch.setattr(readers, "_duck_csv", busy)
     with pytest.raises(ReadError) as e:
