@@ -43,7 +43,7 @@ def fails(cat, sql, **kw) -> QueryError:
         (
             "select sum(customer) from shop.orders",
             'sum adds up numbers, and "customer" is a text column. If it holds numbers, change them first: '
-            "sum(TRY_CAST(customer AS DECIMAL(18, 2))).",
+            "sum(CAST(customer AS DECIMAL(18, 4))).",
             "No function matches the given name and argument types 'sum(VARCHAR)'",
         ),
         ("select avg(customer) from orders", 'avg works on numbers, and "customer" is a text column.', "avg(VARCHAR)"),
@@ -85,3 +85,33 @@ def test_the_api_sends_the_sentence_with_the_details(cat, tmp_path):
     assert body["details"].startswith('Binder Error: Referenced column "amout" not found in FROM clause!')
     r = client.post("/api/v1/query", json={"sql": "select 1; select 2"})  # a refusal of ours: nothing more to say
     assert r.status_code == 400 and "details" not in r.json()
+
+
+@pytest.fixture
+def texts(tmp_path):
+    c = Catalog(tmp_path / "texts")
+    c.write_table(
+        "shop.prices",
+        pa.table(
+            {"id": [1, 2, 3], "ok": ["1.5", "1.239", "2"], "comma": ["1.5", "1,234.50", "2"], "na": ["1.5", "n/a", "2"]}
+        ),
+    )
+    yield c
+    c.close()
+
+
+def test_the_advice_for_adding_up_text_is_exact_and_never_skips_a_value(texts):
+    said = str(fails(texts, "select sum(ok) from shop.prices"))
+    advice = said.rsplit("change them first: ", 1)[1].rstrip(".")
+    assert advice == "sum(CAST(ok AS DECIMAL(18, 4)))" and "TRY_CAST" not in said
+    # followed to the letter: 1.239 is not rounded
+    assert texts.query_json(f"select {advice} as s from shop.prices")["rows"] == [[4.739]]  # not 4.74
+
+
+@pytest.mark.parametrize("column, value", [("comma", "1,234.50"), ("na", "n/a")])
+def test_a_value_that_is_not_a_number_stops_the_sum_and_is_named(texts, column, value):
+    e = fails(texts, f"select sum(CAST({column} AS DECIMAL(18, 4))) from shop.prices")
+    assert str(e).startswith(f'"{value}" in the column "{column}" cannot be read as a number, so the query stopped'), (
+        str(e)
+    )
+    assert e.details and "Conversion Error" in e.details and value in e.details

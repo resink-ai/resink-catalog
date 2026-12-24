@@ -298,9 +298,31 @@ def _explain(catalog: IcebergCatalog, error: str, namespace: str | None, sql: st
         what = f'"{column}" is a text column' if column else "this is text"
         simple = column and re.fullmatch(r"[a-z_][a-z0-9_]*", column)
         written = column if simple else f'"{column}"' if column else "column"
-        cast = f"{fn}(TRY_CAST({written} AS DECIMAL(18, 2)))"
+        # CAST, not TRY_CAST: a value that is not a number stops the query (and is then named) instead of being left
+        # out of the sum without a word; 4 decimals, as the import uses, so 1.239 is not rounded
+        cast = f"{fn}(CAST({written} AS DECIMAL(18, 4)))"
         does = "adds up numbers" if fn == "sum" else "works on numbers"
         return f"{fn} {does}, and {what}. If it holds numbers, change them first: {cast}."
+    m = re.search(
+        r"Could not convert string ['\"](.*?)['\"] to (\w+)(?:\([\d, ]+\))?(?: when casting from source column (\S+))?",
+        first,
+    )
+    if m:
+        value, to, column = m.group(1), m.group(2).upper(), m.group(3)
+        kind = (
+            "a number"
+            if re.match(r"DECIMAL|DOUBLE|FLOAT|REAL|U?(TINY|SMALL|BIG|HUGE)?INT", to)
+            else "a date"
+            if to in ("DATE", "TIMESTAMP", "TIMESTAMP WITH TIME ZONE", "TIME")
+            else "yes or no"
+            if to in ("BOOLEAN", "BOOL")
+            else to
+        )
+        where = f' in the column "{column}"' if column else ""
+        return (
+            f'"{value}"{where} cannot be read as {kind}, so the query stopped rather than leave it out. '
+            "Change such values first, or leave those rows out on purpose with WHERE."
+        )
     m = re.search(r'Table with name "?([^"\s!]+)"? does not exist', first)
     if m:
         name = m.group(1)
