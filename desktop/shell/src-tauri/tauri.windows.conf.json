@@ -3,6 +3,12 @@
   "bundle": {
     "resources": {
       "engine/": "engine/"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerHooks": "./windows/hooks.nsh"
+      }
     }
   }
 }

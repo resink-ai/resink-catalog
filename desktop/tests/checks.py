@@ -1832,6 +1832,79 @@ def check_token_not_logged():
     )
 
 
+def check_engine_in_use():
+    """Windows: Claude keeps `resink-catalog-engine.exe mcp` of the installed engine running, so an upgrade cannot
+    replace the engine's files. The installer (shell/src-tauri/windows/hooks.nsh) must notice, never stop that
+    process, and leave everything as it was; a silent install stops with an error. The app's own engine, an engine of
+    another install folder and an install over the same version do not stop it."""
+    if not IS_WIN or not (ARGS.upgrade_to and ARGS.downgrade_to):
+        return
+    exe = Path(ARGS.engine_dir) / "resink-catalog-engine.exe"
+    version_file = Path(ARGS.install_dir) / "app-version.txt"
+    version = lambda: version_file.read_text().strip() if version_file.exists() else None  # noqa: E731
+    other = Path(ARGS.scratch) / "another-install"
+    shutil.rmtree(other, ignore_errors=True)
+    shutil.copytree(ARGS.engine_dir, other / "engine")
+
+    def mcp(program: Path, tag: str) -> subprocess.Popen:
+        """An MCP client's engine: started from the installed program, kept alive by an open stdin, as Claude does."""
+        env = dict(os.environ, RESINK_CATALOG_HOME=str(fresh_home(tag)))
+        return subprocess.Popen(
+            [str(program), "mcp"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env
+        )
+
+    def stop(p: subprocess.Popen) -> None:
+        if p.poll() is None:
+            p.stdin.close()
+            try:
+                p.wait(15)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
+    app = App(fresh_home("inuse-app"), "inuse-app")  # first: a new App waits for engines left over
+    claude = mcp(exe, "inuse-claude")
+    foreign = mcp(other / "engine" / "resink-catalog-engine.exe", "inuse-foreign")
+    try:
+        app.wait_ready()
+        time.sleep(2)
+        v0 = version()
+        t = time.time()
+        r = ARGS.install(ARGS.upgrade_to)
+        blocked_s = time.time() - t
+        record(
+            "Claude uses the engine: a silent upgrade stops, changes nothing and stops no process",
+            r.returncode != 0 and version() == v0 and claude.poll() is None and app.p.poll() is None,
+            f"installer exit {r.returncode} after {blocked_s:.1f}s; installed version {v0} -> {version()}; "
+            f"Claude's engine still running {claude.poll() is None}; the app still running {app.p.poll() is None}; "
+            f"console {(r.stdout + r.stderr).strip()[:200]!r}",
+        )
+        stop(claude)
+        t = time.time()
+        r = ARGS.install(ARGS.upgrade_to)
+        record(
+            "after Claude quits, the upgrade goes through; the app's own engine and another install's do not stop it",
+            r.returncode == 0 and version() not in (None, v0) and foreign.poll() is None,
+            f"installer exit {r.returncode} after {time.time() - t:.1f}s; installed version {v0} -> {version()}; "
+            f"the other install folder's engine still running {foreign.poll() is None}; "
+            f"the app was running: closed by the installer {wait_gone(app.p.pid, 15) is not None}",
+        )
+        v1 = version()
+        r = ARGS.install(ARGS.upgrade_to)
+        record(
+            "the same installer again: installs, nothing in use",
+            r.returncode == 0 and version() == v1,
+            f"installer exit {r.returncode}; installed version {version()}",
+        )
+    finally:
+        stop(claude)
+        stop(foreign)
+        if app.p.poll() is None:
+            app.quit()
+        kill_all()
+        ARGS.install(ARGS.downgrade_to)  # the later checks expect version A installed
+        shutil.rmtree(other, ignore_errors=True)
+
+
 def check_upgrade():
     """Install A (already installed), import, quit, install B over it."""
     if not ARGS.upgrade_to:
@@ -2021,6 +2094,7 @@ def main():
         "error": check_start_error,
         "lifecycle": check_lifecycle,
         "upgrade": check_upgrade,
+        "inuse": check_engine_in_use,
         "token": check_token_not_logged,
     }
     only = [x for x in ARGS.only.split(",") if x]

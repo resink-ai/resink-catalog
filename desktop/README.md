@@ -59,6 +59,13 @@ Other things the app does:
   "Resink Catalog 0.0.4 is installed. This window still runs version 0.0.3." with **Restart now** and **Later**.
   Restart now stops the engine and starts the new version, which waits until the old one has exited. There is no
   automatic updater yet.
+- **Windows: an upgrade does not stop Claude.** Claude starts `resink-catalog-engine.exe mcp` from the installed
+  engine folder and keeps it running, and a running program's files cannot be replaced. Before it copies anything,
+  the installer looks for engines started from its own install folder by something other than the app. It never
+  stops them: it asks "Claude is using Resink Catalog. Quit Claude completely (also from the taskbar), then click
+  Retry." with **Retry** and **Cancel**. A silent install (`/S`) stops with an error and changes nothing. The app
+  itself is closed as before; its own engine ends with it, and engines of another install folder do not count
+  (`shell/src-tauri/windows/hooks.nsh`).
 - **The command line and the app together.** `resink-catalog import`, `backup`, `serve` and `mcp` work while the app
   is open on the same catalog, and the app sees what they import. `restore` and `cleanup` need the catalog to
   themselves; they refuse with "the catalog at ... is open in another program: the Resink Catalog app, ...
