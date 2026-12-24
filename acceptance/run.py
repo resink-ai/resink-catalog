@@ -1241,7 +1241,7 @@ def excel_queries(orders: str, sales: str, stock: str) -> dict:
     q = {
         f"{orders}:sums": 'SELECT count(*), sum("Subtotal"), sum("Shipping"), sum("Tax"), sum("Total"), min("Order"), '
         'max("Order"), count(*) FILTER (WHERE "Postcode" LIKE \'0%\'), typeof(min("Created")) '
-        f"FROM {orders}.orders",
+        f"FROM {orders}.{orders}",
         f"{sales}:sums": f'SELECT count(*), sum("Orders"), sum("Total"), typeof(min("Date")) FROM {sales}.{sales}',
         f"{sales}:months": f'SELECT strftime("Date", \'%Y-%m\'), count(*), sum("Orders"), sum("Total") '
         f"FROM {sales}.{sales} GROUP BY 1 ORDER BY 1",
@@ -1251,13 +1251,13 @@ def excel_queries(orders: str, sales: str, stock: str) -> dict:
     if stock:
         q |= {
             f"{stock}:sums": 'SELECT count(*), sum("On hand"), sum("Unit cost" * "On hand"), sum("Reorder level"), '
-            f'sum("Restock time (seconds)") FROM {stock}.stock',
-            f"{stock}:zeros": f'SELECT "SKU" FROM {stock}.stock WHERE "SKU" LIKE \'0%\' ORDER BY 1',
-            f"{stock}:empty": f'SELECT "SKU", "Reorder level" IS NULL, "Supplier" IS NULL FROM {stock}.stock '
+            f'sum("Restock time (seconds)") FROM {stock}.{stock}',
+            f"{stock}:zeros": f'SELECT "SKU" FROM {stock}.{stock} WHERE "SKU" LIKE \'0%\' ORDER BY 1',
+            f"{stock}:empty": f'SELECT "SKU", "Reorder level" IS NULL, "Supplier" IS NULL FROM {stock}.{stock} '
             'WHERE "Reorder level" IS NULL OR "Supplier" IS NULL ORDER BY 1',
-            f"{stock}:categories": f'SELECT "Category", count(*) FROM {stock}.stock GROUP BY 1 ORDER BY 1',
+            f"{stock}:categories": f'SELECT "Category", count(*) FROM {stock}.{stock} GROUP BY 1 ORDER BY 1',
             f"{stock}:cells": 'SELECT "SKU", CAST("Margin" AS VARCHAR), "Restock time", CAST("Supplier account" AS '
-            f'VARCHAR), CAST("Weight kg" AS VARCHAR), CAST("Counted" AS VARCHAR) FROM {stock}.stock '
+            f'VARCHAR), CAST("Weight kg" AS VARCHAR), CAST("Counted" AS VARCHAR) FROM {stock}.{stock} '
             "WHERE \"SKU\" IN ('00412', '10233') ORDER BY 1",
         }
     return q
@@ -1309,6 +1309,14 @@ def grade_excel(prod: Product, out: Path, key: dict, gen: Path) -> None:
     queries |= excel_queries("orders_2026_10_libreoffice", "sales_2026_libreoffice", "")
     queries |= {k: v for k, v in excel_queries("x", "x", "stock_1904").items() if k.startswith("stock_1904")}
     queries["suppliers"] = "SELECT count(*) FROM prices_not_calculated.suppliers"
+    queries["monthly"] = (
+        'SELECT count(*), count(DISTINCT "Order"), sum("Total"), count(DISTINCT _source_file) FROM orders.orders'
+    )
+    queries["daily"] = 'SELECT count(*), sum("Orders"), sum("Total"), typeof(min("Day")) FROM daily_2026.daily_2026'
+    queries["daily:months"] = (
+        'SELECT strftime("Day", \'%Y-%m\'), count(*), sum("Orders"), sum("Total") FROM daily_2026.daily_2026 '
+        "GROUP BY 1 ORDER BY 1"
+    )
     snap = prod.probe(queries, dump=False)
     (out / "excel-snapshot.json").write_text(json.dumps(snap, indent=1, default=str))
     by_file: dict[str, list] = {}
@@ -1343,7 +1351,7 @@ def grade_excel(prod: Product, out: Path, key: dict, gen: Path) -> None:
             f"excel:{name.removesuffix('.xlsx')}",
             f"{name}: October's orders below a merged title, without the Total row of SUM formulas; postcodes "
             "shown 00000 keep their zeros; the same orders as the October CSV export",
-            f"{prefix}.orders",
+            f"{prefix}.{prefix}",
             expected,
             got,
             by_file.get(name, []),
@@ -1444,11 +1452,56 @@ def grade_excel(prod: Product, out: Path, key: dict, gen: Path) -> None:
             f"{name}: merged categories, codes shown 00000, a margin in percent, a restock time over 24 hours, a "
             "16-digit account, #N/A and #REF! (answered: leave empty), =0.1+0.2, a date"
             + (" (1904 date system)" if "1904" in name else ""),
-            f"{t}.stock",
+            f"{t}.{t}",
             expected,
             got,
             by_file.get(name, []),
         )
+
+    want = k["monthly/orders_2026-*.xlsx"]
+    r = _rows(snap, "monthly")
+    twice = by_file.get("orders_2026-10.xlsx", [])
+    got = (
+        {"rows": r}
+        if isinstance(r, str)
+        else {"rows": r[0][0], "orders": r[0][1], "sum_Total": cents(r[0][2]), "workbooks": r[0][3]}
+    )
+    expected = {"rows": want["rows"], "orders": want["rows"], "sum_Total": want["sum_Total"], "workbooks": 3}
+    _same(
+        snap,
+        "excel:monthly",
+        "monthly/: a workbook per month is one table; the orders of 1-3 October, in two workbooks, are kept once; "
+        "no Total row; October's sheet is named otherwise",
+        "orders.orders",
+        expected,
+        got,
+        [s for n in ("orders_2026-08.xlsx", "orders_2026-09.xlsx", "orders_2026-10.xlsx") for s in by_file.get(n, [])]
+        or twice,
+    )
+    want = k["daily_2026.xlsx"]
+    r, m = _rows(snap, "daily"), _rows(snap, "daily:months")
+    got = (
+        {"days": r if isinstance(r, str) else m}
+        if isinstance(r, str) or isinstance(m, str)
+        else {
+            "days": r[0][0],
+            "orders": int(r[0][1]),
+            "sum_Total": cents(r[0][2]),
+            "Day": r[0][3],
+            "by_month": {x[0]: {"days": x[1], "orders": int(x[2]), "sum_Total": cents(x[3])} for x in m},
+        }
+    )
+    expected = {k2: want[k2] for k2 in ("days", "orders", "sum_Total", "by_month")} | {"Day": "DATE"}
+    _same(
+        snap,
+        "excel:daily_2026:months",
+        "daily_2026.xlsx: the sheets Aug, Sep and Oct (the year only in the file's name) are one table, without "
+        "their Total rows",
+        "daily_2026.daily_2026",
+        expected,
+        got,
+        by_file.get("daily_2026.xlsx", []),
+    )
 
     refused = {}
     for name in k["refused"]:

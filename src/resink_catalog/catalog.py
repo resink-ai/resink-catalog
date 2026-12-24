@@ -130,8 +130,8 @@ def _scope(path: str, member: str = "") -> str:
     """Where an answer holds: the file's folder and name pattern (and table, for a database file), so the answer
     about 'orders_2026-10.csv' also holds for 'orders_2026-11.csv' next to it."""
     p = Path(path)
-    if member and p.suffix.lower() in XLSX_SUFFIXES:  # a sheet: the sheets of its name pattern, in this workbook
-        return f"{p}::{_sheet_key(member)}"
+    if member and p.suffix.lower() in XLSX_SUFFIXES:  # a sheet: the sheets of its name pattern, in the workbooks
+        return f"{p.parent / (_group_key(p) + p.suffix.lower())}::{_sheet_key(member)}"  # of the folder's pattern
     return str(p.parent / (_group_key(p) + p.suffix.lower())) + (f"::{member}" if member else "")
 
 
@@ -1783,13 +1783,24 @@ class Catalog:
         if src["format"] not in ("csv", "parquet", "xlsx"):
             return []
         scope = _scope(src["path"], src["member"])
+        sources = self.sources()
+        p = Path(src["path"])
+        pattern = (p.parent, _group_key(p))
+        # a workbook with one sheet of data is compared with the CSV exports of its name pattern too
+        one_sheet = src["format"] == "xlsx" and not any(
+            s["path"] == src["path"] and s["id"] != src["id"] and s["status"] not in ("skipped", "forgotten")
+            for s in sources
+        )
         export = {
             s["target_table"]
-            for s in self.sources()
+            for s in sources
             if s["id"] != src["id"]
             and s["mode"] == "append"
             and s["target_table"] != src["target_table"]
-            and _scope(s["path"], s["member"]) == scope
+            and (
+                _scope(s["path"], s["member"]) == scope
+                or (one_sheet and (Path(s["path"]).parent, _group_key(Path(s["path"]))) == pattern)
+            )
         }
         notes = []
         for t in sorted(export):
@@ -3214,8 +3225,21 @@ def _plan(
 
     plans: dict[tuple[Path, str], dict] = {}
     files = [u.path for u in units if u.format in ("csv", "parquet") and u.skip is None]
+    sheets = [u for u in units if u.format == "xlsx" and u.skip is None]
     heads: dict[Path, list[str] | None] = {}
+    # a workbook with one sheet of data, named like the CSV files of an export, may be a month of that export
+    csv_keys = {(f.parent, _group_key(f)) for f in files}
+    one_sheet = _one_sheet(sheets)
+    book_of = {p: m for p, m in one_sheet.items() if (p.parent, _group_key(p)) in csv_keys}
+    if book_of:
+        from .xlsx_read import sheet_columns
+
+        for p, m in book_of.items():
+            heads[p] = sheet_columns(p, [m])[m]
+        files += list(book_of)
     for f in files:
+        if f in book_of:
+            continue
         try:
             if detect_format(f) == "csv":
                 heads[f] = csv_columns(f)
@@ -3234,7 +3258,15 @@ def _plan(
             groups[(parent, key, i, cols)] = cluster
     # members, table, mode, status, error, member name
     wanted: list[tuple[list[tuple[Path, str]], str, str, str, str | None]] = []
-    for (_, key, _i, cols), members in groups.items():
+    joined: set[Path] = set()  # workbooks that went into a CSV export
+    for (_, key, _i, cols), members in list(groups.items()):
+        books = [f for f in members if f in book_of]
+        if books and (len(books) == len(members) or "#" not in key):  # no CSV file joins them: they are sheets
+            members = [f for f in members if f not in book_of]
+            if not members:
+                continue
+        else:
+            joined.update(books)
         ns = (folders or {}).get(_database_dir(root, members[0])) or database_namespace(root, members[0])
         if not cols:
             for f in members:
@@ -3249,7 +3281,13 @@ def _plan(
                 )
         elif len(members) > 1 and "#" in key:
             wanted.append(
-                ([(m, "") for m in members], f"{ns}.{slug(key.replace('#', ''))}", "append", "proposed", None)
+                (
+                    [(m, book_of.get(m, "")) for m in members],
+                    f"{ns}.{slug(key.replace('#', ''))}",
+                    "append",
+                    "proposed",
+                    None,
+                )
             )
         else:
             for f in members:
@@ -3259,13 +3297,19 @@ def _plan(
             wanted.append(
                 ([(u.path, u.member)], f"{sqlite_namespace(u.path)}.{slug(u.member)}", "overwrite", "proposed", None)
             )
-    wanted.extend(_sheet_exports([u for u in units if u.format == "xlsx" and u.skip is None]))
+    wanted.extend(_book_exports([u for u in sheets if u.path not in joined]))
     by_table: dict[str, list[list[tuple[Path, str]]]] = defaultdict(list)
     for members, table, *_ in wanted:
         by_table[table].append(members)
     for members, table, mode, status, error in wanted:
         rivals = [m[0][0] for m in by_table[table] if m is not members]
         owner = (taken or {}).get(table)
+        if owner == str(members[0][0]) and len(members) == 1 and members[0][1] and mode == "overwrite":
+            # the workbook's table is another sheet's of it (a sheet renamed, or a second one added): this sheet is
+            # proposed under its own name, and the import decides whether it goes on in that table (`_renamed_sheet`)
+            path, member = members[0]
+            table = f"{sqlite_namespace(path)}.{slug(member)}"
+            rivals, owner = [m[0][0] for m in by_table[table] if m is not members], (taken or {}).get(table)
         if rivals or owner:
             others = [str(r) for r in rivals] + ([owner] if owner else [])
             status = "clash"
@@ -3293,23 +3337,88 @@ def _plan(
     return plans
 
 
-def _sheet_exports(units: list[_Unit]) -> list[tuple]:
-    """The sheets of a workbook as sources: one table each, except sheets whose names differ only by a period
-    (`Aug 2026`, `Sep 2026`) and whose columns match, by the rule for the files of an export (`_clusters`): they
-    share one table, and each sheet is appended to it."""
+def _one_sheet(units: list[_Unit]) -> dict[Path, str]:
+    """{workbook: its sheet} for the workbooks with one sheet of data (the others may be covers, hidden, empty)."""
+    members: dict[Path, list[str]] = defaultdict(list)
+    for u in units:
+        members[u.path].append(u.member)
+    return {p: ms[0] for p, ms in members.items() if len(ms) == 1}
+
+
+def _book_exports(units: list[_Unit]) -> list[tuple]:
+    """The sheets of the workbooks as sources. Workbooks in one folder whose names differ only by a period
+    (`sales_2026-08.xlsx`, `sales_2026-09.xlsx`) are an export, as CSV files are: their sheets match by name, or by
+    period when a sheet is named by its month (`Aug 2026` in one, `Sep 2026` in the next), then by columns
+    (`_clusters`), and each matching sheet is appended to one table. The table of a workbook with one sheet of data
+    is named after the file (`sales.sales`), not after the sheet; with several, after the sheet (`sales.orders`).
+    Other workbooks: `_sheet_exports`, one at a time."""
     from .xlsx_read import sheet_columns
 
-    out: list[tuple] = []
-    by_key: dict[tuple[Path, str], list[str]] = defaultdict(list)
+    books: dict[Path, list[str]] = defaultdict(list)
     for u in units:
-        by_key[(u.path, _sheet_key(u.member))].append(u.member)
-    for (path, key), members in by_key.items():
-        ns = sqlite_namespace(path)
-        if len(members) < 2 or "#" not in key:
-            out.extend(([(path, m)], f"{ns}.{slug(m)}", "overwrite", "proposed", None) for m in members)
+        books[u.path].append(u.member)
+    by_pattern: dict[tuple, list[Path]] = defaultdict(list)
+    for p in books:
+        by_pattern[(p.parent, _group_key(p))].append(p)
+    out: list[tuple] = []
+    for (_parent, key), paths in by_pattern.items():
+        if len(paths) < 2 or "#" not in key:
+            for p in paths:
+                out.extend(_sheet_exports(p, books[p]))
             continue
-        heads = sheet_columns(path, members)
-        for cols, cluster in _clusters(members, heads):
+        ns = slug(key.replace("#", " "), sqlite_namespace(paths[0]))
+        one = all(len(books[p]) == 1 for p in paths)
+        by_sheet: dict[str, list[tuple[Path, str]]] = defaultdict(list)
+        for p in sorted(paths):
+            for m in books[p]:
+                by_sheet["" if one else _sheet_key(m)].append((p, m))
+        for skey, items in by_sheet.items():
+            heads: dict[tuple[Path, str], list[str] | None] = {}
+            for p in sorted({p for p, _ in items}):
+                cols = sheet_columns(p, [m for q, m in items if q == p])
+                heads.update({(p, m): c for m, c in cols.items()})
+            for cols, cluster in _clusters(items, heads):
+                if not cols or len(cluster) < 2:
+                    for p, m in cluster:
+                        name = slug(p.stem) if len(books[p]) == 1 else slug(m)
+                        out.append(([(p, m)], f"{sqlite_namespace(p)}.{name}", "overwrite", "proposed", None))
+                else:
+                    table = ns if one or "#" in skey else slug(cluster[0][1])
+                    out.append((cluster, f"{ns}.{table}", "append", "proposed", None))
+    return out
+
+
+def _named_by_period(member: str) -> bool:
+    """A sheet named by a period (`Aug 2026`, `2026-10`, `Oct`, `Q3`), not merely with digits (`Sheet1`)."""
+    stem = rp.base_stem(member)
+    return bool(rp.NAMED_PERIOD.search(stem) or rp.PERIOD.search(stem) or rp.PERIOD_WORD.search(stem))
+
+
+def _sheet_exports(path: Path, members: list[str]) -> list[tuple]:
+    """The sheets of one workbook as sources: one table each, named after the sheet, or after the workbook when it
+    has one sheet of data (`sales_2026.sales_2026`, not `sheet1`); a lone sheet named by its period (`Oct`) is the
+    first sheet of an export, appended to the table the export's sheets will share. Sheets whose names differ only
+    by a period (`Aug 2026`, `Sep 2026`) and whose columns match share one table, by the rule for the files of an
+    export (`_clusters`), and each sheet is appended to it."""
+    from .xlsx_read import sheet_columns
+
+    ns = sqlite_namespace(path)
+    if len(members) == 1:
+        (m,) = members
+        if _named_by_period(m):  # `Oct`: the first sheet of an export, so the next month's sheet goes on in its table
+            rest = _sheet_key(m).replace("#", " ").strip()
+            return [([(path, m)], f"{ns}.{slug(rest) if rest else slug(path.stem)}", "append", "proposed", None)]
+        return [([(path, m)], f"{ns}.{slug(path.stem)}", "overwrite", "proposed", None)]
+    out: list[tuple] = []
+    by_key: dict[str, list[str]] = defaultdict(list)
+    for m in members:
+        by_key[_sheet_key(m)].append(m)
+    for key, group in by_key.items():
+        if len(group) < 2 or "#" not in key:
+            out.extend(([(path, m)], f"{ns}.{slug(m)}", "overwrite", "proposed", None) for m in group)
+            continue
+        heads = sheet_columns(path, group)
+        for cols, cluster in _clusters(group, heads):
             if not cols or len(cluster) < 2:
                 out.extend(([(path, m)], f"{ns}.{slug(m)}", "overwrite", "proposed", None) for m in cluster)
             else:

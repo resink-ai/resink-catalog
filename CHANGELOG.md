@@ -28,6 +28,9 @@
   when half of the smaller sheet's rows prove it, otherwise it asks, and it says how many rows leave the table. A sheet with several tables, a cover sheet and a header
   in two rows under merged cells are recognised. Reading a 100,000-row sheet takes half the memory it did (about
   300 MB in all) and a quarter less time.
+- **A workbook per month is an export.** Workbooks whose names differ only by the period (`sales_2026-08.xlsx`,
+  `sales_2026-09.xlsx`) are one table per matching sheet, as CSV files of an export are, also mixed with CSV files
+  of the same export. A workbook with one sheet of data is a table named after the file, not `sheet1`.
 - **Numbers files** are listed as skipped, with how to export them to Excel; a Numbers package is one file.
 - **Subtotal rows** between groups (`Subtotal East`, `Total for March`), in CSV files and sheets, are left out when
   their numbers prove it, with a note; otherwise the file waits.

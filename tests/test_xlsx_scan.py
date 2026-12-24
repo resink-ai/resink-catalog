@@ -200,10 +200,10 @@ def test_add_folder_proposes_each_sheet_says_why_some_are_left_out_and_ignores_l
     assert set(by) == {("Shop Book.xlsx", "Sales"), ("Shop Book.xlsx", "Old"), ("plain.csv", "")}
     assert by[("Shop Book.xlsx", "Sales")]["status"] == "proposed"
     assert by[("Shop Book.xlsx", "Old")]["status"] == "skipped"
-    assert by[("Shop Book.xlsx", "Sales")]["target_table"] == "shop_book.sales"
+    assert by[("Shop Book.xlsx", "Sales")]["target_table"] == "shop_book.shop_book"
     assert "hidden in Excel" in by[("Shop Book.xlsx", "Old")]["error"]
     assert report["ignored"] == {"(Excel lock files: the workbook is open in Excel)": 1}
-    assert sorted(r.table for r in catalog.import_folder(root)) == ["data.plain", "shop_book.sales"]
+    assert sorted(r.table for r in catalog.import_folder(root)) == ["data.plain", "shop_book.shop_book"]
 
 
 def test_a_broken_workbook_in_a_folder_is_one_skipped_source_with_the_reason(tmp_path, catalog):

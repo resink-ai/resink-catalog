@@ -1319,6 +1319,39 @@
   }
  },
  "excel": {
+  "monthly/orders_2026-*.xlsx": {
+   "rows": 208,
+   "sum_Total": "7873.58",
+   "orders_in_two_workbooks": [
+    "#1138",
+    "#1139",
+    "#1140",
+    "#1141"
+   ],
+   "workbooks": 3
+  },
+  "daily_2026.xlsx": {
+   "days": 92,
+   "orders": 213,
+   "sum_Total": "7996.32",
+   "by_month": {
+    "2026-08": {
+     "days": 31,
+     "orders": 68,
+     "sum_Total": "2646.71"
+    },
+    "2026-09": {
+     "days": 30,
+     "orders": 69,
+     "sum_Total": "2689.26"
+    },
+    "2026-10": {
+     "days": 31,
+     "orders": 76,
+     "sum_Total": "2660.35"
+    }
+   }
+  },
   "orders_2026-10.xlsx": {
    "rows": 71,
    "first_last": [

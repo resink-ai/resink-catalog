@@ -121,7 +121,8 @@ def stem_of(name: str) -> str:
 
 def period(name: str, year: int | None = None) -> tuple[int, int, int] | None:
     """The period a file name (or a sheet's) states (the last date in it), or None: digits alone are not a period.
-    A sheet is often named by its month, with its year (`Aug 2026`) or without (`Aug`, `8月`, `Q3`, `Week 32`). The
+    A sheet is often named by its month, with its year (`Aug 2026`) or without (`Aug`, `8月`, `Q3`, `Week 32`); one
+    that names none has its workbook's period (`sales_2026-08.xlsx#Sheet1` is August 2026). The
     year of such a sheet comes from the workbook's name (`sales_2026.xlsx#Aug`), otherwise from `year` (the one year
     of the dates in the sheet, when the caller knows it); otherwise the period is unknown (None), never guessed."""
     stem = base_stem(stem_of(name))
@@ -142,9 +143,9 @@ def period(name: str, year: int | None = None) -> tuple[int, int, int] | None:
     if found:
         return found
     words = list(PERIOD_WORD.finditer(stem))
-    if not words:
-        return None
     sheet = SHEET_NAME.search(name)
+    if not words:  # a sheet that names no period (`Sheet1`) has its workbook's: `sales_2026-08.xlsx`
+        return period(name[: sheet.end() - 1]) if sheet else None
     own = [int(y) for y in YEAR.findall(stem)]
     book = [int(y) for y in YEAR.findall(Path(name[: sheet.start()]).stem)] if sheet else []
     years = own or book or ([year] if year else [])

@@ -601,7 +601,26 @@ def excel(ledger: Ledger) -> dict:
         b[0] += 1
         b[1] += len(os_)
         b[2] += sum((o.total for o in os_), Z)
+    monthly = {}
+    for m in ("08", "09", "10"):
+        os_, _ = _window(ledger, f"stage1/shopify/orders_export_2026-{m}.csv")
+        monthly[m] = {o.number: o for o in os_}
+    union = {n: o for orders_of in monthly.values() for n, o in orders_of.items()}
+    twice = sorted(n for n in union if sum(n in orders_of for orders_of in monthly.values()) > 1)
+    sales = {
+        "days": len(daily_rows),
+        "orders": sum(len(v) for v in daily_rows.values()),
+        "sum_Total": s(sum((o.total for v in daily_rows.values() for o in v), Z)),
+        "by_month": {m: {"days": n, "orders": k, "sum_Total": s(t)} for m, (n, k, t) in sorted(by_month.items())},
+    }
     return {
+        "monthly/orders_2026-*.xlsx": {
+            "rows": len(union),
+            "sum_Total": s(sum((o.total for o in union.values()), Z)),
+            "orders_in_two_workbooks": [f"#{n}" for n in twice],
+            "workbooks": 3,
+        },
+        "daily_2026.xlsx": sales,
         "orders_2026-10.xlsx": {
             "rows": len(orders),
             "first_last": [f"#{min(o.number for o in orders)}", f"#{max(o.number for o in orders)}"],
@@ -613,10 +632,7 @@ def excel(ledger: Ledger) -> dict:
             "same_orders_as": "stage1/shopify/orders_export_2026-10.csv",
         },
         "sales_2026.xlsx": {
-            "days": len(daily_rows),
-            "orders": sum(len(v) for v in daily_rows.values()),
-            "sum_Total": s(sum((o.total for v in daily_rows.values() for o in v), Z)),
-            "by_month": {m: {"days": n, "orders": k, "sum_Total": s(t)} for m, (n, k, t) in sorted(by_month.items())},
+            **sales,
             "products": len(ledger.products),
             "product_skus_with_leading_zero": [p.sku for p in ledger.products if p.sku.startswith("0")],
             "not_tables": {

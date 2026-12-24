@@ -9,6 +9,10 @@ What a shop keeps in Excel, with what Excel files hold that CSV files do not:
 - `stock.xlsx` and `stock_1904.xlsx` (the same, in the 1904 date system of old Mac workbooks): a category merged down
   its rows, codes shown `00000`, a margin in percent, a restock time `[h]:mm` above 24 hours, a 16-digit supplier
   account typed as a number, `#N/A` in a text column, `#REF!` in a number column, `=0.1+0.2`, and a date.
+- `daily_2026.xlsx`: daily sales on sheets named by the month alone (`Aug`, `Sep`, `Oct`), each with a Total row
+  of `SUM` formulas, and a notes sheet: the year is only in the workbook's name.
+- `monthly/`: a workbook per month (`orders_2026-08.xlsx` to `-10`), one sheet of orders each, with a Total row; the
+  September export runs to 3 October, so those orders are in two workbooks, and October's sheet is named otherwise.
 - `refused/`: files no import may read as data: a truncated copy, a workbook part with a DOCTYPE, an encrypted file
   (an OLE container), Excel's `~$` lock file, and a sheet whose formula has no saved result next to a good sheet.
 """
@@ -183,6 +187,62 @@ def refused(ledger: Ledger, folder: Path, stock: Path) -> list[Path]:
     return out
 
 
+MONTHLY = {  # a workbook per month, as the shop saves its order exports: the windows of the CSV exports
+    "orders_2026-08.xlsx": ("orders_export_2026-08.csv", "Orders"),
+    "orders_2026-09.xlsx": ("orders_export_2026-09.csv", "Orders"),  # 1-3 October again, as the CSV export has
+    "orders_2026-10.xlsx": ("orders_export_2026-10.csv", "Orders Oct"),  # the sheet named otherwise this month
+}
+MONTH_SHEETS = [("Aug", 8), ("Sep", 9), ("Oct", 10)]  # sheets named by the month alone; the year is in the name
+
+
+def monthly_books(ledger: Ledger, folder: Path) -> list[Path]:
+    """`monthly/`: one workbook per month, one sheet of orders each, with a Total row of SUM formulas."""
+    from .exports import ORDER_EXPORTS
+
+    out = []
+    for name, (export, sheet) in MONTHLY.items():
+        spec = ORDER_EXPORTS[export]
+        start, end = _utc(spec["start"]), _utc(spec["end"])
+        orders = [o for o in ledger.orders if start <= o.created < end]
+        rows: list[list] = [["Order", "Created", "Email", "Subtotal", "Shipping", "Tax", "Total"]]
+        for o in orders:
+            rows.append(
+                [
+                    o.name,
+                    F(o.created_local.replace(tzinfo=None), "yyyy-mm-dd hh:mm"),
+                    o.customer.email,
+                    *(F(getattr(o, a), MONEY) for a in ("subtotal", "shipping", "tax", "total")),
+                ]
+            )
+        last = len(rows)
+        total: list = ["Total", None, None]
+        for c, a in zip("DEFG", ("subtotal", "shipping", "tax", "total"), strict=True):
+            total.append(Formula(f"SUM({c}2:{c}{last})", sum((getattr(o, a) for o in orders), Decimal(0)), MONEY))
+        rows.append(total)
+        write_book(folder / name, [Sheet(sheet, rows)])
+        out.append(folder / name)
+    return out
+
+
+def month_sheets_book(ledger: Ledger, path: Path) -> None:
+    """`daily_2026.xlsx`: daily sales on sheets named Aug, Sep and Oct, each with a Total row, and a notes sheet."""
+    sheets = [Sheet("Notes", [["Daily sales"], ["The year is in the file name"]])]
+    for name, month in MONTH_SHEETS:
+        days = daily_sales(ledger, 2026, month)
+        rows: list[list] = [["Day", "Orders", "Total"]]
+        rows += [[F(d, "yyyy-mm-dd"), n, F(t, MONEY)] for d, n, t in days]
+        last = len(rows)
+        rows.append(
+            [
+                "Total",
+                Formula(f"SUM(B2:B{last})", sum(n for _, n, _ in days)),
+                Formula(f"SUM(C2:C{last})", sum((t for _, _, t in days), Decimal(0)), MONEY),
+            ]
+        )
+        sheets.append(Sheet(name, rows))
+    write_book(path, sheets)
+
+
 def write_excel(ledger: Ledger, out: Path) -> list[Path]:
     """Write the shop's workbooks to `out` (the `excel` folder). Returns the files written."""
     out.mkdir(parents=True, exist_ok=True)
@@ -190,5 +250,7 @@ def write_excel(ledger: Ledger, out: Path) -> list[Path]:
     sales_book(ledger, out / "sales_2026.xlsx")
     stock_book(ledger, out / "stock.xlsx")
     stock_book(ledger, out / "stock_1904.xlsx", date1904=True)
+    month_sheets_book(ledger, out / "daily_2026.xlsx")
     files = [out / n for n in ("orders_2026-10.xlsx", "sales_2026.xlsx", "stock.xlsx", "stock_1904.xlsx")]
+    files += [out / "daily_2026.xlsx", *monthly_books(ledger, out / "monthly")]
     return files + refused(ledger, out / "refused", out / "stock.xlsx")

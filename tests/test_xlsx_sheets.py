@@ -251,9 +251,9 @@ def test_three_shared_rows_of_two_hundred_do_not_prove_a_renamed_sheet(tmp_path,
     assert (r.outcome, r.question["kind"]) == ("waiting", "sheet_renamed")
     assert "3 of the 203 rows of the smaller sheet are the same" in r.question["text"]
     assert "200 of the 203 rows of London are not in Paris" in r.question["text"]
-    assert catalog.query_json("SELECT count(*) FROM stock.london")["rows"] == [[203]]  # nothing written over it
+    assert catalog.query_json("SELECT count(*) FROM stock.stock")["rows"] == [[203]]  # nothing written over it
     [res] = catalog.answer(r.source_id, "same")
-    assert res.table == "stock.london"
+    assert res.table == "stock.stock"
     assert any("200 of the 203 rows of London are not in Paris" in n and "earlier snapshot" in n for n in res.notes)
 
 
@@ -276,7 +276,7 @@ def test_half_of_the_smaller_sheet_and_three_different_rows_prove_a_renamed_shee
         {"London": BRANCH + branch("l", 6)},
         {"Paris": BRANCH + branch("l", 3) + branch("p", 2)},
     )
-    assert (r.table, r.outcome) == ("stock.london", "updated")
+    assert (r.table, r.outcome) == ("stock.stock", "updated")
     assert any(
         "sheet London is now called Paris (6 of the 8 rows of the smaller sheet are the same)" in n
         and "3 of the 9 rows of London are not in Paris" in n
@@ -309,9 +309,9 @@ def test_a_renamed_sheet_without_proof_waits_and_each_choice_ends_the_waiting(tm
     [res] = catalog.answer(r.source_id, choice)
     assert res.outcome in ("created", "updated")
     if choice == "same":
-        assert res.table == "shop.stock" and catalog.query_json("SELECT count(*) FROM shop.stock")["rows"] == [[3]]
+        assert res.table == "shop.shop" and catalog.query_json("SELECT count(*) FROM shop.shop")["rows"] == [[3]]
     else:
-        assert res.table == "shop.count" and catalog.query_json("SELECT count(*) FROM shop.stock")["rows"] == [[4]]
+        assert res.table == "shop.count" and catalog.query_json("SELECT count(*) FROM shop.shop")["rows"] == [[4]]
 
 
 def test_a_sheet_with_several_tables_is_not_read_as_one_and_names_them(tmp_path):
@@ -386,7 +386,7 @@ def test_sheets_named_by_a_month_alone_are_one_export(tmp_path, catalog):
         ("sales_2026.xlsx", "Oct"): ("sales_2026.sales_2026", "append"),
         ("sales_2026.xlsx", "May notes"): ("sales_2026.may_notes", "overwrite"),
     }
-    assert by[("alone.xlsx", "Mai")] == ("alone.mai", "overwrite")
+    assert by[("alone.xlsx", "Mai")] == ("alone.alone", "append")  # an export of one sheet, so far
     catalog.import_folder(root)
     got = catalog.query_json('SELECT _source_file, "order" FROM sales_2026.sales_2026 ORDER BY 2')["rows"]
     assert got == [["sales_2026.xlsx#Aug", "A1"], ["sales_2026.xlsx#Oct", "O1"], ["sales_2026.xlsx#Sep", "S1"]]
@@ -436,25 +436,19 @@ def test_the_year_of_a_month_sheet_from_its_dates_or_unknown():
     assert rp.period("sales.xlsx#Aug", 2026) == (2026, 8, 0)
 
 
-def test_a_month_sheet_imported_alone_is_asked_to_join_when_the_next_month_arrives(tmp_path, catalog):
-    """One sheet in October (a table of its own), two in November (an export): the join question, as for files."""
+def test_a_month_sheet_alone_is_an_export_of_one_and_the_next_month_goes_on_in_its_table(tmp_path, catalog):
+    """One sheet in October, two in November: the table stays, the new month is appended, nothing is asked."""
     root = tmp_path / "data"
     oct_rows = [["order", "amount"], ["O1", 1.5], ["O2", 2.5]]
     Book().sheet("Oct", rows(oct_rows)).write(root / "sales.xlsx")
     catalog.add_folder(root)
     catalog.import_folder(root)
-    assert catalog.query_json("SELECT count(*) FROM sales.oct")["rows"] == [[2]]
+    assert catalog.query_json("SELECT count(*) FROM sales.sales")["rows"] == [[2]]
     Book().sheet("Oct", rows(oct_rows)).sheet("Nov", rows([["order", "amount"], ["N1", 4.0]])).write(
         root / "sales.xlsx"
     )
     catalog.scan(apply=True)
-    catalog.import_folder(root)
-    catalog.add_folder(root)
-    [r] = [r for r in catalog.import_folder(root) if r.outcome == "waiting"]
-    assert (r.question["kind"], r.question["recommended"]) == ("join", None)
-    assert "sales.xlsx#Oct in sales.oct" in r.question["text"]
-    [res] = catalog.answer(r.source_id, "join")
-    assert res.table == "sales.sales" and res.outcome == "updated"
+    results = catalog.import_folder(root)
+    assert not [r for r in results if r.outcome == "waiting"]
     got = catalog.query_json("SELECT _source_file, count(*) FROM sales.sales GROUP BY 1 ORDER BY 1")["rows"]
     assert got == [["sales.xlsx#Nov", 1], ["sales.xlsx#Oct", 2]]
-    assert catalog.query_json("SELECT count(*) FROM sales.oct")["rows"] == [[2]]  # the old table stays

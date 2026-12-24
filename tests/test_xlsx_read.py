@@ -111,12 +111,12 @@ def test_a_date_column_meeting_times_becomes_a_timestamp_in_either_order(tmp_pat
     save(first)
     catalog.add_folder(root)
     [r] = catalog.import_folder(root)
-    assert r.outcome == "created" and r.table == "shop.orders"
+    assert r.outcome == "created" and r.table == "shop.shop"
     save(second)
     report = catalog.scan(apply=True)
     assert report["changed"], report
-    got = catalog.read_table("shop.orders")
-    assert str(catalog.iceberg.load_table(("shop", "orders")).schema().find_field("at").field_type) == "timestamp"
+    got = catalog.read_table("shop.shop")
+    assert str(catalog.iceberg.load_table(("shop", "shop")).schema().find_field("at").field_type) == "timestamp"
     expected = [datetime(2026, 10, 3, 9, 15), datetime(2026, 10, 4)] if second == "times" else None
     if expected:
         assert list(got["at"]) == expected
@@ -334,16 +334,16 @@ def test_add_folder_imports_each_sheet_as_a_table_of_the_workbooks_namespace(tmp
     (root / "~$Shop Book.xlsx").write_bytes(b"\x00" * 165)
     catalog.add_folder(root)
     [r] = catalog.import_folder(root)
-    assert (r.table, r.outcome) == ("shop_book.sales", "created")
+    assert (r.table, r.outcome) == ("shop_book.shop_book", "created")
     assert "Shop Book.xlsx is open in Excel; this import has its last saved version" in r.notes
-    got = catalog.read_table("shop_book.sales")
+    got = catalog.read_table("shop_book.shop_book")
     assert got["amount"].tolist() == [decimal.Decimal("5.00"), decimal.Decimal("7.50")]
     # a sheet that did not change is not written again when another one did
-    before = len(catalog.iceberg.load_table(("shop_book", "sales")).snapshots())
+    before = len(catalog.iceberg.load_table(("shop_book", "shop_book")).snapshots())
     book.sheet("New", rows([["x"], [1]]))
     book.write(root / "Shop Book.xlsx")
     catalog.scan(apply=True)
-    assert len(catalog.iceberg.load_table(("shop_book", "sales")).snapshots()) == before
+    assert len(catalog.iceberg.load_table(("shop_book", "shop_book")).snapshots()) == before
     catalog.add_folder(root)
     assert {x.table: x.outcome for x in catalog.import_folder(root)} == {"shop_book.new": "created"}
 
@@ -476,7 +476,10 @@ def test_an_error_answer_holds_for_its_column_and_a_new_column_asks_again(tmp_pa
         asked.add(res.question["column"])
         [res] = catalog.answer(r.source_id, "empty")
     assert asked == {"amount", "cost"} and res.outcome in ("updated", "created")
-    assert catalog.query_json("SELECT cost FROM week.s ORDER BY item")["rows"] == [[None], ["3.50"]]  # an exact amount
+    assert catalog.query_json("SELECT cost FROM week.week ORDER BY item")["rows"] == [
+        [None],
+        ["3.50"],
+    ]  # an exact amount
 
 
 def test_a_code_held_as_text_with_more_than_15_digits_stays_text(tmp_path):
