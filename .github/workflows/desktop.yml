@@ -190,7 +190,10 @@ jobs:
             echo "== quarantine on the copy"; xattr -p com.apple.quarantine "$app" 2>&1 || true
             echo "== spctl --assess --type exec"; spctl --assess --type exec -vv "$app" 2>&1 || true
             echo "== syspolicy_check distribution"; syspolicy_check distribution "$app" 2>&1 | head -20 || true
-            echo "== open"; t=$(date "+%Y-%m-%d %H:%M:%S"); open "$app" 2>&1; echo "open exit $?"; sleep 8
+            # open waits while Gatekeeper's window is up (nobody clicks on a runner): let it wait in the background
+            echo "== open"; t=$(date "+%Y-%m-%d %H:%M:%S"); open "$app" > "$d/open.txt" 2>&1 & o=$!; sleep 10
+            if kill -0 $o 2>/dev/null; then echo "open is still waiting after 10 s (a window asks the person)"; kill $o; else wait $o; echo "open exit $?"; fi
+            cat "$d/open.txt"
             echo "running: $(pgrep -f "$d/Resink Catalog.app/Contents/MacOS" | wc -l | tr -d ' ') process(es)"
             echo "== syspolicyd and Gatekeeper log since the open"
             log show --start "$t" --style compact --predicate 'process == "syspolicyd" OR subsystem == "com.apple.syspolicy"' 2>/dev/null \
