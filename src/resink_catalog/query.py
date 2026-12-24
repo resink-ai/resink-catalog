@@ -7,6 +7,7 @@ from SQL is switched off, so a query can only see catalog tables.
 
 from __future__ import annotations
 
+import difflib
 import json
 import re
 import threading
@@ -24,11 +25,13 @@ DEFAULT_LIMIT = 1000
 
 class QueryError(Exception):
     """The query was refused or failed; the message is shown to the user. `position`, when known, is where in the SQL
-    the person sent the problem is (a 0-based character offset), so the editor can point at it."""
+    the person sent the problem is (a 0-based character offset), so the editor can point at it. `details` is DuckDB's
+    own text when the message says the same thing in plain words (shown under "Details", and sent to AI tools)."""
 
-    def __init__(self, message: str, position: int | None = None):
+    def __init__(self, message: str, position: int | None = None, details: str | None = None):
         super().__init__(message)
         self.position = position
+        self.details = details
 
 
 _NAMED = re.compile(r'"([^"]+)"|\'([^\']+)\'|with name (\S+) does not exist')
@@ -99,7 +102,7 @@ def check_read_only(con: duckdb.DuckDBPyConnection, sql: str) -> None:
     try:
         statements = con.extract_statements(sql)
     except duckdb.Error as e:
-        raise QueryError(f"cannot parse SQL: {str(e).splitlines()[0]}") from e
+        raise QueryError(plain_syntax(sql, str(e)), details=str(e).strip()) from e
     if len(statements) != 1:
         raise QueryError("exactly one statement is allowed")
     if statements[0].type != duckdb.StatementType.SELECT:
@@ -129,9 +132,10 @@ def _table_refs(con: duckdb.DuckDBPyConnection, sql: str) -> tuple[list[tuple[st
     try:
         ast = json.loads(con.execute("SELECT json_serialize_sql(?)", [sql.strip().rstrip(";")]).fetchall()[0][0])
     except duckdb.Error as e:
-        raise QueryError(f"cannot parse SQL: {str(e).splitlines()[0]}") from e
+        raise QueryError(plain_syntax(sql, str(e)), details=str(e).strip()) from e
     if ast.get("error"):
-        raise QueryError(f"cannot parse SQL: {ast.get('error_message', 'syntax error')}")
+        said = f"Parser Error: {ast.get('error_message', 'syntax error')}"
+        raise QueryError(plain_syntax(sql, said), details=said)
     refs: list[tuple[str, str]] = []
 
     def walk(node: Any, visible: frozenset[str]) -> None:
@@ -214,9 +218,90 @@ def _resolve(
     return list(needed), unqualified
 
 
-def _explain(catalog: IcebergCatalog, error: str, namespace: str | None) -> str:
-    """The first line of a DuckDB catalog error, with what a user needs to fix a name."""
-    m = re.search(r'Table with name "?([^"\s]+)"? does not exist', error)
+_KEYWORDS = ("SELECT", "FROM", "WHERE", "GROUP", "ORDER", "BY", "HAVING", "LIMIT", "JOIN", "LEFT", "INNER", "ON", "AS")
+_ADDS = {"sum", "avg", "mean", "median", "stddev", "stddev_samp", "stddev_pop", "variance", "var_samp", "var_pop"}
+
+
+def close_name(name: str, choices: list[str]) -> str | None:
+    """The one of `choices` that `name` is a likely typo of, or None when none is close (no wild guesses)."""
+    by_lower = {c.lower(): c for c in choices}
+    hit = difflib.get_close_matches(name.lower(), list(by_lower), n=1, cutoff=0.8)
+    return by_lower[hit[0]] if hit else None
+
+
+def plain_syntax(sql: str, error: str) -> str:
+    """A parse error in plain words: where the SQL stops making sense, and a keyword it may have meant."""
+    first = error.splitlines()[0]
+    if "unterminated string" in first:
+        return "A text in quotes is not closed: add the closing quote (')."
+    if "unterminated quoted identifier" in first:
+        return 'A name in double quotes is not closed: add the closing quote (").'
+    m = re.search(r'syntax error at or near "(.*)"', first)
+    if not m:
+        return "The SQL cannot be read: " + re.sub(r"^\w+ Error: ", "", first)
+    near = m.group(1)
+    words = re.findall(r"[A-Za-z_]+|\S", sql)
+    at = next((i for i, w in enumerate(words) if w.lower() == near.lower()), None)
+    for word in [near] + ([words[at - 1]] if at else []):
+        # a misspelt keyword is as long as the keyword or shorter ("frm", "limt"); "orders" is a name, not ORDER
+        if word.isalpha() and word.upper() not in _KEYWORDS:
+            meant = next((k for k in _KEYWORDS if len(word) <= len(k) and close_name(word, [k])), None)
+            if meant:
+                return f'The SQL cannot be read at "{near}". Did you mean {meant} instead of "{word}"?'
+    return f'The SQL cannot be read at "{near}": a word may be misspelt, missing or extra just before it.'
+
+
+def _summed_column(sql: str, function: str) -> str | None:
+    """The column written inside `function(...)` in the query, when there is exactly one such column."""
+    con = duckdb.connect()
+    try:
+        ast = json.loads(con.execute("SELECT json_serialize_sql(?)", [sql]).fetchall()[0][0])
+    except duckdb.Error:
+        return None
+    finally:
+        con.close()
+    found: set[str] = set()
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            if node.get("class") == "FUNCTION" and str(node.get("function_name", "")).lower() == function:
+                # DuckDB 2 writes the arguments as {"expression": ...}; older builds as plain children
+                args = [x.get("expression", x) for x in node.get("arguments") or node.get("children") or []]
+                for child in args:
+                    if isinstance(child, dict) and child.get("class") == "COLUMN_REF" and child.get("column_names"):
+                        found.add(child["column_names"][-1])
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(ast.get("statements"))
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def _explain(catalog: IcebergCatalog, error: str, namespace: str | None, sql: str = "") -> str:
+    """DuckDB's error in plain words, with what a person (or an AI tool) needs to fix it. The most common mistakes
+    (a misspelt column or data set, a syntax error, adding up text) get a sentence; others keep DuckDB's first line."""
+    first = error.splitlines()[0]
+    m = re.search(r'Referenced column "([^"]+)" not found|does not have a column named "([^"]+)"', first)
+    if m:
+        name = m.group(1) or m.group(2)
+        rest = error.split("Candidate bindings", 1)[1] if "Candidate bindings" in error else ""
+        candidates = [c.rpartition(".")[2] for c in re.findall(r'"([^"]+)"', rest)]
+        meant = close_name(name, candidates)
+        return f'There is no column "{name}" in this query.' + (f' Did you mean "{meant}"?' if meant else "")
+    m = re.search(r"No function matches the given name and argument types '(\w+)\(VARCHAR\)'", first)
+    if m and m.group(1).lower() in _ADDS:
+        fn = m.group(1).lower()
+        column = _summed_column(sql, fn) if sql else None
+        what = f'"{column}" is a text column' if column else "this is text"
+        simple = column and re.fullmatch(r"[a-z_][a-z0-9_]*", column)
+        written = column if simple else f'"{column}"' if column else "column"
+        cast = f"{fn}(TRY_CAST({written} AS DECIMAL(18, 2)))"
+        does = "adds up numbers" if fn == "sum" else "works on numbers"
+        return f"{fn} {does}, and {what}. If it holds numbers, change them first: {cast}."
+    m = re.search(r'Table with name "?([^"\s!]+)"? does not exist', first)
     if m:
         name = m.group(1)
         tables = _catalog_tables(catalog)
@@ -226,16 +311,23 @@ def _explain(catalog: IcebergCatalog, error: str, namespace: str | None) -> str:
             return f"namespace {prefix!r} not found; the namespaces with tables are: {', '.join(spaces) or '(none)'}"
         name = bare or name
         elsewhere = sorted(f"{ns}.{n}" for ns, n in tables if n.lower() == name.lower())
-        where = f" in the namespace {namespace!r}" if namespace else ""
-        hint = f" It exists as {', '.join(elsewhere)}: write it with its namespace." if elsewhere else ""
-        return (
-            f"table {name!r} not found{where}.{hint} Tables are written namespace.table, or choose a default namespace."
-        )
-    m = re.search(r'Schema with name "?([^"\s]+)"? does not exist', error)
+        where = f' in the namespace "{namespace}"' if namespace else ""
+        if elsewhere:
+            return f'There is no data set "{name}"{where}. It exists as {", ".join(elsewhere)}: write it like that.'
+        scope = prefix or namespace
+        near = [(ns, n) for ns, n in tables if not scope or ns.lower() == scope.lower()]
+        meant = close_name(name, [n for _, n in near])
+        if meant:
+            # the name alone when it says which data set; with its namespace when several have that name
+            alone = scope or sum(1 for _, n in tables if n.lower() == meant.lower()) == 1
+            shown = meant if alone else next(f"{ns}.{n}" for ns, n in near if n == meant)
+            return f'There is no data set "{name}"{where}. Did you mean "{shown}"?'
+        return f'There is no data set "{name}"{where}. Write it as namespace.name, or choose a default namespace.'
+    m = re.search(r'Schema with name "?([^"\s]+)"? does not exist', first)
     if m:
         spaces = sorted({ns for ns, _ in _catalog_tables(catalog)})
         return f"namespace {m.group(1)!r} not found; the namespaces with tables are: {', '.join(spaces) or '(none)'}"
-    return error
+    return first
 
 
 _running: dict[str, duckdb.DuckDBPyConnection] = {}
@@ -357,10 +449,17 @@ def query_arrow(
         except duckdb.OutOfMemoryException as e:
             raise QueryError(memory_text(memory_limit) if memory_limit else str(e).splitlines()[0]) from e
         except duckdb.Error as e:
-            raise QueryError(_explain(catalog, str(e).splitlines()[0], namespace), place(sent, sql, str(e))) from e
+            said = str(e).strip()
+            plain = _explain(catalog, said, namespace, sql.strip().rstrip(";"))
+            at = place(sent, sql, said)
+            fn = re.search(r"argument types '(\w+)\(", said.splitlines()[0])
+            if at is None and fn:  # a function that does not take this type: point at the function
+                at = place(sent, sql, f'"{fn.group(1)}"')
+            raise QueryError(plain, at, said if plain != said.splitlines()[0] else None) from e
     except QueryError as e:
         if e.position is None and not timed_out.is_set() and str(e) != "query cancelled":
-            e.position = place(sent, sql, str(e))  # a refusal before the run: a parse error, or a name not found
+            # a refusal before the run: a parse error, or a name not found
+            e.position = place(sent, sql, e.details or str(e))
         raise
     finally:
         if timer is not None:
