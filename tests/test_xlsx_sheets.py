@@ -146,7 +146,6 @@ def test_a_sheet_per_month_is_one_table_and_a_new_month_is_appended(tmp_path, ca
     from xlsx_book import F
 
     day = "yyyy-mm-dd"
-    from datetime import date
 
     root = tmp_path / "data"
     aug = [["A1", F(date(2026, 8, 3), day), F(10.5, "0.00")], ["A2", F(date(2026, 8, 9), day), F(4, "0.00")]]
@@ -208,10 +207,92 @@ def test_a_renamed_sheet_goes_on_in_its_table_when_its_rows_prove_it(tmp_path, c
     assert any("Stock" in m for m in report["missing"]) and any("Inventory" in n for n in report["new"])
     [r] = catalog.import_folder(root)
     assert (r.table, r.outcome) == ("shop.stock", "updated")
-    assert any("sheet Stock is now called Inventory (4 of its rows are the same)" in n for n in r.notes)
+    assert any(
+        "sheet Stock is now called Inventory (4 of the 4 rows of the smaller sheet are the same)" in n
+        and "every row of Stock is in Inventory" in n
+        for n in r.notes
+    )
     assert catalog.query_json("SELECT count(*) FROM shop.stock")["rows"] == [[5]]
     assert "shop.inventory" not in {s["target_table"] for s in catalog.sources()}  # no second table
     assert {s["member"]: s["status"] for s in catalog.sources()}["Stock"] == "forgotten"
+
+
+BRANCH = [["item", "shop", "amount"], ["Shipping", "Main", 5], ["Bag", "Main", 0.1], ["Gift", "Main", 1]]
+
+
+def branch(tag: str, n: int) -> list[list]:
+    return [[f"{tag}-{i}", "Main", 10 + i] for i in range(n)]
+
+
+def renamed(tmp_path, catalog, before: dict, after: dict):
+    root = tmp_path / "data"
+    book = Book()
+    for name, data in before.items():
+        book.sheet(name, rows(data))
+    book.write(root / "stock.xlsx")
+    catalog.add_folder(root)
+    catalog.import_folder(root)
+    book = Book()
+    for name, data in after.items():
+        book.sheet(name, rows(data))
+    book.write(root / "stock.xlsx")
+    catalog.scan(apply=True)
+    return [r for r in catalog.import_folder(root) if r.outcome != "unchanged"]
+
+
+def test_three_shared_rows_of_two_hundred_do_not_prove_a_renamed_sheet(tmp_path, catalog):
+    """London removed and Paris added, with the same columns and 3 equal rows (Shipping, Bag, Gift): no proof."""
+    [r] = renamed(
+        tmp_path,
+        catalog,
+        {"London": BRANCH + branch("l", 200), "Other": [["x"], ["1"]]},
+        {"Paris": BRANCH + branch("p", 200), "Other": [["x"], ["1"]]},
+    )
+    assert (r.outcome, r.question["kind"]) == ("waiting", "sheet_renamed")
+    assert "3 of the 203 rows of the smaller sheet are the same" in r.question["text"]
+    assert "200 of the 203 rows of London are not in Paris" in r.question["text"]
+    assert catalog.query_json("SELECT count(*) FROM stock.london")["rows"] == [[203]]  # nothing written over it
+    [res] = catalog.answer(r.source_id, "same")
+    assert res.table == "stock.london"
+    assert any("200 of the 203 rows of London are not in Paris" in n and "earlier snapshot" in n for n in res.notes)
+
+
+def test_rows_a_third_sheet_holds_too_prove_nothing(tmp_path, catalog):
+    """Half of the rows are shared, but they are the lines every branch's sheet has: no proof."""
+    common = BRANCH + [["Box", "Main", 2], ["Card", "Main", 3]]
+    [r] = renamed(
+        tmp_path,
+        catalog,
+        {"London": common + branch("l", 4), "Berlin": common + branch("b", 4)},
+        {"Paris": common + branch("p", 4), "Berlin": common + branch("b", 4)},
+    )
+    assert (r.outcome, r.question["kind"]) == ("waiting", "sheet_renamed")
+
+
+def test_half_of_the_smaller_sheet_and_three_different_rows_prove_a_renamed_sheet(tmp_path, catalog):
+    [r] = renamed(
+        tmp_path,
+        catalog,
+        {"London": BRANCH + branch("l", 6)},
+        {"Paris": BRANCH + branch("l", 3) + branch("p", 2)},
+    )
+    assert (r.table, r.outcome) == ("stock.london", "updated")
+    assert any(
+        "sheet London is now called Paris (6 of the 8 rows of the smaller sheet are the same)" in n
+        and "3 of the 9 rows of London are not in Paris" in n
+        for n in r.notes
+    )
+
+
+def test_two_gone_sheets_that_both_prove_a_rename_ask(tmp_path, catalog):
+    [r] = renamed(
+        tmp_path,
+        catalog,
+        {"London": branch("x", 6), "Leeds": branch("x", 6) + [["y", "Main", 1]]},
+        {"Paris": branch("x", 6)},
+    )
+    assert (r.outcome, r.question["kind"], r.question["recommended"]) == ("waiting", "sheet_renamed", None)
+    assert "2 gone sheets" in r.question["text"]
 
 
 @pytest.mark.parametrize("choice", ["same", "new"])
@@ -287,3 +368,93 @@ def test_a_long_code_kept_as_text_next_to_a_date_column(tmp_path):
     assert t.column("Supplier account").to_pylist() == ["4000123412341230", "4000567856785680"]
     assert str(t.schema.field("Counted").type) == "date32[day]"
     assert any("Excel keeps 15 digits" in n and "stored as text" in n for n in notes)
+
+
+def test_sheets_named_by_a_month_alone_are_one_export(tmp_path, catalog):
+    """Aug, Sep and Oct in sales_2026.xlsx, as shops name them: one table; a single month sheet stays a table."""
+    root = tmp_path / "data"
+    sheets = {"Aug": [["A1", 1.5]], "Sep": [["S1", 2.5]], "Oct": [["O1", 3.5]]}
+    book = Book()
+    for name, data in sheets.items():
+        book.sheet(name, rows([["order", "amount"], *data]))
+    book.sheet("May notes", rows([["note"], ["x"]])).write(root / "sales_2026.xlsx")
+    Book().sheet("Mai", rows([["order", "amount"], ["M1", 1.0]])).write(root / "alone.xlsx")
+    by = {(Path(s["path"]).name, s["member"]): (s["target_table"], s["mode"]) for s in catalog.add_folder(root)}
+    assert {k: v for k, v in by.items() if k[0] == "sales_2026.xlsx"} == {
+        ("sales_2026.xlsx", "Aug"): ("sales_2026.sales_2026", "append"),
+        ("sales_2026.xlsx", "Sep"): ("sales_2026.sales_2026", "append"),
+        ("sales_2026.xlsx", "Oct"): ("sales_2026.sales_2026", "append"),
+        ("sales_2026.xlsx", "May notes"): ("sales_2026.may_notes", "overwrite"),
+    }
+    assert by[("alone.xlsx", "Mai")] == ("alone.mai", "overwrite")
+    catalog.import_folder(root)
+    got = catalog.query_json('SELECT _source_file, "order" FROM sales_2026.sales_2026 ORDER BY 2')["rows"]
+    assert got == [["sales_2026.xlsx#Aug", "A1"], ["sales_2026.xlsx#Oct", "O1"], ["sales_2026.xlsx#Sep", "S1"]]
+
+
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        ("sales_2026.xlsx#Aug", (2026, 8, 0)),
+        ("sales_2026.xlsx#August", (2026, 8, 0)),
+        ("verkauf_2026.xlsx#Okt", (2026, 10, 0)),
+        ("verkauf_2026.xlsx#März", (2026, 3, 0)),
+        ("ventes_2026.xlsx#févr", (2026, 2, 0)),
+        ("ventes_2026.xlsx#Août", (2026, 8, 0)),
+        ("ventas_2026.xlsx#Diciembre", (2026, 12, 0)),
+        ("vendite_2026.xlsx#Giugno", (2026, 6, 0)),
+        ("verkoop_2026.xlsx#Mrt", (2026, 3, 0)),
+        ("销售_2026.xlsx#8月", (2026, 8, 0)),
+        ("销售_2026.xlsx#十二月", (2026, 12, 0)),
+        ("report_2026.xlsx#Q3", (2026, 7, 0)),
+        ("report_2026.xlsx#Week 32", (2026, 8, 3)),
+        ("bericht_2026.xlsx#KW 1", (2025, 12, 29)),  # ISO week 1 of 2026 starts on its Monday
+        ("book.xlsx#Okt 2025", (2025, 10, 0)),
+        ("sales.xlsx#Aug", None),  # no year anywhere: unknown, never guessed
+        ("sales_2025_2026.xlsx#Aug", None),  # two years in the name: unknown
+        ("report_2026.xlsx#Week 54", None),
+        ("report_2026.xlsx#Marketing", None),
+        ("report_2026.xlsx#Sheet1", None),
+    ],
+)
+def test_the_period_of_a_sheet_named_without_its_year(name, expected):
+    from resink_catalog import repeats as rp
+
+    assert rp.period(name) == expected
+
+
+def test_the_year_of_a_month_sheet_from_its_dates_or_unknown():
+    from resink_catalog import repeats as rp
+
+    rows_of = {
+        "sales.xlsx#Aug": [{"day": date(2026, 8, 1)}, {"day": date(2026, 8, 30)}],
+        "sales.xlsx#Dec": [{"day": date(2025, 12, 31)}, {"day": date(2026, 1, 2)}],  # two years: unknown
+        "sales_2026.xlsx#Sep": [{"day": date(2025, 9, 1)}],  # the workbook's name says: not needed
+        "orders.csv": [{"day": date(2026, 8, 1)}],
+    }
+    assert rp.sheet_years(rows_of) == {"sales.xlsx#Aug": 2026}
+    assert rp.period("sales.xlsx#Aug", 2026) == (2026, 8, 0)
+
+
+def test_a_month_sheet_imported_alone_is_asked_to_join_when_the_next_month_arrives(tmp_path, catalog):
+    """One sheet in October (a table of its own), two in November (an export): the join question, as for files."""
+    root = tmp_path / "data"
+    oct_rows = [["order", "amount"], ["O1", 1.5], ["O2", 2.5]]
+    Book().sheet("Oct", rows(oct_rows)).write(root / "sales.xlsx")
+    catalog.add_folder(root)
+    catalog.import_folder(root)
+    assert catalog.query_json("SELECT count(*) FROM sales.oct")["rows"] == [[2]]
+    Book().sheet("Oct", rows(oct_rows)).sheet("Nov", rows([["order", "amount"], ["N1", 4.0]])).write(
+        root / "sales.xlsx"
+    )
+    catalog.scan(apply=True)
+    catalog.import_folder(root)
+    catalog.add_folder(root)
+    [r] = [r for r in catalog.import_folder(root) if r.outcome == "waiting"]
+    assert (r.question["kind"], r.question["recommended"]) == ("join", None)
+    assert "sales.xlsx#Oct in sales.oct" in r.question["text"]
+    [res] = catalog.answer(r.source_id, "join")
+    assert res.table == "sales.sales" and res.outcome == "updated"
+    got = catalog.query_json("SELECT _source_file, count(*) FROM sales.sales GROUP BY 1 ORDER BY 1")["rows"]
+    assert got == [["sales.xlsx#Nov", 1], ["sales.xlsx#Oct", 2]]
+    assert catalog.query_json("SELECT count(*) FROM sales.oct")["rows"] == [[2]]  # the old table stays
