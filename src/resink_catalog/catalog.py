@@ -23,6 +23,7 @@ import pyarrow.compute as pc
 from pyiceberg.exceptions import NamespaceAlreadyExistsError, NoSuchNamespaceError, NoSuchTableError
 from pyiceberg.expressions import And, EqualTo, In, NotEqualTo, NotIn
 
+from . import columns as cm
 from . import repeats as rp
 from .home import default_home, ensure_home, init_db
 from .lock import CatalogLock
@@ -189,6 +190,7 @@ class Catalog:
             pass
 
     def list_tables(self) -> list[dict]:
+        stale = self.superseded()
         tags: dict[str, list[dict]] = defaultdict(list)
         for t in self.list_tags():
             tags[t["table"]].append({"id": t["id"], "tag": t["tag"], "source": t["source"]})
@@ -205,6 +207,7 @@ class Catalog:
                         "current_snapshot_id": snap.snapshot_id if snap else None,
                         "rows": int(snap.summary["total-records"]) if snap and snap.summary else 0,
                         "tags": tags.get(".".join(ident), []),
+                        "superseded": stale.get(".".join(ident)),
                     }
                 )
         return sorted(out, key=lambda d: d["name"])
@@ -215,6 +218,7 @@ class Catalog:
         tags: dict[str, list[str]] = defaultdict(list)
         for t in self.list_tags():
             tags[t["table"]].append(t["tag"])
+        stale = self.superseded()
         notes: dict[str, list[str]] = defaultdict(list)
         for n in self._all_notes():
             notes[".".join(n["target"].split(".")[:2])].append(n["body"][:300])
@@ -233,6 +237,7 @@ class Catalog:
                         "columns": [{"name": f.name, "type": str(f.field_type)} for f in t.schema().fields],
                         "tags": tags.get(name, []),
                         "notes": notes.get(name, [])[:5],
+                        "superseded": stale.get(name),
                     }
                 )
             spaces.append({"name": ".".join(ns), "tables": tables})
@@ -272,6 +277,7 @@ class Catalog:
             "last_updated_ms": t.metadata.last_updated_ms,
             "last_import": max(imports) if imports else None,
             "sources": sources,
+            "superseded": self.superseded().get(f"{ns}.{tbl}"),
         }
 
     def push_blockers(self, name: str) -> list[str]:
@@ -540,7 +546,18 @@ class Catalog:
                     "(kind = 'repeat' AND answer = 'accounts')"
                 )
             }
+            remembered: dict[str, list[str]] = defaultdict(list)
+            for r in conn.execute(
+                "SELECT scope, column_name, answer FROM answers WHERE kind IN ('rename', 'rename_proven') "
+                "ORDER BY column_name"
+            ):
+                remembered[r["scope"]].append(
+                    f"{r['column_name']} is {r['answer']}"
+                    if r["answer"]
+                    else f"{r['column_name']} is a column of its own"
+                )
         for d in out:
+            d["columns_remembered"] = remembered.get(_scope(d["path"], d["member"]), [])
             kind = unchecked.get(_scope(d["path"], d["member"]))
             d["repeats_unchecked"] = (
                 None
@@ -666,6 +683,7 @@ class Catalog:
                         plan["error"],
                     ),
                 )
+        self._join_questions()
         return {"sources": [s for s in self.sources() if s["root_id"] == root_id], "ignored": ignored}
 
     def _folder_namespaces(self, root: Path) -> dict[Path, str]:
@@ -883,11 +901,17 @@ class Catalog:
         q = src["question"]
         if choice == "recheck" and not (src["status"] == "waiting" and q):
             return self._recheck(src)
+        if choice == "recheck_columns":
+            return self._recheck_columns(src)
         if src["status"] != "waiting" or not q:
             return self._change_date_answer(src, choice, column)
         ids = [c["id"] for c in q["choices"]]
         if choice not in ids:
             raise ImportErrorForUser(f"choose one of {', '.join(ids)}")
+        if q["kind"] == "columns" and choice in ("rename", "different", "own_table"):
+            return self._answer_columns(src, q, choice)
+        if q["kind"] == "join":
+            return self._answer_join(src, q, choice)
         if choice in q.get("for_export", []):  # "keep both", "no key": may hold for the export's later files
             self._store_answer(_scope(src["path"], src["member"]), q["kind"], q.get("column") or "", choice, source_id)
             return [self.import_source(source_id)]
@@ -1004,6 +1028,11 @@ class Catalog:
             raise ImportErrorForUser(f"unknown source {source_id}")
         if src["status"] == "skipped":
             return ImportResult(source_id, src["path"], src["target_table"], "skipped", None, src["error"], [])
+        question = json.loads(src["question"]) if src["question"] else None
+        if src["status"] == "waiting" and question and question.get("kind") == "join":  # its table stays as it is
+            return ImportResult(
+                source_id, src["path"], src["target_table"], "waiting", None, question["text"], [], question
+            )
         path = Path(src["path"])
         target = src["target_table"]
         try:
@@ -1022,6 +1051,11 @@ class Catalog:
             except NeedsAnswer as e:  # the file waits; the files around it still import
                 return self._finish(src, "waiting", error=str(e), status="waiting", question=e.question)
             data = apply_types(read, json.loads(src["column_types"] or "{}"))
+            try:
+                data, column_notes = self._columns(src, data, decisions)
+            except NeedsAnswer as e:  # the file waits; the table keeps its content, the other files still import
+                return self._finish(src, "waiting", error=str(e), status="waiting", question=e.question)
+            notes = [*notes, *column_notes]
             if src["format"] == "sqlite":
                 # the file changed, but perhaps not this table: then there is nothing new to write
                 table_digest = _table_digest(data)
@@ -1058,6 +1092,342 @@ class Catalog:
         )
         result.notes += self._after_import(src, decisions.used)
         return result
+
+    # -------------------------------------------------------------- files of an export whose columns differ
+
+    def _columns(self, src, data: pa.Table, decisions: Decisions) -> tuple[pa.Table, list[str]]:
+        """A file of an export whose columns differ from its table's: names that differ in case or spaces are the same
+        column; new columns are added; missing ones are left empty (asked when it is the key or the date column
+        days are compared by); a column gone and another new is a rename when the shared records prove it,
+        otherwise the file asks. See `columns` for the rules. Returns the file with the table's names, and notes."""
+        target, name = src["target_table"], Path(src["path"]).name
+        if src["format"] == "sqlite":
+            return data, []
+        if src["mode"] != "append" or not self._exists(target):
+            return data, self._outside_export(src, data)
+        table = self.iceberg.load_table(split_name(target))
+        tschema = table.schema().as_arrow()
+        tcols = [f.name for f in tschema if f.name != SOURCE_COLUMN]
+        if set(data.schema.names) == set(tcols):
+            return data, []
+        notes: list[str] = []
+        same = cm.same_names(tcols, data.schema.names)
+        if same:
+            data = data.rename_columns([same.get(c, c) for c in data.schema.names])
+            notes += [
+                f"column {f!r} of {name} is the table's column {t!r} (the same name apart from case or spaces)"
+                for f, t in same.items()
+            ]
+        fcols = list(data.schema.names)
+        new = [c for c in fcols if c not in tcols]
+        gone = [c for c in tcols if c not in fcols]
+        if not new and not gone:
+            return data, notes
+        rows = None
+
+        def table_rows() -> list[dict]:
+            nonlocal rows
+            if rows is None:
+                rows = table.scan(row_filter=NotEqualTo(SOURCE_COLUMN, name)).to_arrow().to_pylist()
+            return rows
+
+        mine = data.to_pylist()
+        others = table_rows()
+        newest = max((r[SOURCE_COLUMN] for r in others if r.get(SOURCE_COLUMN)), default=None)
+        sample = [{c: v for c, v in r.items() if c != SOURCE_COLUMN} for r in others if r.get(SOURCE_COLUMN) == newest]
+        tkey, _ = rp.key_columns(sample, {})
+        fkey, _ = rp.key_columns([dict(r) for r in mine], {})
+        day = None if (tkey or fkey) else _day_column(tschema)
+        fday = None if (tkey or fkey) else _day_column(data.schema)
+        compared = (tkey is not None and tkey == fkey) or (day is not None and day == fday)
+
+        by_day: list = []
+
+        def grouped() -> list:  # the rows of the table and of the file by day, once
+            if not by_day:
+                by_day.extend([cm.ByDay(others, day), cm.ByDay(mine, day)])
+            return by_day
+
+        def evidence(old: str, nw: str) -> cm.Evidence:
+            if not compared or not _same_type(tschema.field(old).type, data.schema.field(nw).type):
+                return cm.Evidence()
+            if tkey is not None:
+                return cm.compare_by_key(others, mine, tkey, old, nw)
+            return cm.compare_by_day(grouped()[0], grouped()[1], day, old, nw)
+
+        mapping: dict[str, str] = {}  # file column -> table column
+        why: dict[str, str] = {}
+        contradicted: list[str] = []
+        unit = "day" if day else "record"
+        for nw in list(new):  # remembered for the export: proven or answered earlier
+            here = decisions.answers.get(("rename_here", nw))
+            if here and here in gone and here not in fcols:
+                # answered by a person for this file, after seeing the question: it holds for this file, also where
+                # shared records differ (a status that changed); the rules for repeated records then decide
+                ev = evidence(here, nw)
+                mapping[nw], why[nw] = here, "as you answered for this file"
+                if ev.disagree:
+                    differ = f"1 shared {unit} differs" if ev.disagree == 1 else f"{ev.disagree} shared {unit}s differ"
+                    why[nw] += f"; {differ}, for example {ev.example}"
+                continue
+            old = decisions.answers.get(("rename", nw))
+            said = "as answered for this export"
+            if old is None:
+                old, said = decisions.answers.get(("rename_proven", nw)), "proven earlier for this export"
+            if old and old in fcols:  # the file has both names: not that rename
+                contradicted.append(f"{name} has both {old} and {nw}")
+                continue
+            if old is None or (old and old not in gone):
+                continue
+            if old == "":  # answered: a column of its own
+                why[nw] = "added"
+                continue
+            ev = evidence(old, nw)
+            if ev.disagree:
+                contradicted.append(f"{nw} is not {old} on every shared {unit} (for example {ev.example})")
+                continue
+            mapping[nw], why[nw] = old, said
+        free_gone = [g for g in gone if g not in mapping.values()]
+        free_new = [n for n in new if n not in mapping and n not in why]
+        pair_evidence = {(g, n): evidence(g, n) for g in free_gone for n in free_new}
+        proven = cm.one_to_one(pair_evidence)
+        if proven and day is not None:  # rows without a key: the whole days must agree with the mapping applied
+            cols = [c for c in tcols if c in fcols or c in proven.values()]
+            if not cm.whole_days_equal(*grouped(), day, {**mapping, **proven}, cols):
+                proven = {}
+        for nw, old in proven.items():
+            ev = evidence(old, nw)
+            mapping[nw], why[nw] = (
+                old,
+                f"proven: {ev.shared} shared {'days' if day else 'records'} hold the same values",
+            )
+            self._store_answer(_scope(src["path"], src["member"]), "rename_proven", nw, old, src["id"])
+        free_gone = [g for g in gone if g not in mapping.values()]
+        free_new = [n for n in new if n not in mapping and n not in why]
+        if contradicted or (free_gone and free_new):
+            raise NeedsAnswer(
+                _columns_question(
+                    name,
+                    target,
+                    free_gone,
+                    free_new,
+                    tschema,
+                    data.schema,
+                    tcols,
+                    fcols,
+                    contradicted,
+                    {p: ev.example for p, ev in pair_evidence.items() if ev.disagree},
+                )
+            )
+        key_gone = [c for c in free_gone if c in (tkey, day)]
+        if key_gone and decisions.answers.get(("columns", "")) != "empty":
+            raise NeedsAnswer(_missing_key_question(name, target, key_gone, free_gone))
+        if mapping:
+            data = data.rename_columns([mapping.get(c, c) for c in fcols])
+            notes += [f"column {n} of {name} is stored as {o} ({why[n]})" for n, o in mapping.items()]
+        added = [n for n in new if n not in mapping]
+        if added:
+            notes.append(
+                f"{'column' if len(added) == 1 else 'columns'} {', '.join(added)} of {name} "
+                f"{'is' if len(added) == 1 else 'are'} new: added to {target}; the rows of its other files have "
+                f"{'it' if len(added) == 1 else 'them'} empty"
+            )
+        if free_gone:
+            notes.append(
+                f"{'column' if len(free_gone) == 1 else 'columns'} {', '.join(free_gone)} of {target} "
+                f"{'is' if len(free_gone) == 1 else 'are'} not in {name}: its rows have "
+                f"{'it' if len(free_gone) == 1 else 'them'} empty"
+            )
+        return data, notes
+
+    def _answer_columns(self, src, q: dict, choice: str) -> list[ImportResult]:
+        """A rename or "different columns" holds for the export (its later files are read the same way); "a table of
+        its own" moves this file out of the export."""
+        scope = _scope(src["path"], src["member"])
+        if choice == "rename":
+            here = _file_scope(src["path"], src["member"], file_hash(Path(src["path"])))
+            for old, new in q["pairs"]:
+                self._store_answer(scope, "rename", new, old, src["id"])
+                self._store_answer(here, "rename_here", new, old, src["id"])  # holds for this file as it is
+        elif choice == "different":
+            for new in q["new"]:
+                self._store_answer(scope, "rename", new, "", src["id"])
+        else:
+            ns = split_name(src["target_table"])[0]
+            own = f"{ns}.{slug(Path(src['path']).stem)}"
+            self._store_answer(scope, "own_table", Path(src["path"]).name, own, src["id"])
+            with closing(self._conn()) as conn, conn:
+                conn.execute(
+                    "UPDATE data_sources SET target_table = ?, mode = 'overwrite' WHERE id = ?", (own, src["id"])
+                )
+        return [self.import_source(src["id"])]
+
+    def _recheck_columns(self, src) -> list[ImportResult]:
+        """Forget the renames and added columns remembered for an export: every file of the export is read again,
+        and a rename is proven again or asked."""
+        scope = _scope(src["path"], src["member"])
+        with closing(self._conn()) as conn, conn:
+            gone = conn.execute(
+                "DELETE FROM answers WHERE scope = ? AND kind IN ('rename', 'rename_proven')", (scope,)
+            ).rowcount
+            for s in self._scope_sources(src) + [src]:  # and what was answered for each file of the export
+                prefix = f"file:{s['path']}::{s['member']}@"
+                conn.execute(
+                    "DELETE FROM answers WHERE kind = 'rename_here' AND substr(scope, 1, ?) = ?",
+                    (len(prefix), prefix),
+                )
+        if not gone:
+            raise ImportErrorForUser(f"no renamed or added column is remembered for the export of {_label(src)}")
+        why = "read again: its columns are matched with the table's again, as you asked"
+        group = sorted(
+            (
+                s
+                for s in self.sources()
+                if s["target_table"] == src["target_table"] and s["status"] in ("imported", "changed", "waiting")
+            ),
+            key=lambda s: s["path"],
+        )
+        return [self.import_source(s["id"], again=why) for s in group]
+
+    def superseded(self) -> dict[str, str]:
+        """{table: what to say} for tables that no longer receive files: their files now go to an export's table."""
+        with closing(self._conn()) as conn:
+            return {
+                r["table_name"]: f"no longer updated since {r['since'][:10]}; its files now go to {r['goes_to']}"
+                for r in conn.execute("SELECT table_name, since, goes_to FROM superseded")
+            }
+
+    def _join_questions(self) -> None:
+        """Tables of their own made for files of an export (by an older version, for a renamed column, or for the
+        first month of an export): one question per export, on its first such file, whether they join the export's
+        table. Never merged or dropped without an answer."""
+        sources = [s for s in self.sources() if s["format"] in ("csv", "parquet") and not s["member"]]
+        done = set(self.superseded())
+        by_scope: dict[str, list[dict]] = defaultdict(list)
+        for s in sources:
+            by_scope[_scope(s["path"], s["member"])].append(s)
+        with closing(self._conn()) as conn:
+            separate = {
+                r["scope"]
+                for r in conn.execute("SELECT scope FROM answers WHERE kind = 'join' AND answer = 'separate'")
+            }
+            own = {
+                (r["scope"], r["column_name"])
+                for r in conn.execute("SELECT scope, column_name FROM answers WHERE kind = 'own_table'")
+            }
+        for scope, group in by_scope.items():
+            exports = [s["target_table"] for s in group if s["mode"] == "append"]
+            if (
+                scope in separate
+                or not exports
+                or any(s["status"] == "waiting" and (s["question"] or {}).get("kind") == "join" for s in group)
+            ):
+                continue
+            export = max(set(exports), key=exports.count)
+            if not self._exists(export):
+                continue
+            cols = [
+                f.name for f in self.iceberg.load_table(split_name(export)).schema().fields if f.name != SOURCE_COLUMN
+            ]
+            apart = []
+            for s in group:
+                t = s["target_table"]
+                if (
+                    s["mode"] == "append"
+                    or s["status"] != "imported"
+                    or t == export
+                    or t in done
+                    or (scope, Path(s["path"]).name) in own
+                    or not self._exists(t)
+                ):
+                    continue
+                theirs = [f.name for f in self.iceberg.load_table(split_name(t)).schema().fields]
+                if cm.joins(cols, theirs):
+                    apart.append(s)
+            if not apart:
+                continue
+            apart.sort(key=lambda s: s["path"])
+            shown = "; ".join(f"{Path(s['path']).name} in {s['target_table']}" for s in apart)
+            question = {
+                "kind": "join",
+                "column": None,
+                "text": f"{len(apart)} {'file' if len(apart) == 1 else 'files'} of the export {export} went to "
+                f"{'a table' if len(apart) == 1 else 'tables'} of their own ({shown}), made by an older version or "
+                "before the export had more files. Should they join the export's table?",
+                "examples": [shown],
+                "choices": [
+                    {
+                        "id": "join",
+                        "label": f"join {export}: the files are read into it; the old tables stay until you drop them, "
+                        "marked as no longer updated",
+                    },
+                    {"id": "separate", "label": "keep them as separate tables, as they are"},
+                ],
+                "recommended": None,
+                "why": "saved queries, notes or shares may point at the separate tables",
+                "sources": [s["id"] for s in apart],
+                "export": export,
+            }
+            with closing(self._conn()) as conn, conn:
+                conn.execute(
+                    "UPDATE data_sources SET status = 'waiting', question = ?, error = ? WHERE id = ?",
+                    (json.dumps(question), question["text"], apart[0]["id"]),
+                )
+
+    def _answer_join(self, src, q: dict, choice: str) -> list[ImportResult]:
+        if choice not in ("join", "separate"):
+            raise ImportErrorForUser("choose one of join, separate")
+        scope = _scope(src["path"], src["member"])
+        if choice == "separate":
+            self._store_answer(scope, "join", "", "separate", src["id"])
+            with closing(self._conn()) as conn, conn:
+                conn.execute(
+                    "UPDATE data_sources SET status = 'imported', question = NULL, error = NULL WHERE id = ?",
+                    (src["id"],),
+                )
+            return [ImportResult(src["id"], src["path"], src["target_table"], "unchanged", src["rows"])]
+        export = q["export"]
+        moved = [self.source(i) for i in q["sources"]]
+        with closing(self._conn()) as conn, conn:
+            for s in moved:
+                conn.execute(
+                    "INSERT OR IGNORE INTO superseded (table_name, since, goes_to) VALUES (?, ?, ?)",
+                    (s["target_table"], _now(), export),
+                )
+                conn.execute(
+                    "UPDATE data_sources SET target_table = ?, mode = 'append', status = 'changed', question = NULL, "
+                    "error = NULL WHERE id = ?",
+                    (export, s["id"]),
+                )
+        why = f"read into {export}, as you answered; its old table is no longer updated"
+        return [self.import_source(s["id"], again=why) for s in sorted(moved, key=lambda s: s["path"])]
+
+    def _outside_export(self, src, data: pa.Table) -> list[str]:
+        """A file of an export's name pattern that went to a table of its own because it has too little in common
+        with the export: say so, never silently."""
+        if src["format"] != "csv" and src["format"] != "parquet":
+            return []
+        scope = _scope(src["path"], src["member"])
+        export = {
+            s["target_table"]
+            for s in self.sources()
+            if s["id"] != src["id"]
+            and s["mode"] == "append"
+            and s["target_table"] != src["target_table"]
+            and _scope(s["path"], s["member"]) == scope
+        }
+        notes = []
+        for t in sorted(export):
+            if not self._exists(t):
+                continue
+            cols = [f.name for f in self.iceberg.load_table(split_name(t)).schema().fields if f.name != SOURCE_COLUMN]
+            have, total = cm.shared_share(cols, data.schema.names)
+            if not cm.joins(cols, data.schema.names):
+                notes.append(
+                    f"not added to the export {t}: {Path(src['path']).name} has only {have} of its {total} columns, "
+                    f"so it went to a table of its own"
+                )
+        return notes
 
     # -------------------------------------------------------------- records repeated across the files of an export
 
@@ -1840,6 +2210,69 @@ def _key_question(name: str, col: str, rows, shared: set) -> dict:
     }
 
 
+def _same_type(a: pa.DataType, b: pa.DataType) -> bool:
+    return type_name(a) == type_name(b)
+
+
+def _columns_question(name, target, gone, new, tschema, fschema, tcols, fcols, contradicted, differ=None) -> dict:
+    types = {("old", g): type_name(tschema.field(g).type) for g in gone} | {
+        ("new", n): type_name(fschema.field(n).type) for n in new
+    }
+    positions = {("old", g): tcols.index(g) for g in gone} | {("new", n): fcols.index(n) for n in new}
+    pairs = cm.hinted_pairs(gone, new, types, positions)
+    differ = differ or {}
+    lines = [
+        f"{n} is {g} renamed ({', '.join(why)})"
+        + (f"; but they differ on a shared record: {differ[(g, n)]}" if (g, n) in differ else "")
+        for g, n, why in pairs
+    ]
+    text = (
+        f"{name} has columns that {target} does not have ({', '.join(new)})"
+        + (f", and lacks some it has ({', '.join(gone)}). " if gone else ". ")
+        + (f"A remembered rename does not hold here: {'; '.join(contradicted)}. " if contradicted else "")
+        + "Nothing in the records it shares with the table proves a rename. Which is it?"
+    )
+    choices = []
+    if pairs:
+        choices.append({"id": "rename", "label": "renamed: " + "; ".join(f"{n} is {g}" for g, n, _ in pairs)})
+    choices += [
+        {
+            "id": "different",
+            "label": f"different columns: add {', '.join(new)} to the table"
+            + (f", and leave {', '.join(gone)} empty in this file's rows" if gone else ""),
+        },
+        {"id": "own_table", "label": f"a table of its own: do not add {name} to {target}"},
+    ]
+    return {
+        "kind": "columns",
+        "column": None,
+        "text": text,
+        "examples": lines[:3] or [f"{name}: {', '.join(fcols)}"],
+        "choices": choices,
+        "recommended": None,
+        "why": "the same type, a similar name or the same position are hints, not proof; a rename is proven only "
+        "by shared records with equal values",
+        "pairs": [[g, n] for g, n, _ in pairs],
+        "new": list(new),
+    }
+
+
+def _missing_key_question(name, target, key_gone, gone) -> dict:
+    return {
+        "kind": "columns",
+        "column": None,
+        "text": f"{name} lacks {', '.join(key_gone)}, which {target} uses to tell its records or days apart, so "
+        "repeats cannot be checked for this file. Import it with those columns empty?",
+        "examples": [f"not in {name}: {', '.join(gone)}"],
+        "choices": [
+            {"id": "empty", "label": "import it, with those columns empty"},
+            {"id": "own_table", "label": f"a table of its own: do not add {name} to {target}"},
+        ],
+        "recommended": None,
+        "why": "without the column the file's rows cannot be compared with the table's",
+    }
+
+
 def _day_column(schema: pa.Schema) -> str | None:
     """The date column that tells which days a file covers (a bank statement's booking date)."""
     dates = [f.name for f in schema if pa.types.is_date(f.type)]
@@ -1960,15 +2393,20 @@ def _source_dict(row) -> dict:
 
 
 def _align(data: pa.Table, table) -> pa.Table:
-    """Cast incoming columns to the existing table's types and add missing columns as nulls."""
+    """Cast incoming columns to the existing table's types and add missing columns as nulls. Columns the table does
+    not have yet (new in this file) are kept at the end: the write adds them."""
     target = table.schema().as_arrow()
-    columns = []
+    columns, fields = [], list(target)
     for field in target:
         if field.name in data.schema.names:
             columns.append(data.column(field.name).cast(field.type))
         else:
             columns.append(pa.nulls(data.num_rows, field.type))
-    return pa.table(columns, schema=target)
+    for f in data.schema:
+        if f.name not in target.names:
+            columns.append(data.column(f.name))
+            fields.append(f.with_nullable(True))
+    return pa.table(columns, schema=pa.schema(fields))
 
 
 def database_namespace(root: Path, file: Path) -> str:
@@ -2058,12 +2496,16 @@ def _plan(
                 heads[f] = pq.read_schema(f).names
         except Exception:
             heads[f] = None  # reported when imported
-    groups: dict[tuple, list[Path]] = defaultdict(list)
+    by_name: dict[tuple, list[Path]] = defaultdict(list)
     for f in files:
-        groups[(f.parent, _group_key(f), tuple(heads[f] or ()))].append(f)
+        by_name[(f.parent, _group_key(f))].append(f)
+    groups: dict[tuple, list[Path]] = {}
+    for (parent, key), members in by_name.items():
+        for i, (cols, cluster) in enumerate(_clusters(members, heads)):
+            groups[(parent, key, i, cols)] = cluster
     # members, table, mode, status, error, member name
     wanted: list[tuple[list[tuple[Path, str]], str, str, str, str | None]] = []
-    for (_, key, cols), members in groups.items():
+    for (_, key, _i, cols), members in groups.items():
         ns = (folders or {}).get(_database_dir(root, members[0])) or database_namespace(root, members[0])
         if not cols:
             for f in members:
@@ -2119,6 +2561,23 @@ def _plan(
                 "error": u.skip,
             }
     return plans
+
+
+def _clusters(members: list[Path], heads: dict) -> list[tuple[tuple, list[Path]]]:
+    """Files of one name pattern, as exports: the columns most files have (the oldest file's on a tie) are the
+    export's, and every file with at least half of them joins it, also when some of its columns differ (they are
+    matched when it is imported). The others form exports of their own the same way. An unreadable file is alone."""
+    out = [((), [f]) for f in members if not heads[f]]
+    left = sorted(f for f in members if heads[f])
+    while left:
+        counts: dict[tuple, int] = defaultdict(int)
+        for f in left:
+            counts[tuple(heads[f])] += 1
+        ref = max(counts, key=lambda c: counts[c])  # ties: the first, i.e. the oldest name
+        cluster = [f for f in left if cm.joins(list(ref), heads[f])]
+        out.append((ref, cluster))
+        left = [f for f in left if f not in cluster]
+    return out
 
 
 def _label(s: dict) -> str:

@@ -171,6 +171,11 @@ export function DetailsPanel({ d, go }: { d: Details; go?: (to: string) => void 
   ];
   return (
     <div>
+      {d.superseded && (
+        <p className="badge warn" role="status">
+          This table is {d.superseded}.
+        </p>
+      )}
       <dl className="facts" aria-label="Details">
         {rows.map(([k, v]) => (
           <div key={k}>

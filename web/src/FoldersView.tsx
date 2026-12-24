@@ -144,6 +144,14 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
                             </button>
                           </div>
                         )}
+                        {s.columns_remembered && s.columns_remembered.length > 0 && (
+                          <div className="muted small">
+                            Columns matched for this export: {s.columns_remembered.join("; ")}.{" "}
+                            <button disabled={busy} onClick={() => void guard(async () => summarize(await api.answer(s.id, "recheck_columns")))}>
+                              Check columns again
+                            </button>
+                          </div>
+                        )}
                         {s.status === "waiting" && s.question ? (
                           <AnswerQuestion source={s} question={s.question} disabled={busy} onAnswer={(choice) => void guard(async () => summarize(await api.answer(s.id, choice)))} />
                         ) : (

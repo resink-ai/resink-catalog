@@ -64,7 +64,8 @@ def build_server(get_catalog: Callable[[], Catalog]) -> MCPServer:
 
     @mcp.tool(annotations=READ_ONLY)
     def list_tables() -> list[dict]:
-        """List every table: name, columns, row count, snapshots and tags (with who wrote each tag)."""
+        """List every table: name, columns, row count, snapshots and tags (with who wrote each tag). `superseded` is set
+        for a table that no longer receives files (they now go to another table): it says since when and where."""
         return _guard(lambda: get_catalog().list_tables())
 
     @mcp.tool(annotations=READ_ONLY)
