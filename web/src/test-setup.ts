@@ -15,6 +15,15 @@ vi.mock("./Editor", () => ({
         const t = el.current!;
         return t.selectionStart !== t.selectionEnd ? t.value.slice(t.selectionStart, t.selectionEnd) : t.value;
       },
+      runStart: () => {
+        const t = el.current!;
+        return t.selectionStart !== t.selectionEnd ? t.selectionStart : 0;
+      },
+      select: (at: number, to = at) => {
+        const t = el.current!;
+        t.focus();
+        t.setSelectionRange(at, to);
+      },
       insert: (text: string) => {
         const t = el.current!;
         p.onChange(t.value.slice(0, t.selectionStart) + text + t.value.slice(t.selectionEnd));
