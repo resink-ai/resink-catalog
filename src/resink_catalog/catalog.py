@@ -108,8 +108,10 @@ def _group_key(path: Path) -> str:
 
 
 def _sheet_key(member: str) -> str:
-    """'Aug 2026', 'Sep 2026' and '2026-10' share the key '#': sheets of a workbook named by their period."""
-    return DATE_PARTS.sub("#", rp.NAMED_PERIOD.sub("#", rp.base_stem(member).lower()))
+    """'Aug 2026', 'Sep 2026', '2026-10', 'Aug', 'Okt', '8月' and 'Q3' share the key '#': sheets of a workbook named by
+    their period, with or without its year."""
+    key = rp.NAMED_PERIOD.sub("#", rp.base_stem(member).lower())
+    return DATE_PARTS.sub("#", rp.PERIOD_WORD.sub("#", key))
 
 
 def _source_name(s) -> str:
@@ -1670,7 +1672,11 @@ class Catalog:
         """Tables of their own made for files of an export (by an older version, for a renamed column, or for the
         first month of an export): one question per export, on its first such file, whether they join the export's
         table. Never merged or dropped without an answer."""
-        sources = [s for s in self.sources() if s["format"] in ("csv", "parquet") and not s["member"]]
+        sources = [
+            s
+            for s in self.sources()
+            if (s["format"] in ("csv", "parquet") and not s["member"]) or (s["format"] == "xlsx" and s["member"])
+        ]
         done = set(self.superseded())
         by_scope: dict[str, list[dict]] = defaultdict(list)
         for s in sources:
@@ -1765,7 +1771,7 @@ class Catalog:
                 )
                 conn.execute(
                     "UPDATE data_sources SET target_table = ?, mode = 'append', status = 'changed', question = NULL, "
-                    "error = NULL WHERE id = ?",
+                    "error = NULL, table_digest = NULL WHERE id = ?",  # a sheet is read into its new table, too
                     (export, s["id"]),
                 )
         why = f"read into {export}, as you answered; its old table is no longer updated"
@@ -1774,7 +1780,7 @@ class Catalog:
     def _outside_export(self, src, data: pa.Table) -> list[str]:
         """A file of an export's name pattern that went to a table of its own because it has too little in common
         with the export: say so, never silently."""
-        if src["format"] != "csv" and src["format"] != "parquet":
+        if src["format"] not in ("csv", "parquet", "xlsx"):
             return []
         scope = _scope(src["path"], src["member"])
         export = {
@@ -1939,8 +1945,11 @@ class Catalog:
 
         mine_rec = rp.records(mine, key)
         table_rec: dict = defaultdict(dict)  # key -> {file: rows in the table}
+        rows_of: dict[str, list] = defaultdict(list)
         for r in others:
             table_rec[str(r[key])].setdefault(r[SOURCE_COLUMN], []).append(r)
+            rows_of[r[SOURCE_COLUMN]].append(r)
+        years = rp.sheet_years({name: mine, **rows_of})  # sheets named by a month alone: the year of their dates
         states = {s["id"]: _repeat_state(s) for s in sibs}
         states[src["id"]] = _repeat_state(src)
         by_name = {_source_name(s): s for s in sibs}
@@ -2015,10 +2024,10 @@ class Catalog:
             if len(copies) == 1:
                 winners[k], why_of[k] = next(iter(copies)), "the only copy left"
                 continue
-            winner, why = rp.choose(copies, ignore)
+            winner, why = rp.choose(copies, ignore, years)
             if winner is None and by_day:
                 last_day = {name: max(mine_rec, default=None)} | {f: c[1] for f, c in covers.items()}
-                if (newer := _halfway(k, copies, last_day)) is not None:
+                if (newer := _halfway(k, copies, last_day, years)) is not None:
                     winner, why = newer, HALFWAY
             if (
                 by_day
@@ -2458,77 +2467,119 @@ class Catalog:
 
     def _renamed_sheet(self, src, data: pa.Table, decisions: Decisions) -> str | None:
         """A sheet new in a workbook, while a sheet of it with the same columns is gone: the old sheet renamed, when
-        at least MIN_SHARED of its rows are in the new sheet too (the rule for a renamed column, on shared records).
-        Then the new sheet takes over the old one's table, and the old source is forgotten; returns the note. Without
-        proof, the sheet waits: the old sheet renamed, or a new sheet with a table of its own. None otherwise."""
+        its rows prove it. Then the new sheet takes over the old one's table, and the old source is forgotten;
+        returns the note. Without proof, the sheet waits: the old sheet renamed, or a new sheet with a table of its
+        own. None otherwise.
+
+        Shared rows prove that two columns are the same, not that two sheets are: a rename is proven only when at
+        least half of the rows of the smaller sheet are in both, and at least MIN_SHARED different ones. A row that
+        tells nothing apart is no proof: one that a third sheet of the workbook holds too (a Shipping line on every
+        branch's sheet), or an empty one. When two gone sheets are proven, it asks. The note says how many rows of
+        the old sheet are not in the new one: they are no longer in the table, only in its earlier snapshot."""
 
         def names(schema: pa.Schema) -> list[str]:  # the sheet's own columns, not those the import adds
             added = added_columns(schema)
             return sorted(n for n in schema.names if n not in added and n != SOURCE_COLUMN)
 
         own = names(data.schema)
-        gone = []
+
+        def rows(t: pa.Table) -> Counter:
+            return Counter(
+                r
+                for r in (tuple(x[c] for c in own) for x in t.select(own).to_pylist())
+                if any(v not in (None, "") for v in r)
+            )
+
+        gone, third = [], set()
         for s in self.sources():
-            if (
-                s["path"] != src["path"]
-                or s["format"] != "xlsx"
-                or s["status"] != "missing"
-                or s["mode"] != "overwrite"
-            ):
+            if s["path"] != src["path"] or s["format"] != "xlsx" or s["id"] == src["id"]:
                 continue
             if not self._exists(s["target_table"]):
                 continue
-            old = self.iceberg.load_table(split_name(s["target_table"])).scan().to_arrow()
-            if names(old.schema) != own:
-                continue
-            gone.append((s, old))
+            if s["status"] == "missing" and s["mode"] == "overwrite":
+                old = self.iceberg.load_table(split_name(s["target_table"])).scan().to_arrow()
+                if names(old.schema) == own:
+                    gone.append((s, old))
+            elif s["status"] == "imported" and s["target_table"] != src["target_table"]:
+                other = self.iceberg.load_table(split_name(s["target_table"])).scan().to_arrow()
+                if names(other.schema) == own:
+                    third |= set(rows(other))
         if not gone:
             return None
-        mine = Counter(tuple(r[c] for c in own) for r in data.select(own).to_pylist())
-        proven = []
+        mine = rows(data)
+        facts, proven = {}, []
         for s, old in gone:
-            theirs = Counter(tuple(r[c] for c in own) for r in old.select(own).to_pylist())
-            shared = sum((mine & theirs).values())
-            if shared >= cm.MIN_SHARED:
-                proven.append((s, shared))
+            theirs = rows(old)
+            telling = {r: n for r, n in (mine & theirs).items() if r not in third}
+            shared = sum(telling.values())
+            smaller = min(sum(mine.values()), sum(theirs.values()))
+            lost = sum((theirs - mine).values())
+            facts[s["member"]] = (shared, len(telling), smaller, lost, sum(theirs.values()))
+            if len(telling) >= cm.MIN_SHARED and 2 * shared >= smaller:
+                proven.append(s)
         choice, why = None, ""
         if len(proven) == 1:
-            ((s, shared),) = proven
-            choice, why = s["member"], f"{shared} of its rows are the same"
+            (s,) = proven
+            shared, _, smaller, _, _ = facts[s["member"]]
+            choice, why = s["member"], f"{shared} of the {smaller} rows of the smaller sheet are the same"
         else:
-            for s, _ in gone:
+            asked = proven if len(proven) > 1 else [s for s, _ in gone]
+            for s in asked:
                 if decisions.answers.get(("sheet_renamed", s["member"])) == "same":
                     choice, why = s["member"], "as you answered"
             if choice is None:
-                if any(decisions.answers.get(("sheet_renamed", s["member"])) == "new" for s, _ in gone):
+                left = [s for s in asked if decisions.answers.get(("sheet_renamed", s["member"])) != "new"]
+                if not left or not decisions.ask:
                     return None
-                if not decisions.ask:
-                    return None
-                s, _ = gone[0]
+                s = left[0]
+                shared, distinct, smaller, lost, total = facts[s["member"]]
+                if len(proven) > 1:
+                    reason = (
+                        f"the rows of {len(proven)} gone sheets ({', '.join(p['member'] for p in proven)}) are in it, "
+                        "so its rows do not show which one it is"
+                    )
+                    why_q = "more than one gone sheet shares its rows"
+                else:
+                    reason = (
+                        f"{shared} of the {smaller} rows of the smaller sheet are the same ({distinct} different), "
+                        f"fewer than half, or fewer than {cm.MIN_SHARED} different ones, not counting rows another "
+                        "sheet of the workbook holds too, so nothing shows whether it was renamed"
+                    )
+                    why_q = "the sheets share their columns, but not enough rows to tell"
                 raise NeedsAnswer(
                     {
                         "kind": "sheet_renamed",
                         "column": s["member"],
                         "text": f"Sheet {src['member']} is new in {Path(src['path']).name}, and sheet {s['member']}, "
-                        f"with the same columns, is gone. Fewer than {cm.MIN_SHARED} of their rows are the same, so "
-                        f"nothing shows whether it was renamed. Is {src['member']} the sheet {s['member']}, renamed?",
+                        f"with the same columns, is gone: {reason}. Is {src['member']} the sheet {s['member']}, "
+                        f"renamed? If it is, {lost} of the {total} rows of {s['member']} are not in "
+                        f"{src['member']} and leave the table (its earlier snapshot keeps them).",
                         "examples": [s["member"], src["member"]],
                         "choices": [
                             {"id": "same", "label": f"renamed: it goes on in {s['target_table']}"},
                             {"id": "new", "label": f"a new sheet: a table of its own, {src['target_table']}"},
                         ],
                         "recommended": None,
-                        "why": "the sheets share their columns, but not enough rows to tell",
+                        "why": why_q,
                     }
                 )
         s = next(s for s, _ in gone if s["member"] == choice)
+        _, _, _, lost, total = facts[choice]
         with closing(self._conn()) as conn, conn:
             conn.execute("UPDATE data_sources SET target_table = ? WHERE id = ?", (s["target_table"], src["id"]))
             conn.execute(
                 "UPDATE data_sources SET status = 'forgotten', error = ? WHERE id = ?",
                 (f"the sheet is now called {src['member']}", s["id"]),
             )
-        return f"sheet {s['member']} is now called {src['member']} ({why}): it goes on in its table {s['target_table']}"
+        kept = (
+            f"; {lost} of the {total} rows of {choice} are not in {src['member']}: they are no longer in the table, "
+            "only in its earlier snapshot"
+            if lost
+            else f"; every row of {choice} is in {src['member']}"
+        )
+        return (
+            f"sheet {choice} is now called {src['member']} ({why}): it goes on in its table {s['target_table']}{kept}"
+        )
 
     def forget_source(self, source_id: int) -> dict:
         """Stop tracking a file. The row stays, as `forgotten`, so adding the folder again does not propose it again;
@@ -2736,11 +2787,11 @@ def _day_column(schema: pa.Schema) -> str | None:
 HALFWAY = "an older file ends on this day, and all its rows of the day are in this later one"
 
 
-def _halfway(day: str, copies: dict, last_day: dict) -> str | None:
+def _halfway(day: str, copies: dict, last_day: dict, years: dict | None = None) -> str | None:
     """The newer file, when an older one was exported partway through a day: the day is the older file's last, the
     file names state periods that show which file is newer, the older file has rows on that day, and every one of
     them (with its count) is in the newer file. So the newer copy is kept and no row is lost. Otherwise None."""
-    periods = {f: rp.period(f) for f in copies}
+    periods = {f: rp.period(f, (years or {}).get(f)) for f in copies}
     if not all(periods.values()):
         return None
     newest = max(copies, key=lambda f: periods[f])

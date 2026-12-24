@@ -21,9 +21,11 @@
   sheet knows: Excel's 15-digit numbers, number formats, dates by their format, durations with an added
   `(seconds)` column, codes with leading zeros, errors, merged cells, hidden rows. Unsafe or incomplete files are
   refused with a plain sentence. `resink-catalog import book.xlsx` says to add its folder.
-- **Excel sheets of an export.** Sheets named by their period (`Aug 2026`, `Sep 2026`) with the same columns are one
-  table, each sheet appended as a file of an export is (`_source_file` is `book.xlsx#Aug 2026`). A renamed sheet goes
-  on in its table when its rows prove it, otherwise it asks. A sheet with several tables, a cover sheet and a header
+- **Excel sheets of an export.** Sheets named by their period (`Aug 2026`, `Sep 2026`, or the month alone: `Aug`,
+  `Okt`, `8月`; also `Q3`, `Week 32`) with the same columns are one table, each sheet appended as a file of an export
+  is (`_source_file` is `book.xlsx#Aug 2026`). Month names are known in seven languages; a month without its year
+  takes it from the workbook's name or the sheet's dates, or stays unknown. A renamed sheet goes on in its table only
+  when half of the smaller sheet's rows prove it, otherwise it asks, and it says how many rows leave the table. A sheet with several tables, a cover sheet and a header
   in two rows under merged cells are recognised. Reading a 100,000-row sheet takes half the memory it did (about
   300 MB in all) and a quarter less time.
 - **Numbers files** are listed as skipped, with how to export them to Excel; a Numbers package is one file.
