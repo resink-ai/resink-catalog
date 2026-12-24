@@ -39,13 +39,15 @@ from .readers import (
     ReadError,
     SheetFacts,
     _clean_names,
-    _title_lines,
+    file_hash,
+    grid_header,
     read_text_notes,
 )
 from .xlsx_scan import SheetScan, WorkbookScan, column_letters, range_of, scan
 
 LONG_ID_NAME = re.compile(r"card|account|iban", re.IGNORECASE)
 MAX_DIGITS = 15  # Excel keeps 15 significant digits of a number
+LONG_DIGITS = re.compile(r"[-+]?\d{16,}")
 
 
 @dataclass(slots=True)
@@ -155,7 +157,9 @@ def duration_text(d: timedelta, fmt: str) -> str:
     ms = round(d / timedelta(milliseconds=1))
     sign, ms = ("-", -ms) if ms < 0 else ("", ms)
     total = round(ms / 1000)
-    low = _plain(fmt).lower()
+    low = _plain(fmt).lower().replace("am/pm", "").replace("a/p", "")
+    if "[" not in low:  # a time-of-day format (`h:mm`) on a duration: shown in full, as `[h]:mm` would
+        low = re.sub(r"h+", "[h]", low, count=1) if "h" in low else re.sub(r"m+", "[m]", low, count=1)
     seconds = "s" in low.replace("[s", "")
     if "[h" in low:
         h, rest = divmod(total if seconds else round(total / 60) * 60, 3600)
@@ -167,7 +171,16 @@ def duration_text(d: timedelta, fmt: str) -> str:
     return f"{sign}{total}"
 
 
-def _cells(ws) -> dict[tuple[int, int], Cell]:
+def _wrapped(cell: Cell) -> str:
+    """What a time-of-day format shows for a duration: the hours past the last whole day."""
+    total = round(cell.value / timedelta(seconds=1)) % 86400
+    h, rest = divmod(total, 3600)
+    return f"{h}:{rest // 60:02d}"
+
+
+def _cells(ws, epoch: datetime) -> dict[tuple[int, int], Cell]:
+    from openpyxl.utils.datetime import to_excel
+
     out: dict[tuple[int, int], Cell] = {}
     for row in ws.iter_rows():
         for c in row:
@@ -181,6 +194,9 @@ def _cells(ws) -> dict[tuple[int, int], Cell]:
                 kind = "bool"
             elif isinstance(v, timedelta):
                 kind = "duration"
+            elif isinstance(v, datetime) and parse_format(fmt).time and not parse_format(fmt).date:
+                # a time-of-day format (`h:mm`) on 24 hours or more: openpyxl makes it a day of 1900
+                kind, v = "duration", timedelta(days=to_excel(v, epoch))
             elif isinstance(v, datetime):
                 kind, v = "date", _ms(v)
             elif isinstance(v, time):
@@ -209,14 +225,50 @@ def _check_counts(s: SheetScan, cells: dict) -> None:
 def read_sheet_notes(path: Path, member: str, decisions: Decisions | None = None) -> tuple[pa.Table, list[str]]:
     """The sheet `member` of the workbook (or `Sheet/Table`, one Excel Table of a sheet with several) as an Arrow
     table, and notes. Raises ReadError when it cannot be read, NeedsAnswer when it waits for an answer."""
+    decisions = decisions or Decisions()
+    for attempt in range(2):  # a workbook saved while it was read is read once more
+        before = _identity(path)
+        book, s, cells = _read_once(path, member)
+        if _identity(path) == before:
+            break
+        if attempt:
+            raise ReadError(
+                f"{path.name} changed while it was read (it is being saved or copied): import it again when it is saved"
+            )
+    sheet_name, _, table_name = member.partition("/")
+    area = None
+    if table_name:
+        t = next((t for t in s.tables if t.name == table_name), None)
+        if t is None:
+            raise ReadError(f"sheet {sheet_name} has no Excel Table {table_name} any more")
+        area = range_of(t.ref)
+    notes: list[str] = []
+    _book_notes(path, book, notes)
+    return _read_cells(path, s, cells, area, decisions, notes)
+
+
+def _identity(path: Path) -> tuple:
+    """What tells one saved version of a file from the next: its size, modification time and content hash."""
+    try:
+        st = path.stat()
+        return st.st_size, st.st_mtime_ns, file_hash(path)
+    except OSError as e:
+        raise ReadError(f"cannot read file: {e}") from e
+
+
+def _read_once(path: Path, member: str):
+    """The pre-scan, and the cells of the sheet as openpyxl reads them, checked against each other."""
     import openpyxl
 
-    decisions = decisions or Decisions()
     book = scan(path)
     sheet_name, _, table_name = member.partition("/")
     s = next((x for x in book.sheets if x.name == sheet_name), None)
     if s is None:
         raise ReadError(f"{path.name} has no sheet {sheet_name} any more")
+    if s.missing:
+        raise ReadError(
+            f"sheet {sheet_name} is listed in {path.name}, but its cells are not in the file (it is damaged)"
+        )
     if s.kind != "worksheet":
         raise ReadError(f"{sheet_name} is a {s.kind}, not a sheet of data")
     if s.no_result:
@@ -235,21 +287,11 @@ def read_sheet_notes(path: Path, member: str, decisions: Decisions | None = None
     try:
         ws = wb[sheet_name]
         ws.reset_dimensions()  # never trust the stored size: read every row there is
-        cells = _cells(ws)
+        cells = _cells(ws, wb.epoch)
     finally:
         wb.close()
     _check_counts(s, cells)
-    area = None
-    if table_name:
-        t = next((t for t in s.tables if t.name == table_name), None)
-        if t is None:
-            raise ReadError(f"sheet {sheet_name} has no Excel Table {table_name} any more")
-        area = range_of(t.ref)
-    elif len(s.tables) == 1:
-        area = None  # the sheet is the source: its title lines above the table are read as such
-    notes: list[str] = []
-    _book_notes(path, book, notes)
-    return _read_cells(path, s, cells, area, decisions, notes)
+    return book, s, cells
 
 
 def _book_notes(path: Path, book: WorkbookScan, notes: list[str]) -> None:
@@ -276,9 +318,6 @@ def _read_cells(
     cols = sorted({c for _, c in cells})
     first_row, last_row, first_col, last_col = rows[0], rows[-1], cols[0], cols[-1]
 
-    def grid(render, last: int) -> list[list[str]]:
-        return [[render(cells.get((r, c))) for c in range(first_col, last_col + 1)] for r in range(first_row, last + 1)]
-
     def plain(cell: Cell | None) -> str:
         if cell is None:
             return ""
@@ -288,14 +327,22 @@ def _read_cells(
             return _moment_text(cell.value, True)
         return str(cell.value)
 
-    # where the header is: the same rule as for a CSV file, on the cells as written
-    scratch: list[str] = []
-    rough = _csv(grid(plain, min(last_row, first_row + LOOK_LINES)))  # the header is looked for in these rows
-    cut, has_header = _title_lines(rough, scratch, decisions, first_row, "row")
-    top = len(rough.splitlines()) - len(cut.splitlines())
-    head_row = first_row + top if has_header or top == 0 else None
-    data_from = (head_row + 1) if head_row is not None else first_row
-    header = {c: plain(cells.get((head_row, c))).strip() for c in cols} if head_row is not None else {}
+    # where the header is: the same rule as for a CSV file, on the cells as written (rows, never lines)
+    look = range(first_row, min(last_row, first_row + LOOK_LINES) + 1)
+    top = grid_header(
+        [[plain(cells.get((r, c))) for c in range(first_col, last_col + 1)] for r in look], notes, decisions, first_row
+    )
+    head_row = first_row + top
+    data_from = head_row + 1
+    raw = {c: plain(cells.get((head_row, c))) for c in cols}
+    named = top > 0 or all(cells[(head_row, c)].kind == "text" for c in cols if (head_row, c) in cells)
+    header = {c: " ".join(v.split()) if named else v.strip() for c, v in raw.items()}  # `Order⏎ID` is `Order ID`
+    broken = [v for v in raw.values() if named and len(v.split()) > 1 and " ".join(v.split()) != v.strip()]
+    if broken:
+        notes.append(
+            f"column names with a line break ({_list([repr(b) for b in broken], 3)}) are written on one line "
+            f"({_list([' '.join(b.split()) for b in broken], 3)})"
+        )
 
     # each column: what its cells are, below the header
     by_col: dict[int, list[tuple[int, Cell]]] = {c: [] for c in range(first_col, last_col + 1)}
@@ -320,8 +367,8 @@ def _read_cells(
         order.append((c, None))
         if c in extra:
             order.append((c, extra[c][0]))
-    lines: list[list[str]] = []
-    for r in range(first_row, last_row + 1):
+    lines: dict[int, list[str]] = {}
+    for r in range(head_row, last_row + 1):
         line = []
         for c, added in order:
             cell = cells.get((r, c))
@@ -329,25 +376,28 @@ def _read_cells(
                 if (r, c) in errors.get("empty", set()):
                     line.append("")
                 elif r < data_from:
-                    line.append(plain(cell))
+                    line.append(header.get(c, ""))
                 else:
                     line.append(render[c](cell) if cell is not None else "")
             elif r == head_row:
                 line.append(added)
             else:
                 line.append(extra[c][1].get(r, "") if r >= data_from else "")
-        lines.append(line)
+        if any(v != "" for v in line):
+            lines[r] = line
     positions = {k: i for i, k in enumerate(order)}
     facts = SheetFacts(
         text_columns={positions[(c, None)] for c in text_cols},
-        hidden_lines={r - first_row for r in s.hidden_rows if first_row <= r <= last_row},
-        first_row=first_row,
+        rows=list(lines),
+        hidden=set(s.hidden_rows),
+        render=lambda gone: _csv([v for r, v in lines.items() if r not in gone]),
+        header=top > 0,
     )
     for c, (added, _) in extra.items():
         if added.endswith("(currency)"):
             facts.text_columns.add(positions[(c, added)])
     _hidden_notes(s, data_from, last_row, first_col, last_col, header, notes)
-    table, more = read_text_notes(_csv(lines), path, decisions, facts)
+    table, more = read_text_notes(_csv(list(lines.values())), path, decisions, facts)
     notes.extend(more)
     _digit_notes(table, by_col, header, notes)
     return table, notes
@@ -355,12 +405,7 @@ def _read_cells(
 
 def _csv(rows: list[list[str]]) -> str:
     out = io.StringIO()
-    w = csv.writer(out, lineterminator="\n")
-    for r in rows:
-        if any(v != "" for v in r):
-            w.writerow(r)
-        else:
-            out.write("\n")
+    csv.writer(out, lineterminator="\n").writerows(rows)
     return out.getvalue()
 
 
@@ -382,18 +427,24 @@ def _merged(s: SheetScan, cells: dict, area, notes: list[str]) -> None:
             for r in range(r1 + 1, r2 + 1):
                 cells[(r, c1)] = anchor
             filled.append(ref)
-        elif anchor.kind == "number":
-            kept.append(ref)
+        else:  # a number, a time, a duration, true or false, an error: stored once, as Excel does
+            kept.append((ref, anchor.kind))
     if filled:
         notes.append(
             f"merged cells {_list(filled)}: their label fills each row of the merge, in its own column, as Excel "
             "shows it"
         )
-    if kept:
-        notes.append(
-            f"merged cells {_list(kept)} hold a number: it stays in the first row of the merge only, as Excel stores "
-            "it once and adds it up once; the other rows are empty"
-        )
+    words = {"number": "a number", "time": "a time", "duration": "a duration", "bool": "true or false"}
+    words["error"] = "an error"
+    for kind in ("number", "time", "duration", "bool", "error"):
+        refs = [ref for ref, k in kept if k == kind]
+        if refs:
+            notes.append(
+                f"merged cells {_list(refs)} hold {words[kind]}: it stays in the first row of the merge only, as "
+                "Excel stores it once"
+                + (" and adds it up once" if kind in ("number", "duration") else "")
+                + "; the other rows are empty"
+            )
 
 
 def _list(xs: list[str], n: int = 5) -> str:
@@ -423,34 +474,38 @@ def _errors(by_col: dict, header: dict, decisions: Decisions, notes: list[str]) 
         notes.append(f"{_list(refs)} hold #N/A (not available): left empty")
     if not doubt:
         return {"empty": empty, "text": set()}
-    answer = decisions.answers.get(("sheet_errors", ""))
-    refs = [f"{_ref(r, c)} ({v})" for r, c, v, _ in doubt]
-    if answer == "empty":
-        notes.append(f"{_list(refs)} hold Excel errors: left empty, as you answered")
-        return {"empty": empty | {(r, c) for r, c, _, _ in doubt}, "text": set()}
-    if answer == "text":
-        notes.append(f"{_list(refs)} hold Excel errors: kept as their code, as you answered")
-        return {"empty": empty, "text": {(r, c) for r, c, _, _ in doubt}}
-    if not decisions.ask:
-        return {"empty": empty | {(r, c) for r, c, _, _ in doubt}, "text": set()}
-    columns = sorted({name for *_, name in doubt})
-    raise NeedsAnswer(
-        {
-            "kind": "sheet_errors",
-            "column": None,
-            "text": f"{_list(refs, 3)} hold Excel errors, so their values are not in the file"
-            + (f" (in {', '.join(columns[:3])})" if columns else "")
-            + ". A sum over them would be too low without anyone seeing it, and Excel itself refuses it. "
-            "Leave them empty, or keep the error codes as text (the column becomes text)?",
-            "examples": refs[:5],
-            "choices": [
-                {"id": "empty", "label": "leave these cells empty"},
-                {"id": "text", "label": "keep the error codes as text"},
-            ],
-            "recommended": None,
-            "why": "nothing in the file shows what the values should be",
-        }
-    )
+    # an answer holds for the column it was given for (and the file as it is now): a new column asks again
+    out = {"empty": set(empty), "text": set()}
+    by_name: dict[str, list] = {}
+    for d in doubt:
+        by_name.setdefault(d[3], []).append(d)
+    for name, cells in by_name.items():
+        answer = decisions.answers.get(("sheet_errors", name))
+        refs = [f"{_ref(r, c)} ({v})" for r, c, v, _ in cells]
+        if answer in ("empty", "text"):
+            out[answer] |= {(r, c) for r, c, _, _ in cells}
+            what = "left empty" if answer == "empty" else "kept as their code"
+            notes.append(f"column {name}: {_list(refs)} hold Excel errors: {what}, as you answered")
+        elif not decisions.ask:
+            out["empty"] |= {(r, c) for r, c, _, _ in cells}
+        else:
+            raise NeedsAnswer(
+                {
+                    "kind": "sheet_errors",
+                    "column": name,
+                    "text": f"Column {name}: {_list(refs, 3)} hold Excel errors, so their values are not in the "
+                    "file. A sum over them would be too low without anyone seeing it, and Excel itself refuses it. "
+                    "Leave them empty, or keep the error codes as text (the column becomes text)?",
+                    "examples": refs[:5],
+                    "choices": [
+                        {"id": "empty", "label": "leave these cells empty"},
+                        {"id": "text", "label": "keep the error codes as text"},
+                    ],
+                    "recommended": None,
+                    "why": "nothing in the file shows what the values should be",
+                }
+            )
+    return out
 
 
 def _column(name: str, items: list[tuple[int, Cell]], errors: dict, notes: list[str]):
@@ -467,7 +522,30 @@ def _column(name: str, items: list[tuple[int, Cell]], errors: dict, notes: list[
         return (lambda cell: _moment_text(cell.value, with_time) if cell.kind == "date" else base(cell)), False, None
     if kinds == {"time"}:
         return (lambda cell: _clock_text(cell.value) if cell.kind == "time" else base(cell)), False, None
+    if kinds == {"time", "duration"}:  # times of day, and values of 24 hours or more: all are durations
+        wrapped = [cell for _, cell in items if cell.kind == "duration"]
+        for _, cell in items:
+            if cell.kind == "time":
+                t = cell.value
+                cell.kind = "duration"
+                cell.value = timedelta(hours=t.hour, minutes=t.minute, seconds=t.second, microseconds=t.microsecond)
+        notes.append(
+            f"column {name}: the format shows times of day ({wrapped[0].fmt}), but {len(wrapped)} "
+            f"{'value is' if len(wrapped) == 1 else 'values are'} 24 hours or more (Excel shows "
+            f"{_wrapped(wrapped[0])} for {duration_text(wrapped[0].value, wrapped[0].fmt)}), so the column holds "
+            "durations"
+        )
+        kinds = {"duration"}
     if kinds == {"duration"}:
+        if any("[" not in cell.fmt for _, cell in items if cell.kind == "duration") and not any(
+            "durations" in n and f"column {name}:" in n for n in notes
+        ):
+            first = next(cell for _, cell in items if cell.kind == "duration" and "[" not in cell.fmt)
+            notes.append(
+                f"column {name}: the format shows times of day ({first.fmt}), but values are 24 hours or more "
+                f"(Excel shows {_wrapped(first)} for {duration_text(first.value, first.fmt)}), so the column holds "
+                "durations"
+            )
         added = f"{name} (seconds)"
         secs = {}
         whole = True
@@ -494,8 +572,15 @@ def _column(name: str, items: list[tuple[int, Cell]], errors: dict, notes: list[
         return (lambda cell: ("true" if cell.value else "false") if cell.kind == "bool" else base(cell)), False, None
     if kinds == {"number"}:
         return _numbers(name, items, notes)
-    # text, or a mix: each cell as written; the CSV checks decide (number text, dates as text, codes)
-    return (lambda cell: plain_text(cell)), False, None
+    # text, or a mix: each cell as written; the CSV checks decide (number text, dates as text, codes). A code
+    # Excel holds as text with more than 15 digits (a tracking number) stays text: as a number it would lose digits
+    long = [cell.value for _, cell in items if cell.kind == "text" and LONG_DIGITS.fullmatch(cell.value.strip())]
+    if long:
+        notes.append(
+            f"column {name}: codes of more than {MAX_DIGITS} digits, held as text in Excel ({long[0].strip()}): "
+            "kept as text"
+        )
+    return (lambda cell: plain_text(cell)), bool(long), None
 
 
 def plain_text(cell: Cell) -> str:

@@ -57,6 +57,7 @@ def test_a_subtotal_that_does_not_add_up_waits_and_each_answer_ends_the_waiting(
     assert r.outcome == "waiting"
     q = r.question
     assert q["kind"] == "subtotal_rows" and [c["id"] for c in q["choices"]] == ["drop", "keep"]
+    assert q["recommended"] is None  # nothing proves either
     assert "Subtotal West: amount 120.0 in the row, 120.25 in the rows of its group" in q["text"]
     [res] = catalog.answer(r.source_id, "keep")
     # kept as data, the subtotals are in the grand total's rows above, so it no longer adds up: that is asked next
@@ -87,3 +88,24 @@ def test_reading_column_names_never_asks(tmp_path):
         read_csv_notes(p)
     t, _ = read_csv_notes(p, decisions=Decisions(ask=False))
     assert t.num_rows == 7 or t.num_rows == 6  # read as it is (the Total row has its own rule)
+
+
+def test_rows_not_lines_quoted_line_breaks_and_other_breaks_inside_values(tmp_path):
+    text = (
+        'day,ship to,amount\n2026-03-01,"1 Main St\nFlat 2",10.00\n2026-03-02,9 Elm Rd\u2028Back door,15.00\n'
+        'Total for March,,25.00\n2026-04-01,"4 Oak Ave\r\nUnit 7",7.00\n'
+    )
+    t, notes = read_csv_notes(write(tmp_path, text))
+    assert str(t.schema.field("day").type) == "date32[day]"  # read again without the row, by its record
+    assert t.column("ship to").to_pylist() == ["1 Main St\nFlat 2", "9 Elm Rd\u2028Back door", "4 Oak Ave\r\nUnit 7"]
+    assert "1 row labelled as a subtotal (Total for March) was left out" in " ".join(notes)
+
+
+def test_long_digit_codes_in_a_csv_file_keep_every_digit(tmp_path):
+    text = "parcel,tracking\na,1234567890123456\nb,123456789012345678901\n"
+    t, _ = read_csv_notes(write(tmp_path, text))
+    assert [str(v) for v in t.column("tracking").to_pylist()] == ["1234567890123456", "123456789012345678901"]
+    forty = "9876543210987654321098765432109876543210"
+    t, notes = read_csv_notes(write(tmp_path, f"code\n{forty}\n1{forty[1:]}\n", "wide.csv"))
+    assert t.column("code").to_pylist() == [forty, "1" + forty[1:]]  # DuckDB alone gives an opaque bignum
+    assert "column code: numbers of more than 38 digits, which no number type holds: kept as text" in notes

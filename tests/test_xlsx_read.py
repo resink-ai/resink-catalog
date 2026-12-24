@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from xlsx_book import Book, E, F, rows
 
-from resink_catalog import xlsx_scan
+from resink_catalog import xlsx_read, xlsx_scan
 from resink_catalog.readers import Decisions, NeedsAnswer, ReadError
 from resink_catalog.xlsx_read import duration_text, parse_format, read_sheet_notes
 
@@ -180,9 +180,9 @@ def test_an_error_among_numbers_makes_the_sheet_wait_and_each_choice_ends_it(tmp
         read(p)
     q = e.value.question
     assert q["kind"] == "sheet_errors" and q["recommended"] is None and f"B3 ({error})" in q["text"]
-    t, notes = read(p, answers={("sheet_errors", ""): "empty"})
+    t, notes = read(p, answers={("sheet_errors", "amount"): "empty"})
     assert column(t, "amount") == [decimal.Decimal("5.50"), None, decimal.Decimal("2.25")]
-    t, _ = read(p, answers={("sheet_errors", ""): "text"})
+    t, _ = read(p, answers={("sheet_errors", "amount"): "text"})
     assert column(t, "amount") == ["5.5", error, "2.25"]
 
 
@@ -218,6 +218,26 @@ def test_a_merged_number_stays_in_its_first_row_and_a_label_fills_down_its_own_c
     joined = " ".join(notes)
     assert "merged cells A2:B4: their label fills each row of the merge, in its own column" in joined
     assert "merged cells C2:C4 hold a number: it stays in the first row of the merge only" in joined
+
+
+def test_merged_times_durations_and_true_or_false_stay_in_their_first_row_with_a_note(tmp_path):
+    data = [
+        ["slot", "start", "spent", "done"],
+        ["a", F(0.375, "h:mm"), F(timedelta(hours=2), "[h]:mm"), True],
+        ["b", None, None, None],
+        ["c", F(0.5, "h:mm"), F(timedelta(hours=1), "[h]:mm"), False],
+    ]
+    body = (
+        rows(data)
+        + '<mergeCells count="3"><mergeCell ref="B2:B3"/><mergeCell ref="C2:C3"/><mergeCell ref="D2:D3"/></mergeCells>'
+    )
+    t, notes = read(Book().sheet("S", body).write(tmp_path / "m.xlsx"))
+    assert column(t, "spent (seconds)") == [7200, None, 3600]  # a sum stays 3 hours
+    assert column(t, "done") == [True, None, False]
+    joined = " ".join(notes)
+    assert "merged cells B2:B3 hold a time: it stays in the first row of the merge only" in joined
+    assert "merged cells C2:C3 hold a duration: it stays in the first row of the merge only" in joined
+    assert "merged cells D2:D3 hold true or false: it stays in the first row of the merge only" in joined
 
 
 def test_hidden_rows_and_columns_are_imported_with_a_note(tmp_path):
@@ -336,3 +356,108 @@ def test_a_sheet_removed_from_the_workbook_is_missing(tmp_path, catalog):
     Book().sheet("A", rows([["x"], [1]])).write(root / "w.xlsx")
     report = catalog.scan()
     assert any("B" in x for x in report["missing"])
+
+
+def test_line_breaks_inside_cells_are_counted_as_rows_not_lines(tmp_path):
+    data = [
+        ["Orders report\nOctober 2026"],  # a title cell with a break
+        [],
+        ["Order\nID", "Ship to", "amount"],  # a header with a break
+        ["1001", "1 Main St\nFlat 2\nSpringfield", F(500, MONEY)],
+        ["1002", "9 Elm Rd\u2028Back door", F(40, MONEY)],  # hidden by a filter; U+2028 is no line end
+        ["1003", "4 Oak Ave\r\nUnit 7", F(250.5, MONEY)],
+        ["Subtotal October", None, ("", "<f>SUBTOTAL(109,C4:C6)</f><v>750.5</v>")],
+        ["1004", "2 Pine Ct\nRear", F(100, MONEY)],
+    ]
+    t, notes = read(sheet(tmp_path, data, hidden={5}))
+    assert t.schema.names == ["Order ID", "Ship to", "amount"]
+    assert column(t, "Order ID") == [1001, 1002, 1003, 1004]
+    assert t.column("Ship to").to_pylist()[0] == "1 Main St\nFlat 2\nSpringfield"
+    assert t.column("Ship to").to_pylist()[1] == "9 Elm Rd\u2028Back door"
+    joined = " ".join(notes)
+    assert "the header is row 3" in joined and "the 2 rows above it were left out" in joined
+    assert "1 row labelled as a subtotal (Subtotal October) was left out" in joined
+    assert "add up only the rows shown in Excel" in joined
+    assert "row 5 is hidden in Excel" in joined
+    assert "column names with a line break ('Order\\nID') are written on one line (Order ID)" in joined
+
+
+def test_a_time_of_day_format_on_24_hours_or_more_is_a_duration_never_a_day_of_1900(tmp_path):
+    data = [
+        ["task", "spent", "starts"],
+        ["a", F(0.5, "h:mm"), F(0.5, "h:mm")],
+        ["b", F(1.15, "h:mm"), F(0.25, "h:mm")],  # 27:36, shown by Excel as 3:36
+        ["c", F(1, "h:mm"), F(0, "h:mm")],  # exactly 24 hours; and midnight
+        ["d", F(0, "h:mm"), F(0.75, "h:mm")],
+    ]
+    t, notes = read(sheet(tmp_path, data))
+    assert column(t, "spent") == ["12:00", "27:36", "24:00", "0:00"]
+    assert column(t, "spent (seconds)") == [43200, 99360, 86400, 0]
+    assert "1900" not in " ".join(str(v) for v in column(t, "spent"))
+    assert any(
+        "column spent: the format shows times of day (h:mm), but 2 values are 24 hours or more (Excel shows 3:36 "
+        "for 27:36), so the column holds durations" in n
+        for n in notes
+    )
+    assert str(t.schema.field("starts").type) == "time64[us]"  # all under 24 hours: times of day
+
+
+def test_an_error_answer_holds_for_its_column_and_a_new_column_asks_again(tmp_path, catalog):
+    root = tmp_path / "data"
+    week1 = [["item", "amount", "cost"], ["a", E("#REF!"), 1.5], ["b", 2.25, 3.5]]
+    Book().sheet("S", rows(week1)).write(root / "week.xlsx")
+    catalog.add_folder(root)
+    [r] = catalog.import_folder(root)
+    assert (r.outcome, r.question["kind"], r.question["column"]) == ("waiting", "sheet_errors", "amount")
+    [res] = catalog.answer(r.source_id, "empty")
+    assert res.outcome == "created"
+    assert catalog.import_source(r.source_id).outcome == "unchanged"  # the same file: the answer holds
+    week2 = [["item", "amount", "cost"], ["a", E("#REF!"), E("#DIV/0!")], ["b", 2.25, 3.5]]
+    Book().sheet("S", rows(week2)).write(root / "week.xlsx")
+    catalog.scan(apply=True)
+    src = catalog.source(r.source_id)
+    assert src["status"] == "waiting" and src["question"]["column"] in ("amount", "cost")
+    asked = {src["question"]["column"]}
+    [res] = catalog.answer(r.source_id, "empty")
+    if res.outcome == "waiting":  # the file changed, so each column is asked for again, one at a time
+        asked.add(res.question["column"])
+        [res] = catalog.answer(r.source_id, "empty")
+    assert asked == {"amount", "cost"} and res.outcome in ("updated", "created")
+    assert catalog.query_json("SELECT cost FROM week.s ORDER BY item")["rows"] == [[None], ["3.50"]]  # an exact amount
+
+
+def test_a_code_held_as_text_with_more_than_15_digits_stays_text(tmp_path):
+    data = [
+        ["parcel", "tracking"],
+        ["a", "123456789012345678901"],  # 21 digits, a text cell in Excel
+        ["b", "1234567890123456"],
+        ["c", "9876543210987654321098765432109876543210"],  # 40 digits
+    ]
+    t, notes = read(sheet(tmp_path, data))
+    assert str(t.schema.field("tracking").type) == "string"
+    assert column(t, "tracking") == [r[1] for r in data[1:]]
+    assert any("column tracking: codes of more than 15 digits, held as text in Excel" in n for n in notes)
+
+
+def test_a_workbook_saved_while_it_is_read_is_read_again_or_refused(tmp_path, monkeypatch):
+    p = sheet(tmp_path, [["item", "qty"], ["a", 1]])
+    newer = Book().sheet("S", rows([["item", "qty"], ["a", 1], ["b", 2]]))
+    real = xlsx_read._cells
+    saves = []
+
+    def saved_meanwhile(ws, epoch):
+        out = real(ws, epoch)
+        if len(saves) < times:
+            saves.append(1)
+            newer.sheets[0].body = rows([["item", "qty"], ["a", 1], ["b", 2 + len(saves)]])
+            newer.write(p)  # Excel saves the file while it is read
+        return out
+
+    monkeypatch.setattr(xlsx_read, "_cells", saved_meanwhile)
+    times = 1
+    t, _ = read(p)
+    assert column(t, "qty") == [1, 3]  # the version saved meanwhile, read whole
+    saves.clear()
+    times = 2
+    with pytest.raises(ReadError, match="changed while it was read .*import it again when it is saved"):
+        read(p)

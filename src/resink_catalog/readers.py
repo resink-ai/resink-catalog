@@ -6,6 +6,7 @@ import codecs
 import csv
 import decimal
 import hashlib
+import io
 import re
 import tempfile
 from collections.abc import Callable
@@ -285,13 +286,39 @@ def read_csv_notes(
 
 @dataclass
 class SheetFacts:
-    """What a sheet knows that its text does not: columns to read as text whatever they look like (a code shown
-    as `00042`, a duration shown as `27:30`), by position, and the lines of the text whose row is hidden in Excel
-    (by a filter), by position from 0."""
+    """What a sheet knows that its text does not. Its title rows are already left out (`header`: whether the
+    text's first row is the header for certain), and it counts rows, not lines (a cell can hold a line break).
+
+    text_columns: columns to read as text whatever they look like (a code shown as `00042`, a duration shown as
+    `27:30`), by position. rows: the sheet row of each record of the text, in order (empty rows are not records).
+    hidden: the sheet rows Excel hides (by a filter). render: the text without some sheet rows."""
 
     text_columns: set[int] = dc_field(default_factory=set)
-    hidden_lines: set[int] = dc_field(default_factory=set)
-    first_row: int | None = None  # the sheet row of the first line: notes then say "row 3", not "line 3"
+    rows: list[int] = dc_field(default_factory=list)
+    hidden: set[int] = dc_field(default_factory=set)
+    render: Callable[[set[int]], str] | None = None
+    header: bool = False
+
+
+def _lines(text: str) -> list[str]:
+    """The lines of a CSV text, split only where a CSV line ends (`\n`, `\r\n`, `\r`), not at the other breaks
+    `str.splitlines` knows (U+2028, a form feed), which can be inside a value."""
+    return list(io.StringIO(text, newline=""))
+
+
+def _records(lines: list[str]) -> list[tuple[int, int]] | None:
+    """(first line, line after the last) of each record of a CSV text, empty lines left out as DuckDB leaves them
+    out: a quoted value can hold line breaks, so rows are counted, not lines. None when it cannot be parsed."""
+    out, start = [], 0
+    reader = csv.reader(lines)
+    try:
+        for row in reader:
+            if row:
+                out.append((start, reader.line_num))
+            start = reader.line_num
+    except csv.Error:
+        return None
+    return out
 
 
 def read_text_notes(
@@ -300,31 +327,37 @@ def read_text_notes(
     """The checks of `read_csv_notes` on CSV text: a CSV file's, or a sheet's cells written as text (`xlsx_read`).
     `path` names the file in notes and finds the other files of its export."""
     notes: list[str] = []
+    is_sheet = sheet is not None
     sheet = sheet or SheetFacts()
-    all_lines = text.splitlines(keepends=True)
     with tempfile.TemporaryDirectory() as tmp:
         utf8 = Path(tmp) / "data.csv"  # DuckDB reads UTF-8 only without extensions; transcode once
         options: dict = {}
 
+        wide: set[str] = set()  # columns of numbers no Arrow number holds (more than 38 digits)
+
         def parse(content: str) -> pa.Table:
             utf8.write_text(content, encoding="utf-8", newline="")
             t = _duck_csv(utf8, sample_size=-1, ignore_errors=False, **options)
-            if not sheet.text_columns:
+            odd = {i for i, f in enumerate(t.schema) if isinstance(f.type, pa.BaseExtensionType)}  # DuckDB's bignum
+            wide.update(t.schema.names[i] for i in odd)
+            as_text = sheet.text_columns | odd
+            if not as_text:
                 return t
             generated = t.schema.names == [f"column{i}" for i in range(t.num_columns)]
             texts = _duck_csv(utf8, sample_size=-1, all_varchar=True, header=not generated)
             if texts.num_rows != t.num_rows:
-                raise ReadError("the sheet's text columns could not be read as text: import it again")
-            for i in sorted(sheet.text_columns):
+                raise ReadError("the text columns could not be read as text: import it again")
+            for i in sorted(as_text):
                 if i < t.num_columns:
                     t = t.set_column(i, pa.field(t.schema.names[i], pa.string()), texts.column(i))
             return t
 
-        where = (sheet.first_row, "row") if sheet.first_row is not None else (1, "line")
-        text, header = _title_lines(text, notes, decisions, *where)
+        if is_sheet:  # its title rows were found on its cells (`xlsx_read`)
+            header = sheet.header
+        else:
+            text, header = _title_lines(text, notes, decisions)
         if header:  # the header row was found below title lines: it is the header, whatever the sniffer thinks
             options["header"] = True
-        top = len(all_lines) - len(text.splitlines(keepends=True))  # title lines left out
 
         try:
             table = parse(text)
@@ -362,30 +395,35 @@ def read_text_notes(
                 return None
 
         generated = table.schema.names == [f"column{i}" for i in range(table.num_columns)]
-        lines = text.splitlines(keepends=True)
-        start = 0 if generated and not header else 1
-        data_lines = [i for i in range(start, len(lines)) if lines[i].strip()]
-        if len(data_lines) != table.num_rows:
-            data_lines = None  # a value spans lines: the rows cannot be told by line
+        lines = _lines(text)
+        skip = 0 if generated and not header else 1  # the header record
+        records = None if is_sheet else _records(lines)
+        if records is not None:
+            records = records[skip:]
+            if len(records) != table.num_rows:
+                records = None  # the rows cannot be told apart in the text
+        sheet_rows = sheet.rows[skip:] if len(sheet.rows) - skip == table.num_rows else None
 
         def without(rows: list[int]) -> pa.Table | None:
             """The file read again without these rows (None when that cannot be done)."""
-            if data_lines is None:
+            if sheet_rows is not None and sheet.render is not None:
+                content = sheet.render({sheet_rows[r] for r in rows})
+            elif records is not None:
+                gone = {i for r in rows for i in range(*records[r])}
+                content = "".join(line for i, line in enumerate(lines) if i not in gone)
+            else:
                 return None
-            gone = {data_lines[r] for r in rows}
             try:
-                return parse("".join(line for i, line in enumerate(lines) if i not in gone))
+                return parse(content)
             except duckdb.Error:
                 return None
 
-        hidden = (
-            [top + data_lines[r] in sheet.hidden_lines for r in range(table.num_rows)]
-            if data_lines is not None and sheet.hidden_lines
-            else None
-        )
+        hidden = [r in sheet.hidden for r in sheet_rows] if sheet_rows is not None and sheet.hidden else None
+        for c in sorted(wide):
+            notes.append(f"column {c}: numbers of more than 38 digits, which no number type holds: kept as text")
         rows_read = table.num_rows
         table, removed = _subtotal_rows(table, hidden, without, notes, decisions)
-        if removed:  # the Total row is read again without the subtotal rows as well
+        if removed or is_sheet:  # the Total row is read again without the subtotal rows as well
             without_last = lambda: without([*removed, rows_read - 1])  # noqa: E731
         last_line = text.rstrip("\r\n").rsplit("\n", 1)[-1].strip()
         table = _total_row(table, last_line, without_last, notes, decisions)
@@ -597,7 +635,7 @@ def _cells(line: str, sep: str) -> list[str] | None:
     return rows[0] if len(rows) == 1 else []
 
 
-def _title_lines(text: str, notes: list[str], decisions, first: int = 1, word: str = "line") -> tuple[str, bool]:
+def _title_lines(text: str, notes: list[str], decisions) -> tuple[str, bool]:
     """A report saved from a spreadsheet often has title lines above its table (`Stock count - 31 Oct 2026,,,`).
     A later row is taken as the header only when every line above it is clearly not data (empty, or a single filled
     cell, or at most a quarter of the cells filled), it is all distinct text, and the rows below it have its width
@@ -605,7 +643,7 @@ def _title_lines(text: str, notes: list[str], decisions, first: int = 1, word: s
     note. When the rows below are text only, so that the first line could be the header as well, the file asks.
     A file whose first line is its header is read as before. Returns the text from the header on, and whether a
     header was found this way."""
-    lines = text.splitlines(keepends=True)[:LOOK_LINES]
+    lines = _lines(text)[:LOOK_LINES]
     if len(lines) < 3 or any('"' in line and line.count('"') % 2 for line in lines):  # a value over several lines
         return text, False
     best = None
@@ -620,10 +658,24 @@ def _title_lines(text: str, notes: list[str], decisions, first: int = 1, word: s
     if best is None:
         return text, False
     _, width, rows = best
-    top = _header_row(rows, width, [line.rstrip("\r\n") for line in lines], notes, decisions, first, word)
+    top = _header_row(rows, width, [line.rstrip("\r\n") for line in lines], notes, decisions)
     if not top:
         return text, False
-    return "".join(text.splitlines(keepends=True)[top:]), True
+    return "".join(_lines(text)[top:]), True
+
+
+def grid_header(rows: list[list[str]], notes: list[str], decisions, first: int, word: str = "row") -> int:
+    """`_title_lines` on a grid of cells as written (a sheet's first rows): the index of the header row below title
+    rows, or 0. A cell's line break is part of its value, never a new row."""
+    rows = [r if any(c.strip() for c in r) else [] for r in rows[:LOOK_LINES]]
+    if len(rows) < 3:
+        return 0
+    widths = [sum(1 for _ in r) for r in rows if r]
+    width = max(set(widths), key=widths.count) if widths else 0
+    if width < 2 or widths.count(width) * 5 < len(widths) * 4:
+        return 0
+    shown = [", ".join(" ".join(c.split()) for c in r) for r in rows]
+    return _header_row(rows, width, shown, notes, decisions, first, word)
 
 
 def _header_row(
@@ -905,8 +957,9 @@ def _subtotal_rows(
                         {"id": "drop", "label": "subtotals: leave them out"},
                         {"id": "keep", "label": "data: keep them"},
                     ],
-                    "recommended": "keep",
-                    "why": "a row is only left out without asking when its numbers prove it is a subtotal",
+                    "recommended": None,
+                    "why": "a row is only left out without asking when its numbers prove it is a subtotal; "
+                    "nothing here shows which it is",
                 }
             )
         why = "as you answered"
