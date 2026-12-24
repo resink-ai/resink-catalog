@@ -81,7 +81,7 @@ const STATUS_WORDS: Record<string, string> = {
   error: "Couldn't read",
   clash: "Name taken twice",
   changed: "Changed",
-  skipped: "Not imported",
+  skipped: "Left aside",
   dropped: "Removed",
   missing: "File gone",
   forgotten: "Forgotten",
