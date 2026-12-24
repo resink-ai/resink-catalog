@@ -75,7 +75,11 @@ A `.sqlite`, `.sqlite3`, `.db` or `.db3` file is one database: `resink-catalog i
 - **Re-import.** When the file changes, `scan --apply` (or importing again) reads it again and writes a new snapshot for each table whose data changed; the other tables of the file get none. A table that is gone from the file is shown as `missing`.
 - **Several databases.** Each SQLite file in a folder is its own namespace. Two files with the same name give a name clash you choose a table name for.
 
-Any file add-folder does not import is listed with a reason (a spreadsheet, JSON, a compressed file, a `.db` that is not SQLite); files that are not data at all (a README, an image) are counted. A folder with nothing to import makes `add-folder` exit with an error.
+Any file add-folder does not import is listed with a reason (an old-format spreadsheet, JSON, a compressed file, a `.db` that is not SQLite); files that are not data at all (a README, an image) are counted.
+
+## Excel workbooks (coming)
+
+add-folder lists each sheet of an `.xlsx` or `.xlsm` workbook as its own source, `<workbook>.<sheet>`, with the reason it is not imported yet: reading the cells comes in the next version, so for now save a sheet as CSV to import it. Before anything is read, the workbook is checked: a file protected by a password, a file still being saved, a file that would unpack to more than 1 GB (or one part to more than 200 MB), and XML an Excel file never contains are refused with one sentence each. Hidden sheets, chart sheets, macro sheets, pivot tables and empty sheets are listed with why they are left out. A sheet that holds one Excel Table stays the sheet; a sheet with several Tables has one source per Table (`Sheet/Table`). Excel's lock files (`~$book.xlsx`) are counted, not listed. Macros are never run, and links to other workbooks are never followed. `.xls`, `.xlsb` and `.ods` files are listed with how to save them as `.xlsx`. A folder with nothing to import makes `add-folder` exit with an error.
 
 ## Let your AI look at your data (MCP)
 

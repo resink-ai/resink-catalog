@@ -747,8 +747,8 @@ class Catalog:
         found: dict[Path, set[str]] = defaultdict(set)
         with closing(self._conn()) as conn:
             for r in conn.execute(
-                "SELECT path, target_table FROM data_sources WHERE format != 'sqlite' AND status NOT IN ('skipped') "
-                "AND target_table != ''"
+                "SELECT path, target_table FROM data_sources WHERE format NOT IN ('sqlite', 'xlsx') "
+                "AND status NOT IN ('skipped') AND target_table != ''"
             ):
                 try:
                     parts = Path(r["path"]).relative_to(root).parts
@@ -765,6 +765,11 @@ class Catalog:
             raise ImportErrorForUser(
                 f"{p.name} is a SQLite database: it has one table per table, so import it as a whole "
                 "(resink-catalog import FILE)"
+            )
+        if fmt == "xlsx":
+            raise ImportErrorForUser(
+                f"{p.name} is an Excel workbook: it has one table per sheet, so add its folder "
+                "(resink-catalog add-folder FOLDER)"
             )
         if not p.is_file() or fmt is None:
             raise ImportErrorForUser(f"not a CSV, Parquet or SQLite file: {p}")
@@ -2949,6 +2954,20 @@ class _Unit:
     skip: str | None = None  # why it is not imported
 
 
+def _workbook_units(p: Path) -> list[_Unit]:
+    """The sheets of a workbook, as units: one per sheet, or one per Excel Table on a sheet with several. A sheet
+    that holds one Excel Table and nothing else of substance stays the sheet: the data set keeps its identity when
+    someone presses Format as Table. Sheets that are not imported say why."""
+    from .xlsx_scan import scan, sheet_members
+
+    try:
+        book = scan(p)
+    except ReadError as e:
+        return [_Unit(p, "", "xlsx", str(e))]
+    units = [_Unit(p, member, "xlsx", skip) for member, skip in sheet_members(book)]
+    return units or [_Unit(p, "", "xlsx", "the workbook has no sheets")]
+
+
 def _view_reason(o) -> str:
     what = "a virtual table" if o.kind == "virtual" else "a view"
     sql = " ".join((o.sql or "").split())
@@ -2979,6 +2998,10 @@ def _discover(root: Path, home: Path | None = None) -> tuple[list[_Unit], dict[s
                 units.append(_Unit(p, o.name, "sqlite", None if o.kind == "table" else _view_reason(o)))
             if not objects:
                 units.append(_Unit(p, "", "sqlite", "the database has no tables"))
+        elif fmt == "xlsx":
+            units.extend(_workbook_units(p))
+        elif p.name.startswith("~$") and p.suffix.lower() in (".xlsx", ".xlsm", ".xls"):
+            ignored["(Excel lock files: the workbook is open in Excel)"] += 1
         elif (reason := skip_reason(p)) is not None:
             units.append(_Unit(p, "", p.suffix.lower().lstrip(".") or "file", reason))
         else:
@@ -3039,7 +3062,7 @@ def _plan(
             for f in members:
                 wanted.append(([(f, "")], f"{ns}.{slug(f.stem)}", "overwrite", "proposed", None))
     for u in units:
-        if u.format == "sqlite" and u.skip is None:
+        if u.format in ("sqlite", "xlsx") and u.skip is None:
             wanted.append(
                 ([(u.path, u.member)], f"{sqlite_namespace(u.path)}.{slug(u.member)}", "overwrite", "proposed", None)
             )
@@ -3058,11 +3081,11 @@ def _plan(
                 "or set the table name in the Folders view"
             )
         for path, member in members:
-            fmt = "sqlite" if member else detect_format(path)
+            fmt = detect_format(path)
             plans[(path, member)] = {"format": fmt, "table": table, "mode": mode, "status": status, "error": error}
     for u in units:
         if u.skip is not None:
-            if u.format == "sqlite" and u.member:
+            if u.format in ("sqlite", "xlsx") and u.member:
                 table = f"{sqlite_namespace(u.path)}.{slug(u.member)}"
             else:
                 table = ""

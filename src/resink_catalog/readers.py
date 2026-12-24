@@ -22,6 +22,7 @@ import pyarrow.parquet as pq
 CSV_SUFFIXES = {".csv", ".tsv", ".txt"}
 PARQUET_SUFFIXES = {".parquet"}
 SQLITE_SUFFIXES = {".sqlite", ".sqlite3", ".db", ".db3"}
+XLSX_SUFFIXES = {".xlsx", ".xlsm"}  # .xlsm: its macros are never run
 SQLITE_MAGIC = b"SQLite format 3\x00"
 GENERATED = re.compile(r"^column\d+$")
 
@@ -66,7 +67,7 @@ def is_sqlite_file(path: Path) -> bool:
 
 
 def detect_format(path: Path) -> str | None:
-    """csv, parquet or sqlite (by suffix; a `.db` file must also carry the SQLite header), else None."""
+    """csv, parquet, sqlite or xlsx (by suffix; a `.db` file must also carry the SQLite header), else None."""
     suffix = path.suffix.lower()
     if suffix in CSV_SUFFIXES:
         return "csv"
@@ -74,15 +75,16 @@ def detect_format(path: Path) -> str | None:
         return "parquet"
     if suffix in SQLITE_SUFFIXES and is_sqlite_file(path):
         return "sqlite"
+    if suffix in XLSX_SUFFIXES and not path.name.startswith("~$"):  # `~$book.xlsx`: Excel's lock file
+        return "xlsx"
     return None
 
 
 # What a user may expect add-folder to import but it does not (yet): reported as skipped, with the reason.
 SKIP_REASONS = {
-    ".xlsx": "spreadsheet: export it as CSV",
-    ".xlsm": "spreadsheet: export it as CSV",
-    ".xls": "spreadsheet: export it as CSV",
-    ".ods": "spreadsheet: export it as CSV",
+    ".xls": "an Excel 97-2003 workbook: open it in Excel and save it as an Excel Workbook (.xlsx)",
+    ".xlsb": "a binary Excel workbook: open it in Excel and save it as an Excel Workbook (.xlsx)",
+    ".ods": "an OpenDocument spreadsheet: save it as an Excel Workbook (.xlsx), or each sheet as CSV",
     ".json": "JSON is not supported yet: export it as CSV or Parquet",
     ".jsonl": "JSON lines are not supported yet: export them as CSV or Parquet",
     ".ndjson": "JSON lines are not supported yet: export them as CSV or Parquet",

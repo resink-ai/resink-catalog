@@ -13,3 +13,9 @@
   after the point, such as a sum of whole numbers (`decimal(38,0)`), comes as a number. Use `types` to tell an amount
   from text.
 - A file preview's inferred type can be `decimal(P,S)`.
+
+### Added
+
+- **Excel workbooks are listed by sheet.** add-folder shows each sheet of an `.xlsx` or `.xlsm` file as a source with
+  the reason it is not imported yet (its cells are read in a later version), and refuses unsafe or incomplete files
+  with a plain sentence. `resink-catalog import book.xlsx` says to add its folder.
