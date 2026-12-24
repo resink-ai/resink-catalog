@@ -63,6 +63,20 @@ Other things the app does:
   is open on the same catalog, and the app sees what they import. `restore` and `cleanup` need the catalog to
   themselves; they refuse with "the catalog at ... is open in another program: the Resink Catalog app, ...
   Close it (quit the app) and run restore again".
+- **Choosing files and folders, and dropping them.** The engine's page gets exactly one shell function,
+  `window.resinkDesktop.pickPath("folder" | "file")`: the system's own open window (files: CSV, Parquet, SQLite),
+  the chosen path or `null`. It returns a path, nothing else; the engine reads the file through its own API.
+  Files and folders dropped on the window arrive as the window event `resink:paths-dropped` (`detail`: the paths);
+  the webview never sees the drop, so a drop cannot navigate the window. How that is kept to the engine's page:
+  - IPC from a web page needs a capability that lists its URL. No capability file lists one; the app adds one at
+    run time for exactly `http://127.0.0.1:<the engine's port>`, for `pick_path` only (`grant_engine_page`).
+  - `pick_path` checks the calling page again (`engine_page`: http, 127.0.0.1, the running engine's port) and the
+    drop is delivered only while the window shows that page.
+  - Other origins cannot load in the window (see above); the checks let one in through a test hook and show it
+    gets no `resinkDesktop` and every command refused ("not allowed by ACL"), as do the start page's commands
+    and the dialog and file plugins for the engine's page.
+  A person must try once per system: the real open window (it opens over the app, the file types filter,
+  Cancel gives `null`), and a real drop of a file and of a folder from the file manager.
 - **Single instance.** Opening the app a second time focuses the first window; there is only ever one engine.
 - **The same catalog as the command line.** The app uses the default catalog folder (`~/.resink-catalog`, or
   `RESINK_CATALOG_HOME`), so `resink-catalog` commands and MCP clients see the same tables.

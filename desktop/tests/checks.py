@@ -1516,6 +1516,99 @@ def check_cli_and_app():
     shutil.rmtree(dest, ignore_errors=True)
 
 
+def check_pick_and_drop():
+    """The one shell function the engine's page gets (window.resinkDesktop.pickPath) and dropped paths, on all three
+    systems without WebDriver: the shell's test hooks inject the dialog's answers and a drop, and a probe script
+    writes what every call returned into the page title, which the shell logs. A second local origin, let into the
+    window by a test hook, must get nothing."""
+    import http.server
+    import threading
+
+    site = Path(ARGS.scratch) / "foreign-site"
+    site.mkdir(parents=True, exist_ok=True)
+    (site / "index.html").write_text("<!doctype html><title>foreign</title><p>another local page</p>")
+
+    class Quiet(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **k):
+            super().__init__(*a, directory=str(site), **k)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    foreign = srv.server_address[1]
+    folder = str(Path(ARGS.fixtures) / "data")
+    odd = Path(ARGS.scratch) / "a folder with 'quotes\" and spaces"
+    odd.mkdir(parents=True, exist_ok=True)
+    dropped = [str(Path(ARGS.fixtures) / "data" / "orders.csv"), str(odd)]
+    home = fresh_home("pick")
+    app = App(
+        home,
+        "pick",
+        env_extra={
+            "RESINK_DESKTOP_TEST_PROBE": "1",
+            "RESINK_DESKTOP_TEST_FOREIGN_PORT": str(foreign),
+            "RESINK_DESKTOP_TEST_PICK_FOLDER": folder,
+            "RESINK_DESKTOP_TEST_PICK_FILE": "cancel",
+            "RESINK_DESKTOP_TEST_DROP": json.dumps(dropped),
+        },
+    )
+
+    def item(what, ok, evidence):
+        record(f"choose files and folders: {what}", ok, evidence)
+
+    try:
+        if app.wait_ready() is None:
+            item("the app starts", False, "no UI")
+            return
+        engine = f"http://127.0.0.1:{app.port}"
+        probes: dict = {}
+        drop = None
+        end = time.time() + 40
+        while time.time() < end and (len(probes) < 2 or drop is None):
+            for line in logs_since(app.t_ms, r"page title: rc-"):
+                body = line.split("page title: ", 1)[1]
+                if body.startswith("rc-probe:"):
+                    r = json.loads(body[len("rc-probe:") :])
+                    probes[r.get("origin")] = r
+                elif body.startswith("rc-dropped:"):
+                    drop = json.loads(body[len("rc-dropped:") :])
+            time.sleep(0.3)
+        mine = probes.get(engine, {})
+        other = probes.get(f"http://127.0.0.1:{foreign}", {})
+        denied = lambda r: isinstance(r, dict) and "err" in r  # noqa: E731
+        item(
+            "the engine's page picks a folder (the injected answer) and gets null for a cancelled file",
+            mine.get("api") == "object"
+            and mine.get("folder") == {"ok": folder}
+            and mine.get("file") == {"ok": None}
+            and denied(mine.get("other")),
+            f"api {mine.get('api')}; folder {mine.get('folder')}; file {mine.get('file')}; other kind "
+            f"{mine.get('other')}",
+        )
+        item(
+            "the engine's page gets nothing else from the shell (restart, dialog and file plugins refused)",
+            bool(mine) and all(denied(mine.get(k)) for k in ("restart", "dialog", "fs")),
+            f"restart {mine.get('restart')}; dialog {mine.get('dialog')}; fs {mine.get('fs')}",
+        )
+        item(
+            "another local page in the same window gets nothing: no resinkDesktop, every command refused",
+            bool(other)
+            and other.get("api") == "undefined"
+            and all(denied(other.get(k)) for k in ("direct", "restart", "dialog", "fs")),
+            f"{json.dumps(other)[:400] if other else 'the other page never reported'}",
+        )
+        item(
+            "dropped paths reach the engine's page as resink:paths-dropped",
+            drop == dropped,
+            f"got {drop!r}; {logs_since(app.t_ms, r'paths dropped|drop ignored')}",
+        )
+    finally:
+        app.quit()
+        srv.shutdown()
+
+
 def check_single_instance():
     home = fresh_home("single")
     app = App(home, "single-1")
@@ -1750,6 +1843,7 @@ def main():
         "memory": check_idle_memory,
         "single": check_single_instance,
         "cli": check_cli_and_app,
+        "pick": check_pick_and_drop,
         "window": check_one_window,
         "killimport": check_kill_during_import,
         "error": check_start_error,

@@ -392,6 +392,12 @@ fn start_engine(app: &AppHandle, generation: u64) -> Result<(), Failure> {
 /// link the user clicked, the cloud sign-in page) opens in the system browser instead, never in our window.
 /// Everything else (file:, javascript:, other schemes) is refused.
 fn allowed_navigation(app: &AppHandle, url: &Url) -> bool {
+    // test hook (desktop checks): let one other local origin load, to show that it gets no shell function
+    if let Ok(p) = std::env::var("RESINK_DESKTOP_TEST_FOREIGN_PORT") {
+        if url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port().map(|x| x.to_string()) == Some(p) {
+            return true;
+        }
+    }
     match classify(url, app.state::<State>().port.load(Ordering::SeqCst)) {
         Target::Inside => true,
         Target::Browser => {
@@ -410,6 +416,11 @@ enum Target {
     Inside,
     Browser,
     Refused,
+}
+
+/// The engine's own pages: exactly http://127.0.0.1:<the running engine's port>.
+fn engine_page(url: &Url, port: u16) -> bool {
+    url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && port != 0 && url.port() == Some(port)
 }
 
 fn classify(url: &Url, port: u16) -> Target {
@@ -503,6 +514,19 @@ fn open_ui_window(app: &AppHandle, port: u16, token: &str) -> Result<(), Failure
     let script = format!(
         "if (location.origin === '{origin}') {{ try {{ sessionStorage.setItem('rc_token', '{token}'); }} catch (e) {{}} }}"
     );
+    // The one shell function a page gets: window.resinkDesktop.pickPath, defined only on the engine's origin. What
+    // enforces it is not this script but the capability below (IPC from http://127.0.0.1:<this port> only, to
+    // pick_path only) and pick_path's own check of the calling page.
+    let script = format!(
+        "{script}\nif (location.origin === '{origin}') {{ Object.defineProperty(window, 'resinkDesktop', {{ value: \
+         Object.freeze({{ pickPath: (kind) => window.__TAURI_INTERNALS__.invoke('pick_path', {{ kind }}) }}), \
+         writable: false, configurable: false }}); }}"
+    );
+    let script = match std::env::var("RESINK_DESKTOP_TEST_PROBE") {
+        Ok(_) => format!("{script}\n{}", probe_script(&origin)),
+        Err(_) => script,
+    };
+    grant_engine_page(app, port);
     app.state::<State>().wait_for_start_window();
     let prev = current_window(app);
     let (pos, size) = match &prev {
@@ -553,6 +577,11 @@ fn open_ui_window(app: &AppHandle, port: u16, token: &str) -> Result<(), Failure
                 _ => true,
             }
         })
+        .on_document_title_changed(|_w, title| {
+            if std::env::var("RESINK_DESKTOP_TEST_PROBE").is_ok() && (title.starts_with("rc-probe:") || title.starts_with("rc-dropped:")) {
+                log(&format!("page title: {title}"));
+            }
+        })
         .on_page_load(|_w, p| {
             if p.event() == PageLoadEvent::Finished && p.url().host_str() == Some("127.0.0.1") {
                 log("ui page loaded");
@@ -598,6 +627,27 @@ fn open_ui_window(app: &AppHandle, port: u16, token: &str) -> Result<(), Failure
             }
         }
     });
+    // files and folders dropped on the window: the paths go to the engine's page as an event; the webview itself
+    // never sees the drop (Tauri's native drop handler is on), so a drop cannot navigate the window
+    {
+        let app = app.clone();
+        let w = _window.clone();
+        _window.on_window_event(move |e| {
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = e {
+                deliver_dropped(&app, &w, paths);
+            }
+        });
+    }
+    if let Ok(json) = std::env::var("RESINK_DESKTOP_TEST_DROP") {
+        // test hook: the same delivery as a real drop, 3 s after the window opened
+        let (app, w) = (app.clone(), _window.clone());
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(3));
+            if let Ok(paths) = serde_json::from_str::<Vec<PathBuf>>(&json) {
+                deliver_dropped(&app, &w, &paths);
+            }
+        });
+    }
     *state.current.lock().unwrap() = label;
     if let Some(w) = prev {
         let _ = w.destroy();
@@ -610,6 +660,100 @@ fn open_ui_window(app: &AppHandle, port: u16, token: &str) -> Result<(), Failure
         log(&format!("windows open: {} ({})", labels.len(), labels.join(", ")));
     });
     Ok(())
+}
+
+/// The engine's page (only it: see grant_engine_page) may call pick_path, once per running engine port.
+fn grant_engine_page(app: &AppHandle, port: u16) {
+    static GRANTED: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+    let mut granted = GRANTED.lock().unwrap();
+    if granted.contains(&port) {
+        return;
+    }
+    let cap = tauri::ipc::CapabilityBuilder::new(format!("engine-page-{port}"))
+        .remote(format!("http://127.0.0.1:{port}"))
+        .local(false)
+        .window("ui-*")
+        .permission("allow-pick-path");
+    match app.add_capability(cap) {
+        Ok(()) => granted.push(port),
+        Err(e) => log(&format!("could not allow the folder and file picker: {e}")),
+    }
+}
+
+/// The file types the engine reads (readers.py): CSV, Parquet, SQLite.
+const DATA_FILES: &[&str] = &["csv", "tsv", "txt", "parquet", "sqlite", "sqlite3", "db", "db3"];
+
+/// window.resinkDesktop.pickPath("folder" | "file"): the system's own window; the chosen path, or null when
+/// cancelled. It only returns a path: reading the file is the engine's business, through its own API.
+#[tauri::command]
+async fn pick_path(webview: tauri::Webview, kind: String) -> Result<Option<String>, String> {
+    let port = webview.app_handle().state::<State>().port.load(Ordering::SeqCst);
+    match webview.url() {
+        Ok(u) if engine_page(&u, port) => {}
+        _ => {
+            log("pick_path refused: the calling page is not the engine's");
+            return Err("not allowed".into());
+        }
+    }
+    let folder = match kind.as_str() {
+        "folder" => true,
+        "file" => false,
+        _ => return Err("kind must be \"folder\" or \"file\"".into()),
+    };
+    let hook = if folder { "RESINK_DESKTOP_TEST_PICK_FOLDER" } else { "RESINK_DESKTOP_TEST_PICK_FILE" };
+    let picked = if let Ok(answer) = std::env::var(hook) {
+        (answer != "cancel").then(|| PathBuf::from(answer)) // test hook: the dialog's answer, injected
+    } else {
+        use tauri_plugin_dialog::DialogExt;
+        let d = webview.dialog().file().set_parent(&webview.window());
+        let p = if folder {
+            d.set_title("Choose a folder with data files").blocking_pick_folder()
+        } else {
+            d.set_title("Choose a data file").add_filter("CSV, Parquet or SQLite", DATA_FILES).blocking_pick_file()
+        };
+        p.and_then(|p| p.into_path().ok())
+    };
+    log(&format!("pick_path {kind}: {}", if picked.is_some() { "a path chosen" } else { "cancelled" }));
+    Ok(picked.map(|p| p.to_string_lossy().into_owned()))
+}
+
+/// Dropped paths go to the page as `resink:paths-dropped` (detail: the paths), only while it is the engine's page.
+fn deliver_dropped(app: &AppHandle, w: &tauri::WebviewWindow, paths: &[PathBuf]) {
+    let port = app.state::<State>().port.load(Ordering::SeqCst);
+    if !w.url().map(|u| engine_page(&u, port)).unwrap_or(false) {
+        log("drop ignored: the window does not show the engine's page");
+        return;
+    }
+    let list: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    let detail = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+    log(&format!("paths dropped: {}", list.len()));
+    let _ = w.eval(&format!("window.dispatchEvent(new CustomEvent('resink:paths-dropped', {{ detail: {detail} }}));"));
+}
+
+/// Test hook (RESINK_DESKTOP_TEST_PROBE): on every page, try every way into the shell and write what came back into
+/// the page title, which the shell logs. The desktop checks read it on all three systems, without WebDriver.
+fn probe_script(engine_origin: &str) -> String {
+    let foreign = std::env::var("RESINK_DESKTOP_TEST_FOREIGN_PORT").unwrap_or_default();
+    format!(
+        r#"window.addEventListener('resink:paths-dropped', (e) => {{ document.title = 'rc-dropped:' + JSON.stringify(e.detail); }});
+window.addEventListener('load', () => setTimeout(async () => {{
+  const t = (p) => p.then((r) => ({{ ok: r === undefined ? null : r }}), (e) => ({{ err: String(e).slice(0, 80) }}));
+  const ipc = window.__TAURI_INTERNALS__;
+  const inv = (c, a) => ipc ? t(ipc.invoke(c, a)) : Promise.resolve({{ err: 'no ipc' }});
+  const out = {{ origin: location.origin, api: typeof window.resinkDesktop }};
+  if (window.resinkDesktop) {{
+    out.folder = await t(window.resinkDesktop.pickPath('folder'));
+    out.file = await t(window.resinkDesktop.pickPath('file'));
+    out.other = await t(window.resinkDesktop.pickPath('anything'));
+  }}
+  out.direct = await inv('pick_path', {{ kind: 'folder' }});
+  out.restart = await inv('restart_engine', {{}});
+  out.dialog = await inv('plugin:dialog|message', {{ message: 'x' }});
+  out.fs = await inv('plugin:fs|read_text_file', {{ path: '/etc/hostname' }});
+  document.title = 'rc-probe:' + JSON.stringify(out);
+  if ('{foreign}' && location.origin === '{engine_origin}') setTimeout(() => {{ location.href = 'http://127.0.0.1:{foreign}/'; }}, 4000);
+}}, 1500));"#
+    )
 }
 
 /// The start page asks what to show.
@@ -754,7 +898,7 @@ fn main() {
             installed: OnceLock::new(),
         })
         .plugin(tauri_plugin_dialog::init()) // the native "Restart now / Later" question; no page may call it
-        .invoke_handler(tauri::generate_handler![engine_status, restart_engine])
+        .invoke_handler(tauri::generate_handler![engine_status, restart_engine, pick_path])
         .setup(|app| {
             let dir = open_logs(app.handle())?;
             log(&format!("shell {} starting, logs in {}", app.package_info().version, dir.display()));
@@ -836,6 +980,27 @@ mod tests {
         assert_eq!(classify(&u("file:///etc/passwd"), 4000), Target::Refused);
         assert_eq!(classify(&u("javascript:alert(1)"), 4000), Target::Refused);
         assert_eq!(classify(&u("mailto:someone@example.com"), 4000), Target::Refused);
+    }
+
+    #[test]
+    fn only_the_engine_page_may_pick_paths() {
+        use super::engine_page;
+        let u = |s: &str| tauri::Url::parse(s).unwrap();
+        assert!(engine_page(&u("http://127.0.0.1:4000/sources?x=1"), 4000));
+        for other in [
+            "http://127.0.0.1:4001/",
+            "http://localhost:4000/",
+            "https://127.0.0.1:4000/",
+            "http://[::1]:4000/",
+            "tauri://localhost/index.html",
+            "http://tauri.localhost/index.html",
+            "https://example.com/",
+            "file:///etc/hosts",
+            "blob:http://127.0.0.1:4000/abc",
+        ] {
+            assert!(!engine_page(&u(other), 4000), "{other}");
+        }
+        assert!(!engine_page(&u("http://127.0.0.1:4000/"), 0), "no engine running");
     }
 
     #[test]

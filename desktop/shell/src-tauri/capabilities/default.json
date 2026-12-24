@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The app's start page (local, in the start window or a UI window sent back to it) may ask the engine's status and restart it. Nothing else: the engine's pages (http://127.0.0.1) get no command at all, as no capability lists a remote URL.",
+  "description": "The app's start page (local, in the start window or a UI window sent back to it) may ask the engine's status and restart it. Nothing else. The engine's pages get one command, pick_path, from a capability the app adds at run time for exactly http://127.0.0.1:<the engine's port> (main.rs, grant_engine_page); no file lists a remote URL.",
   "windows": ["start", "ui-*"],
   "permissions": ["allow-engine-status", "allow-restart-engine"]
 }
