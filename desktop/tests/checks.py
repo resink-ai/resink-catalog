@@ -1527,29 +1527,101 @@ def check_upgrade():
         f"old engines running {len(old)}",
     )
 
-    if IS_LINUX and ARGS.downgrade_to:  # the same while A is running
-        ARGS.install(ARGS.downgrade_to)
-        a = App(home, "upgrade-running-A")
-        a.wait_ready()
-        apid = a.engine_pid
-        ARGS.install(ARGS.upgrade_to)
-        exe = os.readlink(f"/proc/{apid}/exe") if apid and pid_alive(apid) else "gone"
-        t = time.time() * 1000
-        second = subprocess.run(
-            ARGS.app_cmd, env=dict(os.environ, RESINK_CATALOG_HOME=str(home)), capture_output=True, timeout=60
+    if ARGS.downgrade_to:
+        check_upgrade_running(home)
+
+
+def quit_pid(pid: int) -> None:
+    """Quit an app process this script did not start (a restarted app), as a user does."""
+    if IS_LINUX:
+        subprocess.run(["wmctrl", "-c", "Resink Catalog"], check=False)
+    elif IS_MAC:
+        subprocess.run(
+            ["osascript", "-e", 'tell application "Resink Catalog" to quit'], capture_output=True, timeout=20
         )
-        focused = wait_log(t, r"second instance started", 5)
-        a.quit()
-        b = App(home, "upgrade-running-B")
-        ready = b.wait_ready()
-        b.quit()
+    else:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command", f"(Get-Process -Id {pid}).CloseMainWindow() | Out-Null"],
+            check=False,
+        )
+    if wait_gone(pid, 15) is None:
+        kill_all()
+
+
+def check_upgrade_running(home: Path):
+    """The new version is installed while the old one runs (dpkg, a new bundle dragged to /Applications, the
+    Windows installer). The old app must notice and offer a restart; the restart must bring up the new version on
+    the same catalog, with one engine and nothing of the old version left running."""
+    # 1. the question itself, as a user sees it (a screenshot), noticed by the app's own 10-second check
+    ARGS.install(ARGS.downgrade_to)
+    a = App(home, "upgrade-running-offer")
+    a.wait_ready()
+    v_a, apid = a.version, a.engine_pid
+    t = time.time() * 1000
+    r = ARGS.install(ARGS.upgrade_to)
+    alive_after_install = a.p.poll() is None
+    hit = wait_log(t, r"newer version installed: \S+ \(running \S+\); restart offered", 30)
+    time.sleep(2)
+    f = screenshot("upgrade-restart-offered")
+    took = (hit[0] - t) / 1000 if hit else None
+    note = (
+        f"installer exit {r.returncode}; the old app "
+        + ("kept running" if alive_after_install else "was closed by the installer")
+        + (f"; noticed {took:.1f}s after the install started: {hit[1]!r}" if hit else "; nothing noticed")
+    )
+    a.kill()
+    gone = wait_gone(apid, 10) if apid else None
+    record(
+        "upgrade while the app runs: the old version notices and offers a restart",
+        bool(hit) or not alive_after_install,
+        note + f"; screenshot {f}",
+        screenshot=f,
+    )
+    if not alive_after_install:  # the installer closed the app itself: then check that it closed it cleanly
         record(
-            "upgrade while the old version is running",
-            None,
-            f"old engine keeps running from the replaced files (exe {exe!r}); launching the new version "
-            f"{'only focused the OLD window' if focused else 'started separately'} (exit {second.returncode}); "
-            f"after quitting the old one, B starts and loads the UI in {ready}s",
+            "upgrade while the app runs: the installer closed the old app cleanly",
+            gone is not None and lock_free(home) and sqlite_ok(home),
+            f"engine gone {gone is not None}; lock released {lock_free(home)}",
         )
+        return
+
+    # 2. "Restart now", from a second launch of the new version (test hook answers the question)
+    ARGS.install(ARGS.downgrade_to)
+    a = App(home, "upgrade-running-restart", {"RESINK_DESKTOP_TEST_UPGRADE_ANSWER": "restart"})
+    a.wait_ready()
+    old_shell, old_engine = a.p.pid, a.engine_pid
+    ARGS.install(ARGS.upgrade_to)
+    t = time.time() * 1000
+    subprocess.run(ARGS.app_cmd, env=dict(os.environ, RESINK_CATALOG_HOME=str(home)), capture_output=True, timeout=60)
+    restarted = wait_log(t, r"restarting into the new version \(pid (\d+)\)", 30)
+    started = wait_log(t, r"shell (\S+) starting", 40)
+    loaded = wait_log(started[0] if started else t, r"ui page loaded", 60) if started else None
+    try:
+        a.p.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        pass
+    new_pid = int(re.search(r"pid (\d+)", restarted[1]).group(1)) if restarted else None
+    v_new = re.search(r"shell (\S+) starting", started[1]).group(1) if started else None
+    engines = [p for p in processes() if "engine" in p["cmd"]]
+    c = table_counts(home) if loaded else {}
+    ok = (
+        bool(restarted)
+        and v_new not in (None, v_a)
+        and bool(loaded)
+        and a.p.poll() is not None
+        and not pid_alive(old_engine or 0)
+        and len(engines) == 1
+        and c == {"orders": "1000", "events": "5000"}
+    )
+    record(
+        "upgrade while the app runs: Restart now brings up the new version",
+        ok,
+        f"{v_a} -> {v_new}; old app exited {a.p.poll() is not None} (pid {old_shell}), old engine gone "
+        f"{not pid_alive(old_engine or 0)}; new app pid {new_pid}, UI loaded {bool(loaded)}; engines running "
+        f"{len(engines)}; rows {c}",
+    )
+    if new_pid:
+        quit_pid(new_pid)
 
 
 def main():

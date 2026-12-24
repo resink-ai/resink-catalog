@@ -53,6 +53,12 @@ Other things the app does:
   saves downloads itself into the XDG Downloads folder (`xdg-user-dir DOWNLOAD`), which every desktop login
   defines (the app creates the folder when a download starts and it is missing); without that setting WebKit
   tries `/` and the log says "download failed in the webview: ... Permission denied".
+- **An upgrade while the app runs is noticed.** Every 10 seconds, and whenever the app is opened again, the running
+  app compares its own version with `app-version.txt` at the path it was started from. When a newer version has
+  been installed there (`dpkg -i`, a new bundle dragged to /Applications, the Windows installer), it asks once:
+  "Resink Catalog 0.0.4 is installed. This window still runs version 0.0.3." with **Restart now** and **Later**.
+  Restart now stops the engine and starts the new version, which waits until the old one has exited. There is no
+  automatic updater yet.
 - **Single instance.** Opening the app a second time focuses the first window; there is only ever one engine.
 - **The same catalog as the command line.** The app uses the default catalog folder (`~/.resink-catalog`, or
   `RESINK_CATALOG_HOME`), so `resink-catalog` commands and MCP clients see the same tables.

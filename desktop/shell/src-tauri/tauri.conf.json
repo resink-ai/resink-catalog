@@ -39,6 +39,9 @@
       "nsis": {
         "installMode": "currentUser"
       }
+    },
+    "resources": {
+      "app-version.txt": "app-version.txt"
     }
   }
 }

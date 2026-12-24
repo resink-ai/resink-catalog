@@ -32,6 +32,8 @@ tar -C "$here/shell" --exclude=./node_modules --exclude=./src-tauri/target --exc
 # (tauri.macos.conf.json drops the resource), because Tauri resolves symbolic links when it copies resources, and
 # Apple expects code in Contents/MacOS, Frameworks or Helpers, not Resources.
 if [ $mac = 0 ]; then cp -a "$engine" "$w/src-tauri/engine"; fi
+# a running app compares its own version with this file at the path it was started from, to notice an upgrade
+echo "$version" > "$w/src-tauri/app-version.txt"
 cd "$w"
 npm ci --no-audit --no-fund --loglevel=error >/dev/null
 npx tauri icon "$src/web/public/favicon.svg" -o src-tauri/icons >/dev/null 2>&1

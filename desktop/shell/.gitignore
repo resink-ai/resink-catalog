@@ -3,3 +3,4 @@ src-tauri/target/
 src-tauri/gen/
 src-tauri/engine/
 src-tauri/icons/
+src-tauri/app-version.txt
