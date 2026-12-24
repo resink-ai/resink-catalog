@@ -21,6 +21,14 @@ class CatalogInUse(Exception):
     """Another process has this catalog open."""
 
 
+# Who can have a catalog open, in the words of the refusal messages: the desktop app (its engine is `serve`), the
+# command line's `serve`, an AI tool's MCP server (`mcp`), or another command (an import, a backup).
+OPEN_ELSEWHERE = (
+    "is open in another program: the Resink Catalog app, `resink-catalog serve`, an AI tool's MCP server "
+    "(`resink-catalog mcp`), or another command"
+)
+
+
 class CatalogLock:
     def __init__(self, home: Path, exclusive: bool = False):
         self.path = Path(home) / LOCK_FILE

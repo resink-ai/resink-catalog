@@ -34,9 +34,10 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
     if (wanted) {
       const s = starter(wanted);
       const snap = new URLSearchParams(search).get("snapshot") ?? "";
-      const title = /^\d+$/.test(snap) ? `${wanted} @ ${snap}` : wanted;
+      const title = /^\d+$/.test(snap) ? `${wanted} (earlier version)` : wanted;
       // the same link again (a reload, a second click) goes to the tab it made, not to a new one
-      const same = saved.tabs.find((t) => t.title === title && t.sql === s.sql && t.namespace === s.namespace);
+      const version = /^\d+$/.test(snap) ? snap : "";
+      const same = saved.tabs.find((t) => t.title === title && t.sql === s.sql && t.namespace === s.namespace && (t.asOf?.[wanted] ?? "") === version);
       if (same) return { tabs: saved.tabs, active: same.id };
       const t = newTab(saved.tabs.length + 1, s.sql, s.namespace, title);
       if (/^\d+$/.test(snap)) t.asOf = { [wanted]: snap };
@@ -121,7 +122,7 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
     try {
       await api.saveQuery(saveName, (editor.current?.runText() ?? tab.sql).trim() || tab.sql, tab.namespace, overwrite);
       setExists(false);
-      setSavedNote(tab.asOf ? `Saved "${saveName.trim()}" without the snapshot: opened later it reads the current data.` : null);
+      setSavedNote(tab.asOf ? `Saved "${saveName.trim()}" without the earlier version: opened later it reads the current data.` : null);
       patch({ title: saveName.trim() });
       setSaveName("");
       await loadSaved();
@@ -171,8 +172,8 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
 
   return (
     <div className="sql-page">
-      <aside className="sql-schema" aria-label="Schema browser">
-        <h3>Schema</h3>
+      <aside className="sql-schema" aria-label="Data sets and columns">
+        <h3>Data sets</h3>
         {explore && explore.namespaces.length > 0 ? (
           <Tree
             data={explore}
@@ -182,11 +183,11 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
             onPickColumn={(_, c) => editor.current?.insert(ident(c))}
           />
         ) : (
-          <p className="muted small">{explore ? "No tables yet." : "Loading…"}</p>
+          <p className="muted small">{explore ? "No data yet." : "Loading…"}</p>
         )}
       </aside>
       <div className="sql-main">
-        <h2>SQL</h2>
+        <h2>Queries</h2>
         <div role="tablist" aria-label="Queries" className="tabs sql-tabs">
           {tabs.map((t) => (
             <span key={t.id} className="sql-tab">
@@ -203,15 +204,15 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
           </button>
         </div>
         <p className="muted small">
-          Read-only. Tables are <code>namespace.table</code>, or by name alone in the default namespace. Ctrl+Enter runs the selected text, or
-          the whole query.
+          Read-only: a query never changes your data. Write a data set as <code>folder.name</code>, or by its name alone in the folder
+          chosen below. Ctrl+Enter runs the selected text, or the whole query.
         </p>
         <div className="row">
           {namespaces.length > 0 && (
             <>
-              <label htmlFor="default-namespace">Default namespace</label>
+              <label htmlFor="default-namespace">Folder for names alone</label>
               <select id="default-namespace" value={tab.namespace} onChange={(e) => patch({ namespace: e.target.value })}>
-                <option value="">none (main, or a name used only once)</option>
+                <option value="">none (main, or a name used in one folder only)</option>
                 {namespaces.map((ns) => (
                   <option key={ns} value={ns}>
                     {ns}
@@ -249,8 +250,8 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
         </div>
         {tab.asOf && (
           <p role="note" className="asof">
-            Reading {Object.entries(tab.asOf).map(([t, id]) => `${t} as of snapshot ${id}`).join(", ")}, not the current data.{" "}
-            <button className="ghost small" onClick={() => patch({ asOf: undefined, title: tab.title.replace(/ @ \d+$/, "") })}>
+            Reading {Object.keys(tab.asOf).map((t) => `an earlier version of ${t}`).join(", ")}, not the current data.{" "}
+            <button className="ghost small" onClick={() => patch({ asOf: undefined, title: tab.title.replace(/ @ \d+$| \(earlier version\)$/, "") })}>
               Use current data
             </button>
           </p>
@@ -266,7 +267,7 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
             </form>
             {tab.asOf && (
               <p role="note" className="muted small">
-                This tab reads an older snapshot. A saved query keeps only the SQL, so opened later it reads the current data.
+                This tab reads an earlier version. A saved query keeps only the SQL, so opened later it reads the current data.
               </p>
             )}
             {savedNote && <p role="status" className="small">{savedNote}</p>}

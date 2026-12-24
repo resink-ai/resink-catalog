@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api, type Profile } from "./api";
-import { ErrorNote } from "./components";
+import { ErrorNote, typeWords } from "./components";
 
 const pct = (x: number) => `${(x * 100).toFixed(x > 0 && x < 0.001 ? 2 : 1)}%`;
 
@@ -23,11 +23,11 @@ export function ProfilePanel({ name }: { name: string }) {
   return (
     <div>
       <p className="muted">
-        A profile is computed when you ask, with DuckDB, on at most the first 200,000 rows and within 20 seconds, so a large table is
-        sampled and a huge one cannot tie up the catalog. Distinct counts are approximate.
+        A profile is computed when you ask, on at most the first 200,000 rows and within 20 seconds, so a large data set is sampled and
+        a huge one cannot tie up the app. Distinct counts are approximate.
       </p>
       <button className="primary" onClick={() => void run()} disabled={busy}>
-        {p ? "Profile again" : "Profile this table"}
+        {p ? "Profile again" : "Profile this data set"}
       </button>
       {busy && <span role="status" className="muted"> Profiling…</span>}
       <ErrorNote error={error} />
@@ -45,20 +45,20 @@ export function ProfilePanel({ name }: { name: string }) {
             <table aria-label="Column profile">
               <thead>
                 <tr>
-                  <th scope="col">column</th>
-                  <th scope="col">type</th>
-                  <th scope="col">nulls</th>
-                  <th scope="col">distinct (approx.)</th>
-                  <th scope="col">min</th>
-                  <th scope="col">max</th>
-                  <th scope="col">top values</th>
+                  <th scope="col">Column</th>
+                  <th scope="col">Holds</th>
+                  <th scope="col">Empty</th>
+                  <th scope="col">Different values (approx.)</th>
+                  <th scope="col">Lowest</th>
+                  <th scope="col">Highest</th>
+                  <th scope="col">Most common</th>
                 </tr>
               </thead>
               <tbody>
                 {p.columns.map((c) => (
                   <tr key={c.name}>
                     <th scope="row">{c.name}</th>
-                    <td>{c.type}</td>
+                    <td>{typeWords(c.type)}</td>
                     <td>
                       <span className="bar" title={`${c.nulls} nulls`}>
                         <span style={{ width: `${Math.round(c.null_share * 100)}%` }} />
