@@ -77,6 +77,7 @@ jobs:
           if-no-files-found: warn
           path: |
             ${{ runner.temp }}/out/results-linux
+            ${{ runner.temp }}/out/push-check.json
             ${{ runner.temp }}/out/app-*/*.deb
 
   macos-windows:
@@ -157,6 +158,13 @@ jobs:
             --installers "$INSTALLER_A" --fixtures "$OUT/fixtures" --out "$OUT/results" \
             --scratch "$RUNNER_TEMP/scratch" --runs "$RUNS" --idle "$IDLE" \
             --upgrade-to "$INSTALLER_B" --install-cmd "$INSTALL_CMD" ${ONLY:+--only "$ONLY"}
+      - name: Push and Parquet from the installed engine (fake cloud on 127.0.0.1)
+        timeout-minutes: 10
+        run: |
+          exe="$ENGINE_DIR/resink-catalog-engine"; [ "$RUNNER_OS" = Windows ] && exe="$exe.exe"
+          mkdir -p "$OUT/results"
+          uv run --frozen --no-install-project python desktop/tests/push_check.py --engine "$exe" \
+            --fixtures "$OUT/fixtures" --out "$OUT/results/push-check.json"
       - name: Upload results and the unsigned installer (3 days)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
