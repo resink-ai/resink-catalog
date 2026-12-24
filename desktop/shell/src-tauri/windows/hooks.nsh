@@ -10,23 +10,22 @@
 ;
 ; The search runs in PowerShell (Win32_Process gives each process's program and parent). The install folder reaches
 ; it through the environment, so no quote in a folder name can break the command. If PowerShell cannot run, the
-; installer goes on as before.
+; installer goes on as before. Each look is one line in %TEMP%\resink-catalog-install-check.log.
 
 !macro RESINK_ENGINES_IN_USE
+  ; the answer comes back as the exit code, 100 + the number of engines in use (output text can arrive mangled);
+  ; PowerShell itself appends one line to the log: what it counted, or the error it met
   System::Call 'kernel32::SetEnvironmentVariable(t "RESINK_INSTDIR", t "$INSTDIR")'
   System::Call 'kernel32::SetEnvironmentVariable(t "RESINK_APP_EXE", t "${MAINBINARYNAME}.exe")'
-  nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d = $$env:RESINK_INSTDIR.TrimEnd('\') + '\'; $$app = $$d + $$env:RESINK_APP_EXE; $$all = @(Get-CimInstance Win32_Process); $$n = 0; foreach ($$p in $$all) { if ($$p.Name -eq 'resink-catalog-engine.exe' -and $$p.ExecutablePath -and $$p.ExecutablePath.StartsWith($$d, [StringComparison]::OrdinalIgnoreCase)) { $$par = @($$all | Where-Object { $$_.ProcessId -eq $$p.ParentProcessId }); if (-not ($$par.Count -gt 0 -and $$par[0].ExecutablePath -eq $$app)) { $$n++ } } }; Write-Output $$n"`
+  System::Call 'kernel32::SetEnvironmentVariable(t "RESINK_CHECK_LOG", t "$TEMP\resink-catalog-install-check.log")'
+  nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$ProgressPreference = 'SilentlyContinue'; try { $$d = $$env:RESINK_INSTDIR.TrimEnd('\') + '\'; $$app = $$d + $$env:RESINK_APP_EXE; $$all = @(Get-CimInstance Win32_Process); $$n = 0; foreach ($$p in $$all) { if ($$p.Name -eq 'resink-catalog-engine.exe' -and $$p.ExecutablePath -and $$p.ExecutablePath.StartsWith($$d, [StringComparison]::OrdinalIgnoreCase)) { $$par = @($$all | Where-Object { $$_.ProcessId -eq $$p.ParentProcessId }); if (-not ($$par.Count -gt 0 -and $$par[0].ExecutablePath -eq $$app)) { $$n++ } } }; Add-Content -Encoding ascii $$env:RESINK_CHECK_LOG ('engines in use under ' + $$d + ': ' + $$n); exit (100 + [Math]::Min($$n, 99)) } catch { Add-Content -Encoding ascii $$env:RESINK_CHECK_LOG ('the look failed: ' + $$_); exit 1 }"`
   Pop $0 ; the exit code, or "error" / "timeout"
-  Pop $1 ; the output: the number of engines in use
-  ; one line per look, for support and the desktop checks
-  FileOpen $2 "$TEMP\resink-catalog-install-check.log" a
-  FileSeek $2 0 END
-  FileWrite $2 "engines in use under $INSTDIR: exit $0, output $1$\r$\n"
-  FileClose $2
-  ${If} $0 != 0
-    StrCpy $1 0
+  Pop $1 ; the output (not used)
+  StrCpy $1 0
+  ${If} $0 >= 100
+  ${AndIf} $0 < 200
+    IntOp $1 $0 - 100
   ${EndIf}
-  IntOp $1 $1 + 0
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
