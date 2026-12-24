@@ -185,7 +185,8 @@ def new_snapshots(table, cloud_last: int | None, local: str = "") -> list:
                 "title": "History diverged",
                 "code": "history_diverged",
                 "detail": f"the cloud's last pushed snapshot {cloud_last} is not in the local table's history "
-                "(its snapshots expired, or the table was dropped and recreated). v0 does not repair this.",
+                "(its snapshots expired, the table was dropped and recreated, or an older backup was restored). "
+                "Nothing was sent and the cloud keeps its newer data. v0 does not repair this.",
                 "resolution": [
                     {"action": "use_new_table_name", "detail": "push to a new name with --to NAMESPACE.NAME"}
                 ],

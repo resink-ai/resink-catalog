@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlparse
 
+from .ai_activity import in_use_message
 from .catalog import Catalog
 from .home import SCHEMA_VERSION
 from .lock import OPEN_ELSEWHERE, CatalogInUse, CatalogLock
@@ -233,7 +234,7 @@ def _stage(src: Path, stage: Path, manifest: dict) -> None:
         raise BackupError(f"the backup does not contain {len(missing)} table metadata file(s), e.g. {missing[0]}")
 
 
-def restore(src: Path | str, home: Path | str, replace: bool = False) -> dict:
+def restore(src: Path | str, home: Path | str, replace: bool = False, locked: bool = False) -> dict:
     """Restore the backup `src` into `home`. Refuses a home that already has a catalog unless `replace` is set, in which
     case the old catalog.db (with its -wal/-shm/-journal files) and warehouse are moved into a new
     `.restore-replaced-*` directory, never deleted. Refuses while any process has the catalog open. All-or-nothing:
@@ -250,10 +251,11 @@ def restore(src: Path | str, home: Path | str, replace: bool = False) -> dict:
     if (home / "catalog.db").exists() and not replace:
         raise BackupError(f"{home} already has a catalog; pass --replace to move it aside and restore")
     try:
-        lock = CatalogLock(home, exclusive=True)
+        lock = None if locked else CatalogLock(home, exclusive=True)  # `locked`: the caller holds it (live restore)
     except CatalogInUse:
         raise BackupError(
-            f"the catalog at {home} {OPEN_ELSEWHERE}. Close it (quit the app) and run restore again"
+            in_use_message(home)
+            or f"the catalog at {home} {OPEN_ELSEWHERE}. Close it (quit the app) and run restore again"
         ) from None
     try:
         recover(home)  # an earlier restore that was killed: undo or finish it first. If this raises, its journal stays.
@@ -261,7 +263,8 @@ def restore(src: Path | str, home: Path | str, replace: bool = False) -> dict:
             raise BackupError(f"{home} already has a catalog; pass --replace to move it aside and restore")
         manifest = _swap_in(src, home, manifest)
     finally:
-        lock.release()
+        if lock is not None:
+            lock.release()
     return manifest
 
 

@@ -24,7 +24,76 @@ DEFAULT_LIMIT = 1000
 
 
 class QueryError(Exception):
-    """The query was refused or failed; the message is shown to the user."""
+    """The query was refused or failed; the message is shown to the user. `position`, when known, is where in the SQL
+    the person sent the problem is (a 0-based character offset), so the editor can point at it."""
+
+    def __init__(self, message: str, position: int | None = None):
+        super().__init__(message)
+        self.position = position
+
+
+_NAMED = re.compile(r'"([^"]+)"|\'([^\']+)\'|with name (\S+) does not exist')
+_NAME_KEYS = ("column_names", "function_name", "table_name", "schema_name")
+
+
+def place(sent: str, ran: str, error: str) -> int | None:
+    """Where in `sent` (what the person wrote) the error is. `ran` is the part of it that was parsed (after a leading
+    `USE ns;`). A syntax error has DuckDB's own position; an unknown column, table or function is found by its name
+    among the parsed query's parts, which keep where they were written. None when it cannot be said."""
+    text = ran.strip().rstrip(";")
+    base = len(sent) - len(ran) + (len(ran) - len(ran.lstrip()))
+    con = duckdb.connect()
+    try:
+        ast = json.loads(con.execute("SELECT json_serialize_sql(?)", [text]).fetchall()[0][0])
+    except duckdb.Error:
+        return None
+    finally:
+        con.close()
+    if ast.get("error"):
+        try:
+            at = int(ast.get("position"))
+        except (TypeError, ValueError):
+            return None
+        return base + at if 0 <= at <= len(text) else None
+    first = error.splitlines()[0] if error else ""
+    names = {next(g for g in m.groups() if g).lower() for m in _NAMED.finditer(first)}
+    names |= {n.rpartition(".")[2] for n in names}
+    if not names:
+        return None
+    found: list[int] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            at = node.get("query_location")
+            if isinstance(at, int) and 0 <= at < len(text):
+                for key in _NAME_KEYS:
+                    v = node.get(key)
+                    v = v[-1] if isinstance(v, list) and v else v
+                    if isinstance(v, str) and v and v.lower() in names:
+                        found.append(at)
+                        break
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(ast.get("statements"))
+    return base + min(found) if found else None
+
+
+def timeout_text(seconds: float) -> str:
+    return (
+        f"The query was stopped after {seconds:g} seconds, the limit for questions from AI tools. "
+        "Ask for fewer rows or columns, or filter the data first."
+    )
+
+
+def memory_text(limit: str) -> str:
+    return (
+        f"The query needed more than {limit} of memory, the limit for questions from AI tools, and was stopped. "
+        "Ask for fewer rows or columns, or add them up first."
+    )
 
 
 def check_read_only(con: duckdb.DuckDBPyConnection, sql: str) -> None:
@@ -200,9 +269,13 @@ def query_arrow(
     namespace: str | None = None,
     query_id: str | None = None,
     as_of: dict[str, int] | None = None,
+    timeout: float | None = None,
+    memory_limit: str | None = None,
 ) -> pa.Table:
     """Run a read-only query; `limit` (if given) is pushed into the SQL. `namespace` is the default namespace for
-    names written without one (a leading `USE ns;` does the same)."""
+    names written without one (a leading `USE ns;` does the same). `timeout` (seconds) and `memory_limit` (DuckDB's
+    words, "2GB") bound a query from an AI tool: past them it is interrupted and refused with a plain sentence."""
+    sent = sql
     sql, namespace = _split_use(sql, namespace)
     # No file, network or extension access, whatever the SQL says: external access off, extensions neither
     # auto-installed nor auto-loaded, and the settings locked so a statement cannot switch them back on.
@@ -211,8 +284,23 @@ def query_arrow(
             "enable_external_access": False,
             "autoinstall_known_extensions": False,
             "autoload_known_extensions": False,
+            **({"memory_limit": memory_limit, "threads": 4} if memory_limit else {}),
         }
     )
+    timed_out = threading.Event()
+    timer = None
+    if timeout:
+
+        def stop() -> None:
+            timed_out.set()
+            try:
+                con.interrupt()  # stops DuckDB's work, also in the middle of a long scan or join
+            except duckdb.Error:
+                pass
+
+        timer = threading.Timer(timeout, stop)
+        timer.daemon = True
+        timer.start()
     if query_id:
         with _registry:
             if query_id in _cancelled:
@@ -224,6 +312,8 @@ def query_arrow(
     def stop_if_cancelled() -> None:
         """A cancel can land at any step, also while tables are being read (nothing runs on the connection then, so
         `interrupt` does nothing): every step asks, and the query stops at the next one."""
+        if timed_out.is_set():
+            raise QueryError(timeout_text(timeout))
         if query_id:
             with _registry:
                 if query_id in _cancelled:
@@ -264,10 +354,18 @@ def query_arrow(
             stop_if_cancelled()  # a cancel that landed between the last check and the start is still reported
             return result
         except duckdb.InterruptException as e:
-            raise QueryError("query cancelled") from e
+            raise QueryError(timeout_text(timeout) if timed_out.is_set() else "query cancelled") from e
+        except duckdb.OutOfMemoryException as e:
+            raise QueryError(memory_text(memory_limit) if memory_limit else str(e).splitlines()[0]) from e
         except duckdb.Error as e:
-            raise QueryError(_explain(catalog, str(e).splitlines()[0], namespace)) from e
+            raise QueryError(_explain(catalog, str(e).splitlines()[0], namespace), place(sent, sql, str(e))) from e
+    except QueryError as e:
+        if e.position is None and not timed_out.is_set() and str(e) != "query cancelled":
+            e.position = place(sent, sql, str(e))  # a refusal before the run: a parse error, or a name not found
+        raise
     finally:
+        if timer is not None:
+            timer.cancel()
         if query_id:
             with _registry:
                 _running.pop(query_id, None)
@@ -315,9 +413,12 @@ def run_query(
     namespace: str | None = None,
     query_id: str | None = None,
     as_of: dict[str, int] | None = None,
+    timeout: float | None = None,
+    memory_limit: str | None = None,
 ) -> dict[str, Any]:
     """JSON-friendly result for the HTTP API: at most `limit` rows, `truncated` says if there were more."""
-    table = query_arrow(catalog, sql, limit + 1, namespace, query_id, {k.lower(): v for k, v in (as_of or {}).items()})
+    as_of = {k.lower(): v for k, v in (as_of or {}).items()}
+    table = query_arrow(catalog, sql, limit + 1, namespace, query_id, as_of, timeout, memory_limit)
     rows = table.to_pylist()
     return {
         "columns": table.column_names,

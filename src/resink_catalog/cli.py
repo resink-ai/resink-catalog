@@ -65,6 +65,9 @@ def serve(home: Path, port: int, open_browser: bool, exit_with_parent: bool = Fa
     ensure_home(home)
     hold = _hold_catalog(home)  # held for the life of the server, even while idle, so `restore` refuses
     init_db(home)
+    from . import ai_activity
+
+    ai_activity.mark_version(home)  # an older `mcp` process still running (Claude keeps it) now knows it is old
     token = load_or_create_token(home)
     sock = _bind(port)
     actual_port = sock.getsockname()[1]
@@ -73,7 +76,9 @@ def serve(home: Path, port: int, open_browser: bool, exit_with_parent: bool = Fa
     print(f"resink-catalog {__version__} listening on {url}", flush=True)
     if open_browser:
         webbrowser.open(url)
-    config = uvicorn.Config(create_app(token, home), log_level="warning")
+    app = create_app(token, home)
+    app.state.hold = hold  # a restore from the app gives it up for the exclusive lock and takes it back
+    config = uvicorn.Config(app, log_level="warning")
     server = uvicorn.Server(config)
     if exit_with_parent:
         from .parent_watch import watch_parent
@@ -85,7 +90,8 @@ def serve(home: Path, port: int, open_browser: bool, exit_with_parent: bool = Fa
     try:
         server.run(sockets=[sock])
     finally:
-        hold.release()
+        if app.state.hold is not None:
+            app.state.hold.release()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -111,6 +117,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ki.add_argument("--codex", nargs="?", const="", metavar="DIR", help="for Codex (default ~/.codex/prompts)")
     ks.add_parser("config", help="print the MCP configuration for both tools")
+    cc = sub.add_parser("connect", help="connect an AI app on this computer to the catalog")
+    cc.add_argument("app", choices=["claude"], help="the Claude desktop app")
+    cc.add_argument("--home", type=Path, default=None, help="data directory")
+    how = cc.add_mutually_exclusive_group()
+    how.add_argument("--show", action="store_true", help="only show what would be written, change nothing")
+    how.add_argument("--disconnect", action="store_true", help="remove this app's connection, and nothing else")
+    cc.add_argument("--replace", action="store_true", help="replace a connection of the same name made elsewhere")
     b = sub.add_parser("backup", help="copy the catalog and every file it references to a new directory, consistently")
     b.add_argument("dest", type=Path, help="a new or empty directory outside the catalog's own")
     b.add_argument("--home", type=Path, default=None, help="data directory")
@@ -506,6 +519,36 @@ def cloud_command(args) -> int:
         return 1
 
 
+def connect_command(args: argparse.Namespace) -> int:
+    from . import connect
+
+    home = ensure_home(args.home or default_home())
+    try:
+        if args.show:
+            st = connect.status(home)
+            print(f"Claude's settings file: {st['config']}")
+            print(f"Now: {st['state'].replace('_', ' ')}")
+            print("This entry would be written under mcpServers, and nothing else is changed:")
+            print(json.dumps(st["proposed"], indent=2))
+            if st["problem"]:
+                print(st["problem"])
+            return 0
+        st = connect.disconnect(home) if args.disconnect else connect.connect(home, args.replace)
+    except connect.NotOurs as e:
+        print(f"{e} Run again with --replace to do so.", file=sys.stderr)
+        return 1
+    except connect.ConnectError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    if args.disconnect:
+        print("Disconnected: this app's entry was removed from Claude's settings. Quit Claude and open it again.")
+    else:
+        print("Connected. Quit Claude completely and open it again; then ask it: what data sets do I have?")
+    if st["backup"]:
+        print(f"The settings file as it was before the first change: {st['backup']}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command in ("login", "logout", "push"):
@@ -528,11 +571,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(p)
         return 0
     if args.command == "mcp":
+        from . import ai_activity
         from .mcp_server import build_server
 
         cat = Catalog(args.home or default_home())
-        build_server(lambda: cat).run("stdio")  # stdout carries the protocol: nothing else may print to it
+        with ai_activity.Running(cat.home) as running:  # so the app can say "quit Claude" when that is what blocks
+            build_server(lambda: cat, running).run("stdio")  # stdout carries the protocol: nothing else may print
         return 0
+    if args.command == "connect":
+        return connect_command(args)
     if args.command in ("backup", "restore"):
         from .backup import BackupError, backup, restore
 
