@@ -118,7 +118,9 @@ def _guard(fn: Callable[[], Any]) -> Any:
     """Turn the catalog's user-facing errors into tool errors the AI can read and act on, without paths."""
     try:
         return fn()
-    except (ImportErrorForUser, QueryError, ValueError) as e:
+    except QueryError as e:  # the plain sentence, and DuckDB's own text: both help the AI correct the query
+        raise ToolError(hide_paths(f"{e}\nDetails: {e.details}" if e.details else str(e))) from e
+    except (ImportErrorForUser, ValueError) as e:
         raise ToolError(hide_paths(str(e))) from e
     except (NoSuchTableError, NoSuchNamespaceError) as e:
         raise ToolError(hide_paths(f"no such table: {e}")) from e

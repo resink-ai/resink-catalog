@@ -228,7 +228,8 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
     @app.exception_handler(QueryError)
     def _query_error(request: Request, exc: QueryError):
         where = {} if exc.position is None else {"position": exc.position}  # where in the SQL sent, for the editor
-        return JSONResponse({"detail": str(exc), **where}, status_code=400)
+        said = {} if not exc.details else {"details": exc.details}  # DuckDB's own text, under "Details"
+        return JSONResponse({"detail": str(exc), **where, **said}, status_code=400)
 
     @app.get("/api/v1/tables")
     def tables() -> list[dict]:

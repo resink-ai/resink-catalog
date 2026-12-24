@@ -79,7 +79,7 @@ def test_a_name_missing_from_the_default_says_where_it_is(api):
     r = q(api, "select * from track", namespace="pagila")
     assert r.status_code == 400
     d = r.json()["detail"]
-    assert "'track'" in d and "'pagila'" in d and "chinook.track" in d
+    assert '"track"' in d and '"pagila"' in d and "chinook.track" in d
 
 
 def test_an_unknown_namespace_is_refused_with_the_known_ones(api):

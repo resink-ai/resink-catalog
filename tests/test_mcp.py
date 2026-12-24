@@ -245,3 +245,11 @@ async def test_over_http_the_token_is_required(live_server, cat):
         assert (await client.call_tool("query_sql", {"sql": "delete from shop.orders"})).is_error
     await http.aclose()
     assert [n["author"] for n in Catalog(live_server.home).list_notes("shop.orders")] == ["ai"]
+
+
+async def test_a_failed_query_tells_the_ai_the_plain_sentence_and_duckdbs_details(mcp):
+    r = await mcp.call_tool("query_sql", {"sql": "select amout from shop.orders"})
+    assert r.is_error
+    text = r.content[0].text
+    assert 'There is no column "amout" in this query. Did you mean "amount"?' in text
+    assert "Details: Binder Error" in text and "Candidate bindings" in text
