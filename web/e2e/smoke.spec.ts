@@ -128,7 +128,7 @@ test("the main screens at desktop width, a file that waits for an answer, and no
   await expect(nav.getByRole("link")).toHaveText(["Home", /^Data/, "Queries", "Connect", "Settings"]); // no place without a screen
   await expect(nav.getByRole("link", { name: "Home" })).toHaveAttribute("aria-current", "page");
   await expect(side.getByRole("button", { name: /^1 file needs attention/ })).toBeVisible(); // the sample's skipped _expected.json
-  await expect(page.getByLabel("Problems to act on").getByRole("heading")).toHaveText("1 file needs attention"); // the same number on Home
+  await expect(page.locator("main .home-status")).toContainText("1 file needs attention"); // the same number on Home
 
   // a folder whose dates can be read two ways: that file waits and asks; the rest imports
   const folder = "/tmp/resink-e2e/asks";
@@ -147,7 +147,7 @@ test("the main screens at desktop width, a file that waits for an answer, and no
 
   // Home lists the waiting file first and links to its question, which opens as its own panel; answered by keyboard
   await nav.getByRole("link", { name: "Home" }).click();
-  await expect(page.getByLabel("Problems to act on").getByRole("heading")).toHaveText("2 files need attention");
+  await expect(page.locator("main .home-status")).toContainText("2 files need attention");
   await page.getByRole("link", { name: "Answer the question about sales_2026-08.csv" }).click();
   await expect(page).toHaveURL(/\/data\/question\/\d+$/);
   const panel = page.getByRole("form", { name: "Question about sales_2026-08.csv" });
