@@ -1,5 +1,6 @@
 """Back up and restore from the app while the engine runs (restore_live.py)."""
 
+import json
 import shutil
 import subprocess
 import sys
@@ -162,7 +163,9 @@ def test_a_backup_for_another_data_folder_is_refused_in_plain_words(client, tmp_
     moved = tmp_path / "copy"
     shutil.copytree(folder, moved)
     manifest = moved / "manifest.json"
-    manifest.write_text(manifest.read_text().replace(str(client.app.state.restore.home.resolve()), "/elsewhere"))
+    data = json.loads(manifest.read_text())  # JSON, so a Windows path's backslashes are escaped in the text
+    data["home"] = str(tmp_path / "elsewhere")
+    manifest.write_text(json.dumps(data))
     r = client.post("/api/v1/restore/check", json={"path": str(moved)})
     assert r.status_code == 409 and "same location" in r.json()["detail"]
 
