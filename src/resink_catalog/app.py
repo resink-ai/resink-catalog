@@ -421,6 +421,12 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
                     400, "`table` and `column_types` apply to one CSV or Parquet file, not to a database"
                 )
             return [r.as_dict() for r in catalog().import_database(body.file, body.namespace)]
+        if detect_format(Path(body.file).expanduser()) == "xlsx":
+            if body.table or body.column_types or body.namespace:
+                raise HTTPException(
+                    400, "`table`, `namespace` and `column_types` apply to one CSV or Parquet file, not to a workbook"
+                )
+            return [r.as_dict() for r in catalog().import_workbook(body.file)]
         return [catalog().import_file(body.file, body.table, body.column_types).as_dict()]
 
     @app.post("/api/v1/sources/scan")

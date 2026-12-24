@@ -5,21 +5,35 @@ import { defineConfig } from "@playwright/test";
 // E2E_CHANNEL=chromium to use a Playwright-managed browser instead (`npx playwright install chromium`).
 const PORT = 8791;
 const DIR = "/tmp/resink-e2e";
+export const WELCOME_PORT = 8792;
+export const WELCOME_DIR = "/tmp/resink-e2e-welcome";
 
 export default defineConfig({
   testDir: "e2e",
   timeout: 60_000,
   reporter: "list",
   use: { baseURL: `http://127.0.0.1:${PORT}`, channel: process.env.E2E_CHANNEL ?? "chrome", trace: "retain-on-failure" },
-  webServer: {
-    // fresh data directory with a known token and the 50-file sample set
-    command:
-      `rm -rf ${DIR} && mkdir -p ${DIR}/home && echo e2e-token > ${DIR}/home/token && ` +
-      `uv run python tests/samples.py ${DIR}/exports && ` +
-      `uv run resink-catalog serve --port ${PORT} --no-browser --home ${DIR}/home`,
-    cwd: "..",
-    url: `http://127.0.0.1:${PORT}/healthz`,
-    reuseExistingServer: false,
-    timeout: 60_000,
-  },
+  webServer: [
+    {
+      // fresh data directory with a known token and the 50-file sample set
+      command:
+        `rm -rf ${DIR} && mkdir -p ${DIR}/home && echo e2e-token > ${DIR}/home/token && ` +
+        `uv run python tests/samples.py ${DIR}/exports && ` +
+        `uv run resink-catalog serve --port ${PORT} --no-browser --home ${DIR}/home`,
+      cwd: "..",
+      url: `http://127.0.0.1:${PORT}/healthz`,
+      reuseExistingServer: false,
+      timeout: 60_000,
+    },
+    {
+      // an empty catalog, so its first page is Welcome (e2e/welcome-workbook.spec.ts)
+      command:
+        `rm -rf ${WELCOME_DIR} && mkdir -p ${WELCOME_DIR}/home && echo e2e-token > ${WELCOME_DIR}/home/token && ` +
+        `uv run resink-catalog serve --port ${WELCOME_PORT} --no-browser --home ${WELCOME_DIR}/home`,
+      cwd: "..",
+      url: `http://127.0.0.1:${WELCOME_PORT}/healthz`,
+      reuseExistingServer: false,
+      timeout: 60_000,
+    },
+  ],
 });

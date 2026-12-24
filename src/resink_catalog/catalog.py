@@ -93,6 +93,7 @@ class ImportResult:
     error: str | None = None
     notes: list[str] = dc_field(default_factory=list)  # what was changed to make the file importable
     question: dict | None = None  # outcome 'waiting': what the user must answer (see readers.NeedsAnswer)
+    member: str = ""  # the sheet of a workbook, or the table of a SQLite file ("" for a CSV or Parquet file)
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -770,6 +771,10 @@ class Catalog:
                         plan["error"],
                     ),
                 )
+                conn.execute(  # a file imported alone before is the folder's now: listed once, under the folder
+                    "UPDATE data_sources SET root_id = ? WHERE path = ? AND member = ? AND root_id IS NULL",
+                    (root_id, str(path), member),
+                )
         self._join_questions()
         return {"sources": [s for s in self.sources() if s["root_id"] == root_id], "ignored": ignored}
 
@@ -802,8 +807,8 @@ class Catalog:
             )
         if fmt == "xlsx":
             raise ImportErrorForUser(
-                f"{p.name} is an Excel workbook: it has one table per sheet, so add its folder "
-                "(resink-catalog add-folder FOLDER)"
+                f"{p.name} is an Excel workbook: it has one table per sheet, so import it as a whole "
+                "(resink-catalog import FILE)"
             )
         if not p.is_file() or fmt is None:
             raise ImportErrorForUser(f"not a CSV, Parquet or SQLite file: {p}")
@@ -851,7 +856,7 @@ class Catalog:
         for o in objects:
             target = f"{ns}.{slug(o.name)}"
             if o.kind != "table":
-                results.append(ImportResult(0, str(p), target, "skipped", None, _view_reason(o), []))
+                results.append(ImportResult(0, str(p), target, "skipped", None, _view_reason(o), [], member=o.name))
                 continue
             with closing(self._conn()) as conn, conn:
                 row = conn.execute(
@@ -874,6 +879,7 @@ class Catalog:
                             + (f" ({other['member']})" if other["member"] else "")
                             + ": import the database into another namespace",
                             [],
+                            member=o.name,
                         )
                     )
                     continue
@@ -902,12 +908,85 @@ class Catalog:
                                     f"already imported as {current['target_table']}: a table cannot move to "
                                     f"another namespace here",
                                     [],
+                                    member=o.name,
                                 )
                             )
                             continue
                         conn.execute("UPDATE data_sources SET target_table = ? WHERE id = ?", (target, sid))
             results.append(self.import_source(sid))
         return results
+
+    def import_workbook(self, path: Path | str) -> list[ImportResult]:
+        """Import one Excel workbook, all of its sheets, as adding a folder with only this file would: the same table
+        names, the sheets it does not import listed as `skipped` with the reason, and the same questions. One result
+        per sheet. Its neighbours in the folder are not taken in; but the files of its name pattern the catalog
+        already tracks are planned with it, so the next month of an export goes into the export's table (and the
+        same tables are chosen as when its folder is added, before or after). A file of the export that has a table of
+        its own is asked whether it joins, and its waiting result comes last."""
+        p = Path(path).expanduser().resolve()
+        if not p.is_file() or detect_format(p) != "xlsx":
+            raise ImportErrorForUser(f"not an Excel workbook: {p}")
+        units = _workbook_units(p)
+        pattern = (p.parent, _group_key(p))
+        with closing(self._conn()) as conn:
+            roots = [(Path(r["path"]), r["id"]) for r in conn.execute("SELECT id, path FROM data_roots")]
+            tracked = conn.execute(
+                "SELECT DISTINCT path, format FROM data_sources WHERE path != ? "
+                "AND format IN ('csv', 'parquet', 'xlsx') AND status NOT IN ('skipped', 'forgotten', 'missing')",
+                (str(p),),
+            ).fetchall()
+        if "#" in pattern[1]:  # files of an export: the ones already tracked decide where this one goes
+            for r in tracked:
+                q = Path(r["path"])
+                if (q.parent, _group_key(q)) != pattern or not q.is_file():
+                    continue
+                if r["format"] == "xlsx":
+                    units += [u for u in _workbook_units(q) if u.skip is None]
+                else:
+                    units.append(_Unit(q, "", r["format"]))
+        around = [(r, i) for r, i in roots if r == p.parent or r in p.parents]
+        root, root_id = max(around, key=lambda x: len(x[0].parts)) if around else (p.parent, None)
+        mine = {(str(u.path), u.member) for u in units}
+        with closing(self._conn()) as conn:
+            taken = {
+                r["target_table"]: r["path"]
+                for r in conn.execute("SELECT path, member, target_table FROM data_sources WHERE status != 'skipped'")
+                if (r["path"], r["member"]) not in mine
+            }
+        plans = {k: v for k, v in _plan(units, root, taken, self._folder_namespaces(root)).items() if k[0] == p}
+        with closing(self._conn()) as conn, conn:
+            for (_, member), plan in plans.items():
+                conn.execute(
+                    "INSERT INTO data_sources (root_id, path, member, format, target_table, mode, status, error) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(path, member) DO UPDATE SET format = excluded.format, "
+                    "target_table = excluded.target_table, status = excluded.status, error = excluded.error "
+                    "WHERE data_sources.status = 'skipped'",  # as add-folder: a source it already has stays as it is
+                    (
+                        root_id,
+                        str(p),
+                        member,
+                        plan["format"],
+                        plan["table"],
+                        plan["mode"],
+                        plan["status"],
+                        plan["error"],
+                    ),
+                )
+                conn.execute(
+                    "UPDATE data_sources SET status = 'proposed' WHERE path = ? AND member = ? "
+                    "AND status = 'forgotten'",
+                    (str(p), member),
+                )
+        self._join_questions()
+        ids = {s["member"]: s["id"] for s in self.sources() if s["path"] == str(p)}
+        todo = [ids[u.member] for u in units if u.path == p and u.member in ids]  # in the workbook's order
+        asked = {s["id"] for s in self.sources("waiting")}
+        results = [self.import_source(i) for i in todo]
+        # the export's table exists now: a month that went to a table of its own before is asked whether it joins
+        self._join_questions()
+        joins = [s["id"] for s in self.sources("waiting") if s["id"] not in asked and s["id"] not in todo]
+        return results + [self.import_source(i) for i in joins]
 
     def import_folder(self, folder: Path | str) -> list[ImportResult]:
         """Apply the proposal for a folder: import every source of the root that is proposed or changed."""
@@ -1140,11 +1219,21 @@ class Catalog:
         if src is None:
             raise ImportErrorForUser(f"unknown source {source_id}")
         if src["status"] == "skipped":
-            return ImportResult(source_id, src["path"], src["target_table"], "skipped", None, src["error"], [])
+            return ImportResult(
+                source_id, src["path"], src["target_table"], "skipped", None, src["error"], [], member=src["member"]
+            )
         question = json.loads(src["question"]) if src["question"] else None
         if src["status"] == "waiting" and question and question.get("kind") == "join":  # its table stays as it is
             return ImportResult(
-                source_id, src["path"], src["target_table"], "waiting", None, question["text"], [], question
+                source_id,
+                src["path"],
+                src["target_table"],
+                "waiting",
+                None,
+                question["text"],
+                [],
+                question,
+                src["member"],
             )
         path = Path(src["path"])
         target = src["target_table"]
@@ -1153,7 +1242,7 @@ class Catalog:
         except OSError as e:
             return self._finish(src, "error", error=f"cannot read file: {e}", status="missing")
         if not again and src["status"] == "imported" and src["content_hash"] == digest and self._exists(target):
-            return ImportResult(source_id, src["path"], target, "unchanged", src["rows"])
+            return ImportResult(source_id, src["path"], target, "unchanged", src["rows"], member=src["member"])
         table_digest = None
         decisions = self._decisions(src)
         try:
@@ -1773,7 +1862,11 @@ class Catalog:
                     "UPDATE data_sources SET status = 'imported', question = NULL, error = NULL WHERE id = ?",
                     (src["id"],),
                 )
-            return [ImportResult(src["id"], src["path"], src["target_table"], "unchanged", src["rows"])]
+            return [
+                ImportResult(
+                    src["id"], src["path"], src["target_table"], "unchanged", src["rows"], member=src["member"]
+                )
+            ]
         export = q["export"]
         moved = [self.source(i) for i in q["sources"]]
         with closing(self._conn()) as conn, conn:
@@ -2263,7 +2356,9 @@ class Catalog:
                     src["id"],
                 ),
             )
-        return ImportResult(src["id"], src["path"], src["target_table"], outcome, rows, error, notes or [], question)
+        return ImportResult(
+            src["id"], src["path"], src["target_table"], outcome, rows, error, notes or [], question, src["member"]
+        )
 
     def _keep_notes(self, source_id: int, notes: list[str]) -> None:
         """The notes of a file's last import that wrote it, kept with the source (returned by `details`)."""

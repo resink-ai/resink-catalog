@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, changedTypes, TYPE_NAMES, type ImportResult, type Preview, type Question, type Root, type Source } from "./api";
 import { Badge, DataTable, ErrorNote, statusTone, statusWords, typeWords } from "./components";
-import { fileName, isWorkbook, memberWords, partsWords, plural, sourceName } from "./format";
+import { bookLines, fileName, isWorkbook, memberWords, partsWords, plural, sourceName } from "./format";
 import { addPlace, useDroppedPaths } from "./desktop";
 import { dataChanged } from "./Health";
 import { spreadsheetText, unreadSpreadsheets } from "./attention";
@@ -60,14 +60,18 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
   const summarize = (results: ImportResult[]) => {
     const failed = results.filter((r) => r.outcome === "error");
     const waiting = results.filter((r) => r.outcome === "waiting");
+    const skipped = results.filter((r) => r.outcome === "skipped");
     const changed = results.flatMap((r) => (r.notes ?? []).map((n) => `${r.table}: ${n}`));
+    const books = bookLines(results);
     setNotice(
-      `${results.length - failed.length - waiting.length} imported, ${failed.length} failed` +
+      `${results.length - failed.length - waiting.length - skipped.length} imported, ${failed.length} failed` +
         (waiting.length ? `, ${waiting.length} waiting for your answer (below)` : "") +
+        (skipped.length ? `, ${skipped.length} left aside` : "") +
         "." +
+        (books.length ? `\n${books.join("\n")}` : "") +
         (changed.length ? `\n${changed.join("\n")}` : ""),
     );
-    setError(failed.length ? failed.map((f) => `${fileName(f.path)}: ${f.error}`).join("\n") : null);
+    setError(failed.length ? failed.map((f) => `${sourceName(f.path, f.member)}: ${f.error}`).join("\n") : null);
   };
 
   const guard = async (fn: () => Promise<void>) => {

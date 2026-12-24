@@ -214,12 +214,12 @@ def test_a_broken_workbook_in_a_folder_is_one_skipped_source_with_the_reason(tmp
     assert (s["member"], s["status"]) == ("", "skipped") and "not a complete Excel file" in s["error"]
 
 
-def test_one_workbook_is_imported_by_its_folder(tmp_path, catalog, capsys):
+def test_one_workbook_is_imported_as_a_whole_not_as_one_file(tmp_path, catalog, capsys):
     path = Book().sheet("S", rows([["a"], [1]])).write(tmp_path / "b.xlsx")
-    with pytest.raises(ImportErrorForUser, match="is an Excel workbook: it has one table per sheet, so add its folder"):
-        catalog.import_file(path)
-    assert main(["import", str(path), "--home", str(tmp_path / "h")]) != 0
-    assert "add its folder" in capsys.readouterr().err
+    with pytest.raises(ImportErrorForUser, match="is an Excel workbook: it has one table per sheet, so import it as a"):
+        catalog.import_file(path)  # one result per sheet: import_workbook (tests/test_one_workbook.py)
+    assert main(["import", str(path), "--home", str(tmp_path / "h")]) == 0
+    assert "b.xlsx: 1 sheet imported" in capsys.readouterr().out
 
 
 def test_a_strict_open_xml_workbook_is_refused_with_what_to_do(tmp_path):

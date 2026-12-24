@@ -229,11 +229,34 @@ def _files(n: int) -> str:
     return "1 file waits" if n == 1 else f"{n} files wait"
 
 
+def _book_line(name: str, results) -> str:
+    """What became of a workbook's sheets, in one line: `orders.xlsx: 2 sheets imported, 1 waits for your answer`."""
+    results = [r for r in results if Path(r.path).name == name]  # not a file of its export asked to join
+    n = {o: sum(r.outcome == o for r in results) for o in ("waiting", "error", "skipped")}
+    done = len(results) - sum(n.values())
+
+    def sheets(k: int) -> str:
+        return f"{k} sheet" if k == 1 else f"{k} sheets"
+
+    parts = [f"{sheets(done)} imported"] if done or not results else []
+    if n["waiting"]:
+        parts.append(f"{sheets(n['waiting'])} {'waits' if n['waiting'] == 1 else 'wait'} for your answer")
+    if n["error"]:
+        parts.append(f"{sheets(n['error'])} could not be imported")
+    if n["skipped"]:
+        parts.append(f"{sheets(n['skipped'])} left aside (see above why)")
+    return f"{name}: " + ", ".join(parts)
+
+
 def _result_lines(results) -> list[str]:
     return [
         line
         for r in results
-        for line in [f"{r.outcome:9} {r.table:30} {r.path}" + (f"  ({r.error})" if r.error and not r.question else "")]
+        for line in [
+            f"{r.outcome:9} {r.table:30} {r.path}"
+            + (f" ({r.member})" if r.member else "")
+            + (f"  ({r.error})" if r.error and not r.question else "")
+        ]
         + [f"          note: {n}" for n in r.notes]
         + (_question_lines(r.source_id, r.question) if r.question else [])
     ]
@@ -328,7 +351,8 @@ def run_command(args) -> int:
                 return WAITING
         elif args.command == "import":
             types = _parse_types(args.type)
-            sqlite = args.path.is_file() and detect_format(args.path.expanduser().resolve()) == "sqlite"
+            fmt = detect_format(args.path.expanduser().resolve()) if args.path.is_file() else None
+            sqlite, workbook = fmt == "sqlite", fmt == "xlsx"
             if args.path.is_dir():
                 if types:
                     raise ImportErrorForUser("--type applies to one file, not to a folder")
@@ -340,11 +364,23 @@ def run_command(args) -> int:
                         "namespace (use --namespace) with one table per table"
                     )
                 results = cat.import_database(args.path, args.namespace)
+            elif workbook:
+                if types or args.table or args.namespace:
+                    raise ImportErrorForUser(
+                        "--type, --table and --namespace apply to one CSV or Parquet file; a workbook becomes one "
+                        "table per sheet, named as when its folder is added"
+                    )
+                results = cat.import_workbook(args.path)
             else:
                 results = [cat.import_file(args.path, args.table, types or None)]
             lines = _result_lines(results)
             asked = [r for r in results if r.outcome == "waiting"]
-            if asked:
+            if workbook:  # the line says it for the sheets
+                lines.append(
+                    _book_line(args.path.expanduser().resolve().name, results)
+                    + (". Answer with the commands above." if asked else "")
+                )
+            elif asked:
                 lines.append(
                     f"{_files(len(asked))} for your answer and {'was' if len(asked) == 1 else 'were'} not imported; "
                     "the others were. "

@@ -201,6 +201,7 @@ export type ImportResult = {
   error: string | null;
   notes?: string[]; // what was changed to make the file importable
   question?: Question | null; // outcome "waiting"
+  member?: string; // the sheet of a workbook or the table of a SQLite file; "" for a CSV or Parquet file
 };
 export type LastBackup = { at: string; folder: string; files: number; size_bytes: number };
 export type SetAside = { name: string; replaced_at: string; size_bytes: number; data_sets: number | null };
