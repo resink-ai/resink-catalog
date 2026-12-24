@@ -110,7 +110,8 @@ def test_the_advice_for_adding_up_text_is_exact_and_never_skips_a_value(texts):
     advice = said.rsplit("change them first: ", 1)[1].rstrip(".")
     assert advice == "sum(CAST(ok AS DECIMAL(18, 4)))" and "TRY_CAST" not in said
     # followed to the letter: 1.239 is not rounded
-    assert texts.query_json(f"select {advice} as s from shop.prices")["rows"] == [[4.739]]  # not 4.74
+    # an exact amount (a decimal) comes as text, exactly (#57): 1.239 is not rounded
+    assert texts.query_json(f"select {advice} as s from shop.prices")["rows"] == [["4.7390"]]  # not 4.74
 
 
 @pytest.mark.parametrize("column, value", [("comma", "1,234.50"), ("na", "n/a")])
