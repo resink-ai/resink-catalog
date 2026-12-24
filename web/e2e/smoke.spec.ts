@@ -125,7 +125,7 @@ test("the main screens at desktop width, a file that waits for an answer, and no
   const nav = page.getByRole("navigation", { name: "Main" });
   const side = page.getByRole("complementary");
   await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
-  await expect(nav.getByRole("link")).toHaveText(["Home", /^Data/, "Queries", "Settings"]); // no place without a screen
+  await expect(nav.getByRole("link")).toHaveText(["Home", /^Data/, "Queries", "Connect", "Settings"]); // no place without a screen
   await expect(nav.getByRole("link", { name: "Home" })).toHaveAttribute("aria-current", "page");
   await expect(side.getByRole("button", { name: /^1 file needs attention/ })).toBeVisible(); // the sample's skipped _expected.json
   await expect(page.getByLabel("Problems to act on").getByRole("heading")).toHaveText("1 file needs attention"); // the same number on Home

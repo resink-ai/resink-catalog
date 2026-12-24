@@ -145,6 +145,19 @@ export type Question = {
   why: string;
   for_export?: string[]; // choices that hold for every file of the export, not only this one
 };
+/** Where the connection with the Claude desktop app stands; read again from Claude's settings file each time. */
+export type ClaudeEntry = { command: string; args: string[] };
+export type ClaudeStatus = {
+  state: "connected" | "not_connected" | "moved" | "other" | "invalid";
+  config: string; // Claude's settings file
+  claude_found: boolean;
+  proposed: Record<string, ClaudeEntry>; // exactly what connecting writes
+  current: Record<string, unknown> | null;
+  problem: string | null; // why connecting is refused (the app runs from its download), or why the file cannot be used
+  backup: string | null;
+};
+export type AiCall = { at: string; client: string; tool: string; tables: string[]; ok: boolean };
+export type AiActivity = { latest: AiCall[]; running: { pid: number; version: string; client: string }[]; old_running: { version: string }[] };
 export type Source = {
   id: number;
   root_id?: number | null; // the folder it was found in; none for a file imported on its own
@@ -223,6 +236,10 @@ const imported = (p: Promise<ImportResult[]>) =>
 
 export const api = {
   info: () => call<{ name: string; version: string }>("GET", "/api/v1/info"),
+  claude: () => call<ClaudeStatus>("GET", "/api/v1/connect/claude"),
+  connectClaude: (replace = false) => call<ClaudeStatus>("POST", "/api/v1/connect/claude", { replace }),
+  disconnectClaude: () => call<ClaudeStatus>("DELETE", "/api/v1/connect/claude"),
+  aiActivity: () => call<AiActivity>("GET", "/api/v1/ai/activity?limit=20"),
   tables: () => call<TableSummary[]>("GET", "/api/v1/tables"),
   cloud: () => call<CloudStatus>("GET", "/api/v1/cloud"),
   cloudLogin: (workspace?: string) => call<CloudStatus["login"]>("POST", "/api/v1/cloud/login", workspace ? { workspace } : undefined),

@@ -122,7 +122,7 @@ test("the sidebar has Home, Data, Queries and Settings; Data holds Data sets and
   history.pushState(null, "", "/");
   render(<App />);
   const main = screen.getByRole("navigation", { name: "Main" });
-  expect(within(main).getAllByRole("link").map((a) => a.textContent)).toEqual(["Home", "Data", "Queries", "Settings"]);
+  expect(within(main).getAllByRole("link").map((a) => a.textContent)).toEqual(["Home", "Data", "Queries", "Connect", "Settings"]);
   expect(within(main).getByRole("link", { name: "Home" })).toHaveAttribute("aria-current", "page");
   await userEvent.click(within(main).getByRole("link", { name: "Data" }));
   expect(await screen.findByRole("heading", { name: "Data sets" })).toBeInTheDocument();
