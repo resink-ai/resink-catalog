@@ -78,6 +78,7 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
   const [result, setResult] = useState<QueryResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [errorAt, setErrorAt] = useState<number | null>(null); // where in the tab's SQL the last error is
+  const [errorDetails, setErrorDetails] = useState<string | null>(null); // the engine's own words for it
   const [running, setRunning] = useState(false);
   const [took, setTook] = useState<number | null>(null);
   const [history, setHistory] = useState<HistoryItem[]>(loadHistory);
@@ -95,6 +96,7 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
     setRunning(true);
     setError(null);
     setErrorAt(null);
+    setErrorDetails(null);
     const t0 = performance.now();
     let item: HistoryItem;
     try {
@@ -106,6 +108,7 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
       setResult(null);
       setError(cancelled ? "Query cancelled." : (e as Error).message);
       if (!cancelled && e instanceof ApiError && e.position !== null) setErrorAt(start + e.position);
+      if (!cancelled && e instanceof ApiError) setErrorDetails(e.details);
       item = { sql: text, namespace: tab.namespace, at: Date.now(), ms: Math.round(performance.now() - t0), rows: null, error: cancelled ? "cancelled" : (e as Error).message };
     } finally {
       current.current = null;
@@ -152,6 +155,7 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
     setResult(null);
     setError(null);
     setErrorAt(null);
+    setErrorDetails(null);
   };
   const pickStarter = (sql: string, namespace: string, title: string) => {
     if (tab.sql.trim()) {
@@ -161,6 +165,7 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
     setResult(null);
     setError(null);
     setErrorAt(null);
+    setErrorDetails(null);
   };
   const [csvError, setCsvError] = useState<string | null>(null);
   const csv = async () => {
@@ -180,6 +185,7 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
     setResult(null);
     setError(null);
     setErrorAt(null);
+    setErrorDetails(null);
   };
   const close = (id: string) => {
     if (tabs.length === 1) return patch({ sql: "" });
@@ -191,6 +197,7 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
     setResult(null);
     setError(null);
     setErrorAt(null);
+    setErrorDetails(null);
   };
   const groups = groupSaved(saved, namespaces);
   const suggestions = tab.sql.trim() ? [] : starters(explore);
@@ -346,6 +353,12 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
               {" ".repeat(Math.max(place.column - 1, 0))}^
             </pre>
           </div>
+        )}
+        {error && errorDetails && (
+          <details className="error-details">
+            <summary>Details</summary>
+            <pre>{errorDetails}</pre>
+          </details>
         )}
         {showSaved && (
           <section aria-label="Saved queries" className="history">

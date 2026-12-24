@@ -73,18 +73,37 @@ test("a failed query says where the problem is, and Show in the query puts the c
   const fetchOk = globalThis.fetch;
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) =>
     String(url).endsWith("/api/v1/query")
-      ? { ok: false, status: 400, statusText: "bad", json: async () => ({ detail: 'Binder Error: Referenced column "totl" not found', position: 13 }) }
+      ? { ok: false, status: 400, statusText: "bad", json: async () => ({ detail: 'There is no column "totl" in this query. Did you mean "total"?', details: 'Binder Error: Referenced column "totl" not found in FROM clause!', position: 13 }) }
       : (fetchOk as (u: string, i?: RequestInit) => Promise<Response>)(url, init)));
   render(<SqlView />);
   const box = (await screen.findByLabelText("SQL query")) as HTMLTextAreaElement;
   await userEvent.click(box);
   await userEvent.paste("  select id,\n  totl\nfrom shop.orders");
   await userEvent.click(screen.getByRole("button", { name: "Run" }));
-  expect(await screen.findByRole("alert")).toHaveTextContent("totl");
+  expect(await screen.findByRole("alert")).toHaveTextContent('There is no column "totl" in this query. Did you mean "total"?');
+  expect(screen.getByRole("alert")).not.toHaveTextContent("Binder Error"); // the engine's words are one click away
+  const details = screen.getByText("Details").closest("details")!;
+  expect(details).not.toHaveAttribute("open");
+  expect(details).toHaveTextContent('Binder Error: Referenced column "totl" not found in FROM clause!');
   const where = screen.getByLabelText("Where the problem is");
   expect(where).toHaveTextContent("Line 2, column 3"); // counted in the editor, not in the trimmed text the engine got
   await userEvent.click(within(where).getByRole("button", { name: "Show in the query" }));
   expect(box.selectionStart).toBe(15);
+});
+
+test("a refusal with nothing more to say has no Details", async () => {
+  routes({ "GET /api/v1/explore": shop, "GET /api/v1/queries": [] });
+  const fetchOk = globalThis.fetch;
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) =>
+    String(url).endsWith("/api/v1/query")
+      ? { ok: false, status: 400, statusText: "bad", json: async () => ({ detail: "exactly one statement is allowed" }) }
+      : (fetchOk as (u: string, i?: RequestInit) => Promise<Response>)(url, init)));
+  render(<SqlView />);
+  await userEvent.click(await screen.findByLabelText("SQL query"));
+  await userEvent.paste("select 1; select 2");
+  await userEvent.click(screen.getByRole("button", { name: "Run" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("exactly one statement is allowed");
+  expect(screen.queryByText("Details")).not.toBeInTheDocument();
 });
 
 test("an empty query offers the starters, and one fills the editor", async () => {

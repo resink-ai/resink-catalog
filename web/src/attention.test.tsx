@@ -18,13 +18,24 @@ const overview = {
   counts: { namespaces: 1, tables: 3, rows: 10, size_bytes: 100, sources: 6 },
   recent_imports: [{ table: "d.orders", path: "/d/orders.csv", member: "", rows: 1417, at: "2026-12-03T10:00:00+00:00" }],
   recent_pushes: [],
-  problems: [problem("skipped", 1), problem("dropped", 4)],
+  problems: [problem("error", 1), problem("skipped", 5), problem("dropped", 4)],
 };
 
-test("one count: waiting files plus problems (skipped included), never removed data sets", () => {
+test("one count: waiting files plus what a person can act on; skipped files and removed data sets are not counted", () => {
   const a = attention(overview, [waitingFile(8, "b.csv"), waitingFile(9, "c.csv")] as never);
   expect(a.count).toBe(3);
-  expect(a.problems.map((p) => p.kind)).toEqual(["skipped"]);
+  expect(a.problems.map((p) => p.kind)).toEqual(["error"]);
+  const all = attention({ problems: ["error", "clash", "missing", "changed", "skipped", "dropped"].map((k) => problem(k, 1)) }, []);
+  expect(all.problems.map((p) => p.kind)).toEqual(["error", "clash", "missing", "changed"]);
+});
+
+test("with only skipped files, Home and the sidebar say everything is fine", async () => {
+  routes({ "GET /api/v1/overview": { ...overview, problems: [problem("skipped", 3)] }, "GET /api/v1/questions": [], "GET /api/v1/roots": [], "GET /api/v1/sources": [] });
+  render(<App />);
+  expect(await screen.findByText("Everything is fine")).toBeInTheDocument();
+  const side = screen.getByRole("complementary");
+  await waitFor(() => expect(within(side).getByText("All data up to date")).toBeInTheDocument());
+  expect(screen.queryByText(/need attention|needs attention/)).not.toBeInTheDocument();
 });
 
 test("Home and the sidebar show the same number, and Home lists the waiting files first with a link to each question", async () => {
@@ -43,6 +54,7 @@ test("Home and the sidebar show the same number, and Home lists the waiting file
   const items = within(problems).getAllByRole("listitem").map((li) => li.textContent ?? "");
   expect(items[0]).toMatch(/Files waiting for your answer/); // waiting first
   expect(problems).not.toHaveTextContent("title dropped");
+  expect(problems).not.toHaveTextContent("title skipped");
   await userEvent.click(within(problems).getByRole("link", { name: "Answer the question about sales_2026-08.csv" }));
   expect(location.pathname + location.search).toBe("/data/question/9");
 });
