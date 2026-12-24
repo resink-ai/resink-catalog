@@ -11,13 +11,24 @@
 set -euo pipefail
 app=${1:?usage: sign.sh APP}
 identity=${APPLE_SIGNING_IDENTITY:-}
+# A test build (RESINK_ADHOC_SEAL=1) without a Developer ID is sealed ad hoc instead: the same order, no
+# certificate, no Apple account, no hardened runtime, no timestamp. macOS then shows a downloaded copy as "not
+# verified" (Open Anyway in System Settings) rather than "damaged". It is still not signed by a developer.
+adhoc=0
 if [ -z "$identity" ]; then
-  echo "sign.sh: APPLE_SIGNING_IDENTITY is not set: nothing signed (an unsigned build)"
-  exit 0
+  if [ "${RESINK_ADHOC_SEAL:-}" != 1 ]; then
+    echo "sign.sh: APPLE_SIGNING_IDENTITY is not set: nothing signed (an unsigned build)"
+    exit 0
+  fi
+  identity=- adhoc=1
 fi
 here=$(cd "$(dirname "$0")" && pwd)
 engine="$app/Contents/Helpers/resink-catalog-engine.app"
-sign() { codesign --force --timestamp --options runtime --sign "$identity" "$@"; }
+if [ $adhoc = 1 ]; then
+  sign() { codesign --force --sign - "$@"; }
+else
+  sign() { codesign --force --timestamp --options runtime --sign "$identity" "$@"; }
+fi
 
 # 1. every Mach-O file of the engine, deepest first; a symbolic link is not followed (its target is signed once)
 # (no file name in the engine has a newline; BSD cut has no -z)
@@ -31,4 +42,4 @@ sign --entitlements "$here/engine.entitlements" "$engine"
 sign "$app/Contents/MacOS/resink-catalog-desktop"
 sign "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
-echo "sign.sh: signed with $identity"
+if [ $adhoc = 1 ]; then echo "sign.sh: sealed ad hoc (a test build, not signed by a developer)"; else echo "sign.sh: signed with $identity"; fi

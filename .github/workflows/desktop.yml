@@ -121,6 +121,8 @@ jobs:
         run: uv run --no-project --with pyarrow python desktop/tests/make_fixtures.py "$OUT/fixtures"
       - name: App, and a second build with a higher version for the upgrade check
         timeout-minutes: 20
+        env:
+          RESINK_ADHOC_SEAL: "1" # test builds: macOS bundles sealed ad hoc (no certificate), see desktop/macos/sign.sh
         run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -1)
           b=$(sh desktop/tests/next_version.sh "$v")
@@ -168,6 +170,34 @@ jobs:
           py="$RUNNER_TEMP/push-check-venv/bin/python"; [ "$RUNNER_OS" = Windows ] && py="$RUNNER_TEMP/push-check-venv/Scripts/python.exe"
           "$py" desktop/tests/push_check.py --engine "$exe" \
             --fixtures "$OUT/fixtures" --out "$OUT/results/push-check.json"
+      - name: "macOS: what a person sees with a downloaded copy (quarantined, as a browser marks it)"
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          r="$OUT/results/gatekeeper.txt"; mkdir -p "$OUT/results"; d="$RUNNER_TEMP/downloaded"; rm -rf "$d"; mkdir -p "$d"
+          cp "$INSTALLER_A" "$d/"; dmg="$d/$(basename "$INSTALLER_A")"
+          q="0083;$(printf %x "$(date +%s)");Safari;$(uuidgen)"
+          xattr -w com.apple.quarantine "$q" "$dmg"
+          mnt=$(mktemp -d); hdiutil attach -nobrowse -quiet -mountpoint "$mnt" "$dmg"
+          ditto "$mnt/Resink Catalog.app" "$d/Resink Catalog.app"; hdiutil detach -quiet "$mnt"
+          app="$d/Resink Catalog.app"; xattr -w com.apple.quarantine "$q" "$app"  # Finder marks the copy the same way
+          {
+            echo "== spctl --status"; spctl --status 2>&1 || true
+            echo "== sw_vers"; sw_vers
+            echo "== codesign --verify --deep --strict"; codesign --verify --deep --strict --verbose=2 "$app" 2>&1 && echo "verify: ok" || echo "verify: FAILED"
+            echo "== codesign -dv"; codesign -dv "$app" 2>&1 | grep -E "Signature|flags|Sealed|Identifier" || true
+            echo "== quarantine on the copy"; xattr -p com.apple.quarantine "$app" 2>&1 || true
+            echo "== spctl --assess --type exec"; spctl --assess --type exec -vv "$app" 2>&1 || true
+            echo "== syspolicy_check distribution"; syspolicy_check distribution "$app" 2>&1 | head -20 || true
+            echo "== open"; t=$(date "+%Y-%m-%d %H:%M:%S"); open "$app" 2>&1; echo "open exit $?"; sleep 8
+            echo "running: $(pgrep -f "$d/Resink Catalog.app/Contents/MacOS" | wc -l | tr -d ' ') process(es)"
+            echo "== syspolicyd and Gatekeeper log since the open"
+            log show --start "$t" --style compact --predicate 'process == "syspolicyd" OR subsystem == "com.apple.syspolicy"' 2>/dev/null \
+              | grep -iE "resink|gatekeeper|malware|damaged|notar|quarantine|reject|allow" | head -40 || true
+          } > "$r" 2>&1
+          pkill -f "$d/Resink Catalog.app/Contents/MacOS" || true
+          cat "$r"
       - name: Upload results and the unsigned installer (3 days)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
