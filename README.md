@@ -77,9 +77,23 @@ A `.sqlite`, `.sqlite3`, `.db` or `.db3` file is one database: `resink-catalog i
 
 Any file add-folder does not import is listed with a reason (an old-format spreadsheet, JSON, a compressed file, a `.db` that is not SQLite); files that are not data at all (a README, an image) are counted.
 
-## Excel workbooks (coming)
+## Excel workbooks
 
-add-folder lists each sheet of an `.xlsx` or `.xlsm` workbook as its own source, `<workbook>.<sheet>`, with the reason it is not imported yet: reading the cells comes in the next version, so for now save a sheet as CSV to import it. Before anything is read, the workbook is checked: a file protected by a password, a file still being saved, a file that would unpack to more than 1 GB (or one part to more than 200 MB), and XML an Excel file never contains are refused with one sentence each. Hidden sheets, chart sheets, macro sheets, pivot tables and empty sheets are listed with why they are left out. A sheet that holds one Excel Table stays the sheet; a sheet with several Tables has one source per Table (`Sheet/Table`). Excel's lock files (`~$book.xlsx`) are counted, not listed. Macros are never run, and links to other workbooks are never followed. `.xls`, `.xlsb` and `.ods` files are listed with how to save them as `.xlsx`. A folder with nothing to import makes `add-folder` exit with an error.
+Each sheet of an `.xlsx` or `.xlsm` workbook in an added folder is a table: `resink-catalog add-folder` makes one namespace, named after the workbook, with one table per sheet (`stock_list.stock`). A sheet with several Excel Tables has one table per Excel Table (member `Sheet/Table`); a sheet with one Excel Table stays the sheet, so pressing Format as Table does not change the data set. Hidden sheets, chart sheets, macro sheets, pivot tables and empty sheets are listed with why they are left out. Formulas are never computed: the import reads the results Excel saved. Macros are never run, and links to other workbooks are never followed.
+
+The cells are read as the same checks as a CSV file read them (title rows above the header, a Total row, subtotal rows between groups, dates written as text, number text, exact amounts), and what only a sheet knows is used first:
+
+- **Numbers** are Excel's own: 15 significant digits, so `=0.1+0.2` is 0.3. A format with 2 digits after the point makes whole numbers an amount (10 shown as `10.00` is `decimal(18,2)`). A value with more digits than shown is stored as it is, never as shown; with more than 4 (a price times a tax rate) the column is a double, so its sum agrees with Excel's.
+- **Dates** are dates, or timestamps when the format shows a time or a value has one; never decided by one month's values. A date column that later meets times becomes a timestamp with every value unchanged, in either order of import.
+- **Durations** (`[h]:mm`) keep the text as shown (`27:30`), with an added column `<name> (seconds)`.
+- **Percentages** are stored as fractions (5% is 0.05). **Codes** in a format of zeros (`00000`) keep their leading zeros, as text. Numbers of 16 or more digits are noted: Excel kept only 15 of them.
+- **Two currencies** in one column add a column `<name> (currency)`.
+- **Errors:** `#N/A` in a column of text or dates is left empty, with a note. Any other error, or `#N/A` among numbers, makes the sheet wait: leave them empty, or keep the codes as text.
+- **Merged cells:** a merged number stays in the first row, as Excel stores and adds it up once; a merged label (text or a date) fills its rows, in its own column only.
+- **Hidden rows and columns** are imported, with a note. A subtotal that adds up only the rows shown (Excel's SUBTOTAL over filtered rows) is still recognised.
+- A formula without a saved result (a file written by a program and never opened in Excel) stops its own sheet only: open the file in Excel or LibreOffice and save it.
+
+Before anything is read, the workbook is checked: a file protected by a password, a file still being saved, a file that would unpack to more than 1 GB (or one part to more than 200 MB), and XML an Excel file never contains are refused with one sentence each. A sheet whose cells do not match what the file says it holds is refused, never read in part. When Excel has the workbook open (its lock file `~$book.xlsx` is beside it), the last saved version is imported, with a note. A sheet that did not change is not written again. `.xls`, `.xlsb` and `.ods` files are listed with how to save them as `.xlsx`. `resink-catalog import book.xlsx` says to add its folder.
 
 ## Let your AI look at your data (MCP)
 

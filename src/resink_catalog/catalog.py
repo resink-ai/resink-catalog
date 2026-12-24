@@ -888,6 +888,10 @@ class Catalog:
     def _read_source(self, src, ask: bool = True, decisions: Decisions | None = None) -> tuple[pa.Table, list[str]]:
         if src["format"] == "sqlite":
             return read_table(Path(src["path"]), src["member"])
+        if src["format"] == "xlsx":
+            from .xlsx_read import read_sheet_notes
+
+            return read_sheet_notes(Path(src["path"]), src["member"], decisions or self._decisions(src, ask))
         return read_file_notes(Path(src["path"]), src["format"], decisions or self._decisions(src, ask))
 
     def _decisions(self, src, ask: bool = True) -> Decisions:
@@ -1142,8 +1146,8 @@ class Catalog:
             notes = [*notes, *time_notes]
             if self._exists(target):
                 data = _empty_as_table(data, self.iceberg.load_table(split_name(target)).schema().as_arrow())
-            if src["format"] == "sqlite":
-                # the file changed, but perhaps not this table: then there is nothing new to write
+            if src["format"] in ("sqlite", "xlsx"):
+                # the file changed, but perhaps not this table (or sheet): then there is nothing new to write
                 table_digest = _table_digest(data)
                 if src["table_digest"] == table_digest and self._exists(target):
                     return self._finish(src, "unchanged", rows=data.num_rows, digest=digest, status="imported")
@@ -2266,6 +2270,13 @@ class Catalog:
                     self._set_status(s["id"], "missing", "the table is no longer in the database file")
                     report["missing"].append(_label(s))
                     continue
+            if s["format"] == "xlsx":
+                if s["path"] not in inside:
+                    inside[s["path"]] = _sheet_names(path)
+                if inside[s["path"]] is not None and s["member"] not in inside[s["path"]]:
+                    self._set_status(s["id"], "missing", "the sheet is no longer in the workbook")
+                    report["missing"].append(_label(s))
+                    continue
             if file_hash(path) != s["content_hash"]:
                 self._set_status(s["id"], "changed")
                 report["changed"].append(_label(s))
@@ -2783,7 +2794,13 @@ def _digits(col) -> tuple[int, int]:
 def _exact_type(old: pa.DataType, new: pa.DataType, have, coming) -> pa.DataType | None:
     """The type that keeps every value of the table (`have`) and of the file (`coming`) exactly, when the table's
     type must change for the file: integers and decimals become a decimal with enough digits before and after the
-    point (at most 38 in all). None when no such type exists (text and numbers, times and dates)."""
+    point (at most 38 in all). A date column becomes a timestamp when times come (each date is exactly its midnight),
+    and dates go into a timestamp column as their midnight, so the order the files come in does not matter. None when
+    no such type exists (text and numbers, times of day and dates)."""
+    if _plain_timestamp(old) and pa.types.is_date(new):
+        return old
+    if pa.types.is_date(old) and _plain_timestamp(new):
+        return new
     numeric = (pa.types.is_integer, pa.types.is_decimal)
     if not any(k(old) for k in numeric) or not any(k(new) for k in numeric):
         return None
@@ -2800,6 +2817,10 @@ def _exact_type(old: pa.DataType, new: pa.DataType, have, coming) -> pa.DataType
     if pa.types.is_decimal(old) and scale == old.scale and precision <= old.precision:
         return old
     return pa.decimal128(precision, scale)
+
+
+def _plain_timestamp(t: pa.DataType) -> bool:
+    return pa.types.is_timestamp(t) and t.tz is None
 
 
 def _cast_exact(col, t: pa.DataType):
@@ -2966,6 +2987,16 @@ def _workbook_units(p: Path) -> list[_Unit]:
         return [_Unit(p, "", "xlsx", str(e))]
     units = [_Unit(p, member, "xlsx", skip) for member, skip in sheet_members(book)]
     return units or [_Unit(p, "", "xlsx", "the workbook has no sheets")]
+
+
+def _sheet_names(p: Path) -> set[str] | None:
+    """The members of a workbook now (None when it cannot be read: its hash then says it changed)."""
+    from .xlsx_scan import scan, sheet_members
+
+    try:
+        return {m for m, _ in sheet_members(scan(p))}
+    except ReadError:
+        return None
 
 
 def _view_reason(o) -> str:

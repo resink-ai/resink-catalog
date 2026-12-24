@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import zipfile
 from dataclasses import dataclass, field
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from xml.sax.saxutils import escape, quoteattr
 
@@ -28,18 +29,79 @@ def col(i: int) -> str:
     return s
 
 
+BUILTIN = {"General": 0, "0": 1, "0.00": 2, "#,##0": 3, "#,##0.00": 4, "0%": 9, "0.00%": 10, "mm-dd-yy": 14}
+BUILTIN |= {"h:mm": 20, "h:mm:ss": 21, "m/d/yy h:mm": 22, "[h]:mm:ss": 46, "@": 49}
+FORMATS = ["General"]  # the number format of each cell style, in order: every book has them all
+EPOCH = datetime(1899, 12, 30)
+
+
+def style(fmt: str) -> int:
+    """The style id of a number format (added the first time it is used)."""
+    if fmt not in FORMATS:
+        FORMATS.append(fmt)
+    return FORMATS.index(fmt)
+
+
+@dataclass
+class F:
+    """A value with a number format, like F(12.5, '"$"#,##0.00') or F(date(2026, 10, 31), "d mmm yyyy")."""
+
+    value: object
+    fmt: str
+
+
+class E(str):
+    """An error value, like E("#N/A")."""
+
+
+def serial(v) -> float:
+    """Excel's number for a date, a time of day or a duration (1900 date system)."""
+    if isinstance(v, timedelta):
+        return v / timedelta(days=1)
+    if isinstance(v, time):
+        return (v.hour * 3600 + v.minute * 60 + v.second + v.microsecond / 1e6) / 86400
+    if not isinstance(v, datetime):
+        v = datetime(v.year, v.month, v.day)
+    return (v - EPOCH) / timedelta(days=1)
+
+
 def cell(ref: str, v) -> str:
-    """One `<c>`: a number, an inline text, or (for a tuple) raw inner XML with a type, like ("str", "<f>..</f><v/>")."""
+    """One `<c>`: a number, an inline text, a boolean, an error (E), a value with a format (F), or (for a tuple)
+    raw inner XML with a type, like ("str", "<f>..</f><v/>")."""
+    s = ""
+    if isinstance(v, F):
+        s, v = f' s="{style(v.fmt)}"', v.value
     if v is None:
-        return ""
+        return f'<c r="{ref}"{s}/>' if s else ""
     if isinstance(v, tuple):
         t, inner = v
-        return f'<c r="{ref}"{f" t={quoteattr(t)}" if t else ""}>{inner}</c>'
+        return f'<c r="{ref}"{f" t={quoteattr(t)}" if t else ""}{s}>{inner}</c>'
+    if isinstance(v, E):
+        return f'<c r="{ref}" t="e"{s}><v>{escape(v)}</v></c>'
     if isinstance(v, bool):
-        return f'<c r="{ref}" t="b"><v>{int(v)}</v></c>'
+        return f'<c r="{ref}" t="b"{s}><v>{int(v)}</v></c>'
+    if isinstance(v, (date, time, timedelta)):
+        v = serial(v)
     if isinstance(v, (int, float)):
-        return f'<c r="{ref}"><v>{v!r}</v></c>'
-    return f'<c r="{ref}" t="inlineStr"><is><t>{escape(str(v))}</t></is></c>'
+        return f'<c r="{ref}"{s}><v>{v!r}</v></c>'
+    return f'<c r="{ref}" t="inlineStr"{s}><is><t>{escape(str(v))}</t></is></c>'
+
+
+def styles() -> str:
+    custom = {f: 164 + i for i, f in enumerate(f for f in FORMATS if f not in BUILTIN)}
+    ids = [BUILTIN.get(f, custom.get(f)) for f in FORMATS]
+    fmts = "".join(f"<numFmt numFmtId={quoteattr(str(n))} formatCode={quoteattr(f)}/>" for f, n in custom.items())
+    xfs = "".join(
+        f'<xf numFmtId="{n}" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>' for n in ids
+    )
+    return (
+        f'<styleSheet xmlns="{MAIN}"><numFmts count="{len(custom)}">{fmts}</numFmts>'
+        '<fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>'
+        '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/>'
+        '</fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+        f'<cellXfs count="{len(ids)}">{xfs}</cellXfs></styleSheet>'
+    )
 
 
 def rows(values: list[list], start: int = 1, hidden: set[int] = frozenset()) -> str:
@@ -80,7 +142,9 @@ class Book:
             "[Content_Types].xml": '<?xml version="1.0" encoding="UTF-8"?>'
             '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
             '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-            '<Default Extension="xml" ContentType="application/xml"/></Types>',
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>',
             "_rels/.rels": f'<Relationships xmlns="{PKG}"><Relationship Id="rId1" Type="{REL}/officeDocument" '
             'Target="xl/workbook.xml"/></Relationships>',
         }
@@ -112,7 +176,8 @@ class Book:
                 files[f"xl/{part.rsplit('/', 1)[0]}/_rels/sheet{i}.xml.rels"] = (
                     f'<Relationships xmlns="{PKG}">{"".join(srels)}</Relationships>'
                 )
-        k = len(self.sheets)
+        k = len(self.sheets) + 1
+        rels.append(f'<Relationship Id="rId{k}" Type="{REL}/styles" Target="styles.xml"/>')
         if self.strings is not None:
             k += 1
             rels.append(f'<Relationship Id="rId{k}" Type="{REL}/sharedStrings" Target="sharedStrings.xml"/>')
@@ -134,6 +199,17 @@ class Book:
             f'<workbook xmlns="{MAIN}" xmlns:r="{REL}">{pr}<sheets>{"".join(entries)}</sheets></workbook>'
         )
         files["xl/_rels/workbook.xml.rels"] = f'<Relationships xmlns="{PKG}">{"".join(rels)}</Relationships>'
+        files["xl/styles.xml"] = styles()
+        sml = "application/vnd.openxmlformats-officedocument.spreadsheetml"
+        kinds = {"worksheets/": "worksheet", "chartsheets/": "chartsheet", "sharedStrings": "sharedStrings"}
+        kinds |= {"styles": "styles", "tables/": "table"}
+        over = "".join(
+            f'<Override PartName="/{n}" ContentType="{sml}.{k}+xml"/>'
+            for n in files
+            for pre, k in kinds.items()
+            if n.startswith("xl/" + pre) and n.endswith(".xml")
+        )
+        files["[Content_Types].xml"] = files["[Content_Types].xml"].replace("</Types>", over + "</Types>")
         files.update(self.extra)
         return files
 

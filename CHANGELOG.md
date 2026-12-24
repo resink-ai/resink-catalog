@@ -16,6 +16,12 @@
 
 ### Added
 
-- **Excel workbooks are listed by sheet.** add-folder shows each sheet of an `.xlsx` or `.xlsm` file as a source with
-  the reason it is not imported yet (its cells are read in a later version), and refuses unsafe or incomplete files
-  with a plain sentence. `resink-catalog import book.xlsx` says to add its folder.
+- **Excel workbooks are imported, one table per sheet.** add-folder makes a namespace per `.xlsx` or `.xlsm`
+  workbook and a table per sheet (or per Excel Table on a sheet with several), with the CSV checks and what only a
+  sheet knows: Excel's 15-digit numbers, number formats, dates by their format, durations with an added
+  `(seconds)` column, codes with leading zeros, errors, merged cells, hidden rows. Unsafe or incomplete files are
+  refused with a plain sentence. `resink-catalog import book.xlsx` says to add its folder.
+- **Subtotal rows** between groups (`Subtotal East`, `Total for March`), in CSV files and sheets, are left out when
+  their numbers prove it, with a note; otherwise the file waits.
+- A date column whose new file has times becomes a timestamp, every value unchanged, in either order of import.
+- MCP `list_sources` and `describe_table` give each source's `member` (a sheet, or a SQLite table).

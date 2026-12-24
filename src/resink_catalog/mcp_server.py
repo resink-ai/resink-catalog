@@ -89,7 +89,7 @@ def build_server(get_catalog: Callable[[], Catalog]) -> MCPServer:
             cat = get_catalog()
             info = cat.table_info(table, notes_after, notes_limit=20)
             info["sources"] = [
-                {"path": s["path"], "status": s["status"], "mode": s["mode"], "rows": s["rows"]}
+                {"path": s["path"], "member": s["member"], "status": s["status"], "mode": s["mode"], "rows": s["rows"]}
                 for s in cat.sources()
                 if s["target_table"] == info["name"]
             ]
@@ -122,10 +122,23 @@ def build_server(get_catalog: Callable[[], Catalog]) -> MCPServer:
             str | None, Field(description="proposed, imported, changed, waiting, error or missing")
         ] = None,
     ) -> list[dict]:
-        """The files the catalog knows about: path, format, target table, status, error and row count. A file with
+        """The files the catalog knows about: path, member (a sheet of an Excel workbook, a table of a SQLite database,
+        or empty), format, target table, status, error and row count. A file with
         status `waiting` is not imported until the user answers its `question` (in the app, or with
         `resink-catalog answer`); tell the user, do not guess the answer."""
-        keep = ("id", "path", "format", "target_table", "mode", "status", "error", "rows", "last_import", "question")
+        keep = (
+            "id",
+            "path",
+            "member",
+            "format",
+            "target_table",
+            "mode",
+            "status",
+            "error",
+            "rows",
+            "last_import",
+            "question",
+        )
         return _guard(lambda: [{k: s[k] for k in keep} for s in get_catalog().sources(status)])
 
     @mcp.tool(annotations=READ_ONLY)

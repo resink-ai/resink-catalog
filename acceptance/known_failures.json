@@ -3,7 +3,6 @@
  "failures": {
   "stage1:sales_net": "flagged",
   "stage2:scan_new": "flagged",
-  "repro:type_change": "flagged",
-  "repro:xlsx": "not supported"
+  "repro:type_change": "flagged"
  }
 }

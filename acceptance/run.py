@@ -1113,7 +1113,42 @@ REPROS = {
 }
 
 
-def grade_repros(prod: Product, out: Path) -> None:
+def grade_xlsx(prod: Product, key: dict, shop_xlsx: Path) -> tuple[str, str, str]:
+    """The stock list workbook (the shop's own, byte for byte): its three sheets are tables, and the Stock sheet holds
+    the answer key's rows, quantities and stock value, codes with their leading zeros, without its title lines and
+    Total row. Returns (result, expected, got)."""
+    want = key["stock_list"]
+    expected = (
+        f"3 tables; {want['data_rows_excluding_total']} stock rows, on hand {want['on_hand_total']}, stock value "
+        f"{want['stock_value_total']}, codes {want['skus_with_leading_zero']}"
+    )
+    if (REPRO / "xlsx/stock_list.xlsx").read_bytes() != shop_xlsx.read_bytes():
+        return SILENT, expected, "repro/xlsx/stock_list.xlsx is no longer the shop's workbook: copy it again"
+    snap = prod.probe(
+        {
+            "totals": 'SELECT count(*), sum("On hand"), sum("Stock value") FROM stock_list.stock',
+            "zeros": 'SELECT "SKU" FROM stock_list.stock WHERE "SKU" LIKE \'0%\' ORDER BY 1',
+        },
+        dump=False,
+    )
+    tables = sorted(t for t in snap["tables"] if t.startswith("stock_list."))
+    q, z = snap["queries"]["totals"], snap["queries"]["zeros"]
+    if not (q["ok"] and z["ok"]):
+        return SILENT, expected, f"{tables}: {q.get('error') or z.get('error')}"
+    n, on_hand, value = q["rows"][0]
+    zeros = [r[0] for r in z["rows"]]
+    got = f"{len(tables)} tables; {n} stock rows, on hand {on_hand}, stock value {cents(value)}, codes {zeros}"
+    ok = (
+        tables == ["stock_list.deliveries", "stock_list.stock", "stock_list.suppliers"]
+        and n == want["data_rows_excluding_total"]
+        and on_hand == want["on_hand_total"]
+        and cents(value) == want["stock_value_total"]
+        and zeros == sorted(want["skus_with_leading_zero"])
+    )
+    return (CORRECT if ok else SILENT), expected, got
+
+
+def grade_repros(prod: Product, out: Path, key: dict, shop_xlsx: Path) -> None:
     folder = out / "repro-run"
     if folder.exists():
         shutil.rmtree(folder)
@@ -1137,15 +1172,11 @@ def grade_repros(prod: Product, out: Path) -> None:
         srcs = [by_path.get(f) for f in files]
         where = ", ".join(f"repro/{f}" for f in files)
         if name == "xlsx":
-            s = srcs[0]
-            told = s and s["status"] == "skipped" and s.get("error")
             record(
                 f"repro:{name}",
                 "repro",
                 "Excel stock list (several sheets)",
-                UNSUPPORTED if told else SILENT,
-                "imported, or skipped with a reason",
-                f"{s['status']}: {s.get('error')}" if s else "not listed",
+                *grade_xlsx(prod, key, shop_xlsx),
                 repro=where,
             )
             continue
@@ -1414,7 +1445,7 @@ def run_once(product: Path, wheel: Path, rev: str, out: Path, deps: str) -> dict
     )
     grade_business("stage2", snap2, exports, key)
 
-    grade_repros(Product(bindir, out / "repro-home"), out)
+    grade_repros(Product(bindir, out / "repro-home"), out, key, gen / "stage1/exports/stock/stock_list.xlsx")
     seconds = round(time.monotonic() - t0, 1)
     meta = {
         "when": datetime.now().strftime("%Y-%m-%d %H:%M"),

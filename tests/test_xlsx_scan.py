@@ -14,7 +14,7 @@ from resink_catalog import xlsx_scan
 from resink_catalog.catalog import ImportErrorForUser
 from resink_catalog.cli import main
 from resink_catalog.readers import ReadError, detect_format, skip_reason
-from resink_catalog.xlsx_scan import NOT_YET, scan, sheet_members
+from resink_catalog.xlsx_scan import scan, sheet_members
 
 
 def members(path: Path) -> dict[str, str | None]:
@@ -34,7 +34,7 @@ def test_sheets_their_kind_and_state_and_why_some_are_not_sources(tmp_path):
     )
     m = members(book.write(tmp_path / "b.xlsx"))
     assert list(m) == ["Sales", "Old", "Secret", "Chart", "Macro", "Pivot", "Empty"]
-    assert m["Sales"] == NOT_YET
+    assert m["Sales"] is None
     assert "hidden in Excel" in m["Old"] and "Unhide" in m["Old"] and "hidden in Excel" in m["Secret"]
     assert m["Chart"].startswith("a chart sheet")
     assert m["Macro"].startswith("a macrosheet")
@@ -70,7 +70,7 @@ def test_a_formula_returning_empty_text_has_a_saved_result_and_one_without_stops
     fine, unsaved = scan(path).sheets
     assert fine.no_result == [] and (fine.rows, fine.cells) == (3, 5)
     assert unsaved.no_result == ["B2"]
-    assert members(path)["Fine"] == NOT_YET  # the workbook is not refused
+    assert members(path)["Fine"] is None  # the workbook is not refused
 
 
 def test_merged_cells_hidden_rows_and_columns_and_the_1904_date_system(tmp_path):
@@ -92,7 +92,7 @@ def test_one_excel_table_alone_keeps_the_sheet_as_the_source(tmp_path):
     table = Book().sheet("Stock", rows(data), tables=[("StockTable", "A3:B5")])
     assert list(members(plain.write(tmp_path / "plain.xlsx"))) == ["Stock"]
     # the same sheet after Format as Table: the same source, so the data set keeps its identity
-    assert members(table.write(tmp_path / "table.xlsx")) == {"Stock": NOT_YET}
+    assert members(table.write(tmp_path / "table.xlsx")) == {"Stock": None}
     (s,) = scan(tmp_path / "table.xlsx").sheets
     assert [t.name for t in s.tables] == ["StockTable"] and s.outside_tables == 0  # a title line is not substance
 
@@ -101,10 +101,10 @@ def test_several_excel_tables_on_a_sheet_are_one_source_each_and_cells_outside_w
     data = [["sku", "qty", None, "city", "n"], ["A1", 3, None, "Oslo", 1], ["B2", 4, None, "Rome", 2]]
     tables = [("Stock", "A1:B3"), ("Cities", "D1:E3")]
     alone = Book().sheet("S", rows(data), tables=tables)
-    assert members(alone.write(tmp_path / "a.xlsx")) == {"S/Stock": NOT_YET, "S/Cities": NOT_YET}
+    assert members(alone.write(tmp_path / "a.xlsx")) == {"S/Stock": None, "S/Cities": None}
     extra = Book().sheet("S", rows([*data, [], ["note", "checked"]]), tables=tables)
     m = members(extra.write(tmp_path / "b.xlsx"))
-    assert m["S/Stock"] == m["S/Cities"] == NOT_YET
+    assert m["S/Stock"] == m["S/Cities"] is None
     assert m["S"].startswith("2 filled cells outside its Excel Tables")
 
 
@@ -188,7 +188,7 @@ def test_suffixes_lock_files_and_the_old_formats():
     assert "OpenDocument" in skip_reason(Path("a.ods"))
 
 
-def test_add_folder_lists_each_sheet_with_its_reason_and_ignores_lock_files(tmp_path, catalog):
+def test_add_folder_proposes_each_sheet_says_why_some_are_left_out_and_ignores_lock_files(tmp_path, catalog):
     root = tmp_path / "data"
     Book().sheet("Sales", rows([["a"], [1]])).sheet("Old", rows([["a"], [1]]), state="hidden").write(
         root / "Shop Book.xlsx"
@@ -198,12 +198,12 @@ def test_add_folder_lists_each_sheet_with_its_reason_and_ignores_lock_files(tmp_
     report = catalog.add_folder_report(root)
     by = {(Path(s["path"]).name, s["member"]): s for s in report["sources"]}
     assert set(by) == {("Shop Book.xlsx", "Sales"), ("Shop Book.xlsx", "Old"), ("plain.csv", "")}
-    assert by[("Shop Book.xlsx", "Sales")]["status"] == "skipped"
-    assert by[("Shop Book.xlsx", "Sales")]["error"] == NOT_YET
+    assert by[("Shop Book.xlsx", "Sales")]["status"] == "proposed"
+    assert by[("Shop Book.xlsx", "Old")]["status"] == "skipped"
     assert by[("Shop Book.xlsx", "Sales")]["target_table"] == "shop_book.sales"
     assert "hidden in Excel" in by[("Shop Book.xlsx", "Old")]["error"]
     assert report["ignored"] == {"(Excel lock files: the workbook is open in Excel)": 1}
-    assert [r.table for r in catalog.import_folder(root)] == ["data.plain"]
+    assert sorted(r.table for r in catalog.import_folder(root)) == ["data.plain", "shop_book.sales"]
 
 
 def test_a_broken_workbook_in_a_folder_is_one_skipped_source_with_the_reason(tmp_path, catalog):

@@ -75,6 +75,15 @@ def column_index(letters: str) -> int:
     return n
 
 
+def column_letters(n: int) -> str:
+    """Column letters of a column number from 1 (28 is AB)."""
+    out = ""
+    while n > 0:
+        n, r = divmod(n - 1, 26)
+        out = chr(65 + r) + out
+    return out
+
+
 def cell_at(ref: str) -> tuple[int, int] | None:
     """(row, column) of a cell reference like `B7`, both from 1."""
     m = REF.match(ref.strip())
@@ -362,10 +371,6 @@ def _scan_sheet(r: _Reader, s: SheetScan, empty_strings: set[int]) -> None:
     )
 
 
-# Until the cells are read (the next step of Excel import), a sheet that could be imported says so plainly.
-NOT_YET = "reading Excel sheets is not in this version yet: save the sheet as CSV (File > Save As) to import it"
-
-
 def sheet_members(book: WorkbookScan) -> list[tuple[str, str | None]]:
     """(member, why it is not imported, or None) for each source of a workbook. A member is a sheet's name, or
     `Sheet/Table` for each Excel Table of a sheet with several (Excel allows no `/` in a sheet name)."""
@@ -388,9 +393,9 @@ def sheet_members(book: WorkbookScan) -> list[tuple[str, str | None]]:
         elif s.cells == 0:
             out.append((s.name, "the sheet is empty"))
         elif len(s.tables) == 1 and s.outside_tables == 0:
-            out.append((s.name, NOT_YET))  # one Excel Table and nothing else of substance: the sheet is the source
+            out.append((s.name, None))  # one Excel Table and nothing else of substance: the sheet is the source
         elif s.tables:
-            out.extend((f"{s.name}/{t.name}", NOT_YET) for t in s.tables)
+            out.extend((f"{s.name}/{t.name}", None) for t in s.tables)
             if s.outside_tables:
                 out.append(
                     (
@@ -400,5 +405,5 @@ def sheet_members(book: WorkbookScan) -> list[tuple[str, str | None]]:
                     )
                 )
         else:
-            out.append((s.name, NOT_YET))
+            out.append((s.name, None))
     return out
