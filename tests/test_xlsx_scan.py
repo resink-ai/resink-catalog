@@ -253,5 +253,5 @@ def test_a_sheet_whose_part_is_missing_is_not_called_empty(tmp_path):
         for name, body in parts.items():
             z.writestr(name, body)
     m = members(f)
-    assert m["A"] == NOT_YET
+    assert m["A"] is None
     assert m["B"].startswith("listed in the workbook, but its cells are not in the file (the file is damaged)")
