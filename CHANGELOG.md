@@ -13,6 +13,9 @@
   after the point, such as a sum of whole numbers (`decimal(38,0)`), comes as a number. Use `types` to tell an amount
   from text.
 - A file preview's inferred type can be `decimal(P,S)`.
+- **An import result names its sheet or table.** Each result of `POST /api/v1/sources/import` (and of the CLI's
+  `--json`) has `member`: the sheet of a workbook, the table of a SQLite file, `""` for a CSV or Parquet file. A
+  workbook given as `file` gives one result per sheet; one CSV or Parquet file still gives a list of one.
 
 ### Added
 
@@ -20,7 +23,12 @@
   workbook and a table per sheet (or per Excel Table on a sheet with several), with the CSV checks and what only a
   sheet knows: Excel's 15-digit numbers, number formats, dates by their format, durations with an added
   `(seconds)` column, codes with leading zeros, errors, merged cells, hidden rows. Unsafe or incomplete files are
-  refused with a plain sentence. `resink-catalog import book.xlsx` says to add its folder.
+  refused with a plain sentence.
+- **One workbook on its own.** `resink-catalog import book.xlsx`, and choosing or dropping a workbook in the app,
+  import all of its sheets as adding a folder with only that file would: the same names, the sheets left aside with
+  why, the same questions. Its neighbours are not taken in, but the next month of an export already imported goes
+  into the export's table. A file imported alone whose folder is added later is listed and imported once, under the
+  folder.
 - **Excel sheets of an export.** Sheets named by their period (`Aug 2026`, `Sep 2026`, or the month alone: `Aug`,
   `Okt`, `8月`; also `Q3`, `Week 32`) with the same columns are one table, each sheet appended as a file of an export
   is (`_source_file` is `book.xlsx#Aug 2026`). Month names are known in seven languages; a month without its year

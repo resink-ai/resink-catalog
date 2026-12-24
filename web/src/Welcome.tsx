@@ -52,7 +52,7 @@ export function Welcome({ go }: { go: (to: string) => void }) {
   return (
     <section className="welcome card" aria-labelledby="welcome-title">
       <h2 id="welcome-title">Add your files</h2>
-      <p>Bring in a folder of CSV, Parquet or SQLite files, or a single file. Your files stay on this computer; the app reads them and never changes them.</p>
+      <p>Bring in a folder of CSV, Parquet, SQLite or Excel files, or a single file. Your files stay on this computer; the app reads them and never changes them.</p>
       {!waitingForImport && results.length === 0 && (
         <PathChooser onPath={(p, kind) => add([p], kind)} busy={busy} label="Folder or file on this computer" placeholder="Paste the place of a folder or a file" submit="Add your files" primary />
       )}

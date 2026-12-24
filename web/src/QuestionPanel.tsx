@@ -1,27 +1,30 @@
 import { useEffect, useState } from "react";
 import { api, type ImportResult, type Question, type Source } from "./api";
 import { Badge, ErrorNote } from "./components";
-import { fileName, plural } from "./format";
+import { bookLines, fileName, plural, resultName } from "./format";
 import { dataChanged } from "./Health";
 import { splitName } from "./TablesView";
 
 /** Where a waiting file's question is answered. */
 export const questionLink = (id: number) => `/data/question/${id}`;
 
-const OUTCOME: Record<string, string> = { created: "imported as a new data set", updated: "imported", unchanged: "already up to date", waiting: "waits for your answer", error: "could not be imported" };
+const OUTCOME: Record<string, string> = { created: "imported as a new data set", updated: "imported", unchanged: "already up to date", waiting: "waits for your answer", error: "could not be imported", skipped: "left aside" };
 
 /** What the answer did: each file it imported, its rows, and what the engine says it left out or changed. */
 export function AnswerResults({ results, go }: { results: ImportResult[]; go: (to: string) => void }) {
   return (
     <section aria-label="What happened" className="card">
       <h3>What happened</h3>
+      {bookLines(results).map((line) => (
+        <p key={line}>{line}</p>
+      ))}
       <ul className="results">
-        {results.map((r) => (
-          <li key={`${r.source_id}-${r.table}`}>
-            <Badge tone={r.outcome === "error" ? "bad" : r.outcome === "waiting" ? "warn" : "ok"}>{fileName(r.path)}</Badge>{" "}
+        {results.map((r, i) => (
+          <li key={`${r.source_id}-${r.member ?? ""}-${r.table}-${i}`}>
+            <Badge tone={r.outcome === "error" ? "bad" : r.outcome === "waiting" ? "warn" : r.outcome === "skipped" ? "plain" : "ok"}>{resultName(r)}</Badge>{" "}
             {OUTCOME[r.outcome] ?? r.outcome}
-            {r.rows !== null && r.outcome !== "error" && r.outcome !== "waiting" ? `: ${plural(r.rows, "row")}` : ""}
-            {r.table && r.outcome !== "error" && r.outcome !== "waiting" && (
+            {r.rows !== null && r.outcome !== "error" && r.outcome !== "waiting" && r.outcome !== "skipped" ? `: ${plural(r.rows, "row")}` : ""}
+            {r.table && r.outcome !== "error" && r.outcome !== "waiting" && r.outcome !== "skipped" && (
               <>
                 {" "}
                 into{" "}

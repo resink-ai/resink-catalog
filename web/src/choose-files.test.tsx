@@ -112,3 +112,29 @@ test("Data > Folders: choose a folder in the desktop app, or drop one on it", as
   });
   expect(await screen.findByRole("region", { name: "/d/more" })).toBeInTheDocument();
 });
+
+const sheet = (member: string, table: string, outcome: string, rows: number | null, error: string | null = null) => ({ source_id: 20 + member.length, path: "/d/orders.xlsx", member, table, outcome, rows, error });
+
+test("one workbook dropped on Welcome: each sheet, and a line that says how many are in, wait and are left aside", async () => {
+  fakeDesktop();
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (String(url).endsWith("/roots")) return { ok: false, status: 400, statusText: "Bad", json: async () => ({ detail: "not a folder: /d/orders.xlsx" }) };
+    if (String(url).endsWith("/sources/import"))
+      return {
+        ok: true, status: 200, statusText: "OK", headers: new Headers(),
+        json: async () => [sheet("Orders", "orders.orders", "created", 3), sheet("Items", "orders.items", "created", 2), sheet("Refunds", "orders.refunds", "waiting", null, "an Excel error"), sheet("Old", "orders.old", "skipped", null, "the sheet is hidden in Excel")],
+      };
+    return { ok: true, status: 200, statusText: "OK", headers: new Headers(), json: async () => (String(url).endsWith("/overview") ? empty : []) };
+  }));
+  render(<Home go={() => {}} />);
+  await screen.findByRole("button", { name: "Choose a folder" });
+  act(() => {
+    window.dispatchEvent(new CustomEvent(DROPPED, { detail: ["/d/orders.xlsx"] }));
+  });
+  const done = await screen.findByRole("region", { name: "What happened" });
+  expect(done).toHaveTextContent("orders.xlsx: 2 sheets imported, 1 sheet waits for your answer, 1 sheet left aside");
+  expect(done).toHaveTextContent("orders.xlsx (Orders) imported as a new data set: 3 rows into orders");
+  expect(done).toHaveTextContent("orders.xlsx (Old) left aside");
+  expect(done).toHaveTextContent("the sheet is hidden in Excel");
+  expect(screen.getByRole("link", { name: "Answer its question" })).toBeInTheDocument();
+});

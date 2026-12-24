@@ -184,6 +184,7 @@ export type ImportResult = {
   error: string | null;
   notes?: string[]; // what was changed to make the file importable
   question?: Question | null; // outcome "waiting"
+  member?: string; // the sheet of a workbook or the table of a SQLite file; "" for a CSV or Parquet file
 };
 /** `types` names each column's type (`long`, `double`, `decimal(18,2)`, `string`, ...). An exact amount (a decimal)
  * comes as text, such as "19.99", so it stays exact; its type says it is a number. */
