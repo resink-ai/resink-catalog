@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 from typing import Any
 
 import duckdb
@@ -174,9 +175,17 @@ _cancelled: set[str] = set()
 _registry = threading.Lock()
 
 
+REINTERRUPT_SECONDS = 0.05
+REINTERRUPT_FOR = 30.0
+
+
 def cancel_query(query_id: str) -> bool:
     """Stop a running query (DuckDB interrupts it); a query that has not started yet is refused when it does.
-    Returns whether there was something to stop."""
+    Returns whether there was something to stop.
+
+    DuckDB forgets an interrupt that arrives while no statement runs. A cancel that lands just before the query's
+    statement starts would then be lost, and the person who pressed Cancel would wait for the whole query. So the
+    interrupt is repeated until the query has ended (it unregisters itself), for at most 30 seconds."""
     with _registry:
         con = _running.get(query_id)
         _cancelled.add(query_id)
@@ -185,11 +194,26 @@ def cancel_query(query_id: str) -> bool:
             _cancelled.add(query_id)
     if con is None:
         return False
+    _interrupt(con)
+
+    def again() -> None:
+        deadline = time.monotonic() + REINTERRUPT_FOR
+        while time.monotonic() < deadline:
+            time.sleep(REINTERRUPT_SECONDS)
+            with _registry:
+                if _running.get(query_id) is not con:
+                    return  # the query has ended
+            _interrupt(con)
+
+    threading.Thread(target=again, daemon=True, name=f"cancel-{query_id}").start()
+    return True
+
+
+def _interrupt(con: duckdb.DuckDBPyConnection) -> None:
     try:
         con.interrupt()
     except duckdb.Error:
         pass
-    return True
 
 
 def query_arrow(
@@ -266,6 +290,10 @@ def query_arrow(
             raise QueryError("query cancelled") from e
         except duckdb.Error as e:
             raise QueryError(_explain(catalog, str(e).splitlines()[0], namespace)) from e
+    except QueryError as e:
+        if query_id and query_id in _cancelled:  # an interrupt that hit a preparing step reads as a parse error
+            raise QueryError("query cancelled") from e
+        raise
     finally:
         if query_id:
             with _registry:
