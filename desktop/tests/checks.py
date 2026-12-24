@@ -106,6 +106,16 @@ def log_since(t_ms: float, pattern: str) -> tuple[int, str] | None:
     return None
 
 
+def logs_since(t_ms: float, pattern: str) -> list[str]:
+    """Every desktop.log line at or after t_ms matching pattern (for evidence)."""
+    out = []
+    for line in desktop_log():
+        m = re.match(r"(\d+) \+\d+ms (.*)", line)
+        if m and int(m.group(1)) >= t_ms - 5 and re.search(pattern, m.group(2)):
+            out.append(m.group(2))
+    return out
+
+
 def wait_log(t_ms: float, pattern: str, timeout: float = 120) -> tuple[int, str] | None:
     end = time.time() + timeout
     while time.time() < end:
@@ -910,6 +920,199 @@ def check_restart_webdriver():
         kill_all()
 
 
+def check_outside_webdriver():
+    """Linux only (WebDriver): everything that leaves the app. Outside http(s) links, target=_blank links and the
+    cloud sign-in open in the system browser (here a stand-in that writes down each URL), never in our window and
+    never in a second webview; other schemes (file:) are refused; Download CSV saves to ~/Downloads; the page can
+    write to the clipboard."""
+    from selenium import webdriver
+    from selenium.webdriver.common.by import By
+    from selenium.webdriver.common.options import ArgOptions
+    from selenium.webdriver.support import expected_conditions as EC
+    from selenium.webdriver.support.ui import WebDriverWait
+
+    home = fresh_home("outside")
+    opened = Path(ARGS.scratch) / "browser-opened.txt"
+    opened.unlink(missing_ok=True)
+    fake = Path(ARGS.scratch) / "fake-browser.sh"
+    fake.write_text(f'#!/bin/sh\nprintf "%s\\n" "$1" >> "{opened}"\n')
+    fake.chmod(0o755)
+    downloads = Path.home() / "Downloads"
+    shutil.rmtree(downloads, ignore_errors=True)
+    # WebKitGTK saves a download itself, into the XDG Downloads folder; a desktop login defines it (xdg-user-dirs),
+    # a bare container does not, and then WebKit tries "/". Define it as a desktop session would.
+    user_dirs = Path.home() / ".config" / "user-dirs.dirs"
+    if IS_LINUX and "XDG_DOWNLOAD_DIR" not in (user_dirs.read_text() if user_dirs.exists() else ""):
+        user_dirs.parent.mkdir(parents=True, exist_ok=True)
+        with open(user_dirs, "a") as f:
+            f.write('XDG_DOWNLOAD_DIR="$HOME/Downloads"\n')
+    env = dict(os.environ, RESINK_CATALOG_HOME=str(home), BROWSER=str(fake))
+    drv = subprocess.Popen(
+        [ARGS.tauri_driver, "--port", "4444"],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=open(Path(ARGS.scratch) / "tauri-driver-outside.log", "w"),
+    )
+    time.sleep(1.5)
+    opts = ArgOptions()
+    opts.set_capability("browserName", "wry")
+    opts.set_capability("tauri:options", {"application": ARGS.app_cmd[0]})
+    d = None
+
+    def browser_got(part, timeout=10.0):
+        end = time.time() + timeout
+        while True:
+            if opened.exists() and part in opened.read_text():
+                return True
+            if time.time() >= end:
+                return False
+            time.sleep(0.2)
+
+    leaving = r"opened in the system browser|could not open|new window|navigation refused|download"
+
+    def ui_window():
+        for h in d.window_handles:
+            d.switch_to.window(h)
+            if d.current_url.startswith("http://127.0.0.1:"):
+                return True
+        return False
+
+    def add_link(id_, href, target=None):
+        d.execute_script(
+            "const a = document.createElement('a'); a.id = arguments[0]; a.href = arguments[1];"
+            "if (arguments[2]) a.target = arguments[2]; a.textContent = 'test link ' + arguments[0];"
+            "a.style = 'position:fixed;top:4px;left:4px;z-index:99999;background:#ff0;padding:6px';"
+            "document.body.appendChild(a);",
+            id_,
+            href,
+            target,
+        )
+        return d.find_element(By.ID, id_)
+
+    results = []
+
+    def item(what, ok, evidence):
+        results.append(ok)
+        record(f"leaving the app: {what}", ok, evidence)
+
+    try:
+        t0 = time.time() * 1000
+        d = webdriver.Remote(command_executor="http://127.0.0.1:4444", options=opts)
+        WebDriverWait(d, 90, ignored_exceptions=(Exception,)).until(lambda _: ui_window())
+        w = WebDriverWait(d, 60)
+        w.until(
+            EC.visibility_of_element_located(
+                (By.XPATH, "//h1[normalize-space()='Home'] | //h2[normalize-space()='Home']")
+            )
+        )
+        pt = log_since(t0, r"engine listening on port (\d+)")
+        port = int(re.search(r"port (\d+)", pt[1]).group(1))
+        base = f"http://127.0.0.1:{port}"
+        handles = len(d.window_handles)
+
+        add_link("rc-out", "https://example.com/outside-link-test").click()
+        time.sleep(1)
+        item(
+            "an outside https link opens in the system browser",
+            browser_got("example.com/outside-link-test") and d.current_url.startswith(base),
+            f"browser got it {browser_got('outside-link-test', 0)}; our window still on the engine "
+            f"{d.current_url.startswith(base)}",
+        )
+        add_link("rc-blank", "http://example.org/new-tab-test", "_blank").click()
+        time.sleep(1)
+        item(
+            "a target=_blank link opens in the system browser, no second window",
+            browser_got("example.org/new-tab-test") and len(d.window_handles) == handles,
+            f"browser got it {browser_got('new-tab-test', 0)}; windows {handles} -> {len(d.window_handles)}",
+        )
+        t1 = time.time() * 1000
+        add_link("rc-file", "file:///etc/hostname").click()
+        time.sleep(1)
+        # WebKit itself already refuses an http page's file: link before asking the shell; either way it must
+        # neither load in our window nor reach the system browser
+        refused = log_since(t1, r"navigation refused: file:")
+        item(
+            "a file: link is refused (only http and https leave the app)",
+            d.current_url.startswith(base) and "/etc/hostname" not in (opened.read_text() if opened.exists() else ""),
+            f"window still on the engine {d.current_url.startswith(base)}; not in the browser; refused by "
+            f"{'the shell (logged)' if refused else 'the webview before it reached the shell'}",
+        )
+
+        # the cloud sign-in for push: a table, its Push tab, Sign in
+        tok = (home / "token").read_text().strip()
+        data = str(Path(ARGS.fixtures) / "data")
+        api(port, tok, "/api/v1/roots", {"path": data})
+        api(port, tok, "/api/v1/sources/import", {"root": data})
+        t3 = time.time() * 1000
+        d.get(f"{base}/tables/data.orders")
+        w.until(EC.element_to_be_clickable((By.XPATH, "//button[@role='tab'][normalize-space()='Push']"))).click()
+        w.until(EC.element_to_be_clickable((By.XPATH, "//button[normalize-space()='Sign in']"))).click()
+        got = browser_got("/v1/device/authorize", 15)
+        w.until(EC.element_to_be_clickable((By.XPATH, "//a[normalize-space()='Open the sign-in page again']"))).click()
+        time.sleep(1)
+        n = opened.read_text().count("/v1/device/authorize") if opened.exists() else 0
+        item(
+            "Sign in (push) and 'Open the sign-in page again' open the sign-in page in the system browser",
+            got and n >= 2 and len(d.window_handles) == handles and d.current_url.startswith(base),
+            f"after Sign in the browser got it {got}; sign-in pages opened in the browser: {n}; windows "
+            f"{len(d.window_handles)}; our window still on the engine {d.current_url.startswith(base)}; "
+            f"log {logs_since(t3, leaving)}",
+        )
+
+        # Download CSV from the SQL screen
+        t2 = time.time() * 1000
+        d.get(f"{base}/sql?table=data.orders")
+        w.until(EC.element_to_be_clickable((By.XPATH, "//button[normalize-space()='Download CSV']"))).click()
+        hit = wait_log(t2, r"download finished: .*", 30)
+        time.sleep(1)
+        w.until(EC.element_to_be_clickable((By.XPATH, "//button[normalize-space()='Download CSV']"))).click()
+        end = time.time() + 30
+        while len(logs_since(t2, r"download finished: ")) < 2 and time.time() < end:
+            time.sleep(0.2)
+        finished = logs_since(t2, r"download finished: ")
+        again = finished[1] if len(finished) > 1 else None
+        files = sorted(downloads.glob("*")) if downloads.exists() else []
+        head = files[0].read_text(errors="replace").splitlines()[0] if files else ""
+        item(
+            "Download CSV saves the result to the Downloads folder, a second time beside the first",
+            bool(hit) and "saved" in hit[1] and "order_id" in head and bool(again) and len(files) == 2,
+            f"{hit and hit[1]!r}, then {again!r}; files {[f.name for f in files]}; "
+            f"first line {head[:60]!r}; "
+            f"log {logs_since(t2, leaving)}",
+        )
+
+        # the clipboard, from a click (a user gesture), as a Copy button would do it
+        d.execute_script(
+            "const b = document.createElement('button'); b.id = 'rc-copy'; b.textContent = 'copy test';"
+            "b.style = 'position:fixed;top:40px;left:4px;z-index:99999';"
+            "b.onclick = () => navigator.clipboard.writeText('rc-clipboard-test')"
+            "  .then(() => b.dataset.r = 'ok', (e) => b.dataset.r = 'error: ' + e);"
+            "document.body.appendChild(b);"
+        )
+        b = d.find_element(By.ID, "rc-copy")
+        b.click()
+        WebDriverWait(d, 10).until(lambda _: b.get_attribute("data-r"))
+        r = b.get_attribute("data-r")
+        clip = subprocess.run(["xclip", "-selection", "clipboard", "-o"], capture_output=True, text=True, timeout=10)
+        item(
+            "the page can copy to the clipboard",
+            r == "ok" and clip.stdout == "rc-clipboard-test",
+            f"writeText: {r}; the system clipboard has {clip.stdout[:40]!r}",
+        )
+    except Exception as e:
+        record("leaving the app", False, f"FAILED: {type(e).__name__}: {str(e)[:400]}")
+    finally:
+        if d:
+            try:
+                d.quit()
+            except Exception:
+                pass
+        drv.terminate()
+        drv.wait(timeout=10)
+        time.sleep(2)
+        kill_all()
+
+
 def check_ui_screens_plain():
     """macOS and Windows: no WebDriver for the system webview there (WKWebView has none; Edge WebView2 needs
     msedgedriver). Import through the engine's API while the app is open, then a screenshot of the window."""
@@ -1382,6 +1585,7 @@ def main():
         "engine": check_engine_alone,
         "parent": check_exit_with_parent,
         "ui": check_ui_webdriver if (IS_LINUX and ARGS.tauri_driver) else check_ui_screens_plain,
+        "outside": check_outside_webdriver if (IS_LINUX and ARGS.tauri_driver) else (lambda: None),
         "restart": check_restart_webdriver if (IS_LINUX and ARGS.tauri_driver) else (lambda: None),
         "mcp": check_mcp,
         "times": check_start_times,

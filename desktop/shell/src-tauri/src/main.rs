@@ -368,17 +368,109 @@ fn start_engine(app: &AppHandle, generation: u64) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Where a navigation in our windows may go. Our own start page, about:blank (WebView2 loads it on its own), the
+/// engine's pages, and the engine's blob: URLs (a CSV download) stay inside. An outside http or https address (a
+/// link the user clicked, the cloud sign-in page) opens in the system browser instead, never in our window.
+/// Everything else (file:, javascript:, other schemes) is refused.
 fn allowed_navigation(app: &AppHandle, url: &Url) -> bool {
-    let port = app.state::<State>().port.load(Ordering::SeqCst);
-    // our start page (tauri://localhost, or http://tauri.localhost on Windows), and about:blank, which WebView2
-    // loads on its own
-    let own = url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost") || url.as_str() == "about:blank";
-    let engine =
-        url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && port != 0 && url.port() == Some(port);
-    if !(own || engine) {
-        log(&format!("navigation refused: {}://{}", url.scheme(), url.host_str().unwrap_or("")));
+    match classify(url, app.state::<State>().port.load(Ordering::SeqCst)) {
+        Target::Inside => true,
+        Target::Browser => {
+            open_in_browser(url);
+            false
+        }
+        Target::Refused => {
+            log(&format!("navigation refused: {}:", url.scheme()));
+            false
+        }
     }
-    own || engine
+}
+
+#[derive(Debug, PartialEq)]
+enum Target {
+    Inside,
+    Browser,
+    Refused,
+}
+
+fn classify(url: &Url, port: u16) -> Target {
+    let engine_origin = |u: &Url| {
+        u.scheme() == "http" && u.host_str() == Some("127.0.0.1") && port != 0 && u.port() == Some(port)
+    };
+    let own = url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost") || url.as_str() == "about:blank";
+    if own || engine_origin(url) {
+        return Target::Inside;
+    }
+    if url.scheme() == "blob" {
+        // blob:http://127.0.0.1:<port>/<uuid>, made by the engine's page
+        return match Url::parse(url.path()) {
+            Ok(inner) if engine_origin(&inner) => Target::Inside,
+            _ => Target::Refused,
+        };
+    }
+    let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    if matches!(url.scheme(), "http" | "https") && url.host_str().is_some() && !loopback {
+        return Target::Browser;
+    }
+    Target::Refused
+}
+
+fn open_in_browser(url: &Url) {
+    // the host only: a sign-in URL carries a one-time state and challenge, which stay out of the log
+    log(&format!("opened in the system browser: {}://{}", url.scheme(), url.host_str().unwrap_or("")));
+    if let Err(e) = tauri_plugin_opener::open_url(url.as_str(), None::<&str>) {
+        log(&format!("could not open the system browser: {e}"));
+    }
+}
+
+/// window.open() and target="_blank" links: never a second webview. Outside addresses go to the system browser.
+fn new_window(app: &AppHandle, url: &Url) {
+    match classify(url, app.state::<State>().port.load(Ordering::SeqCst)) {
+        Target::Browser => open_in_browser(url),
+        Target::Inside => log("new window refused: an own page asked for a second window"),
+        Target::Refused => log(&format!("new window refused: {}:", url.scheme())),
+    }
+}
+
+/// A download (Download CSV): saved to the Downloads folder under its own name, never over an existing file, then
+/// shown in the file manager.
+fn download_destination(dir: &Path, suggested: &Path) -> PathBuf {
+    let name = suggested.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = if name.is_empty() { "download".to_string() } else { name };
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (name.clone(), String::new()),
+    };
+    let mut p = dir.join(&name);
+    let mut i = 1;
+    while p.exists() {
+        p = dir.join(format!("{stem} ({i}){ext}"));
+        i += 1;
+    }
+    p
+}
+
+/// WebKitGTK's GTK 3 API (webkit2gtk-4.1, the one Tauri uses) takes and gives the download destination as a file://
+/// URI, not a path. WebKitGTK 2.50 does not even ask (no decide-destination, so no Requested event): it saves into
+/// the XDG Downloads folder itself (created on download-started if missing), never over an existing file
+/// ("name (1).csv"), and Finished then carries a URI.
+fn for_the_webview(p: PathBuf) -> PathBuf {
+    if cfg!(target_os = "linux") {
+        if let Ok(u) = Url::from_file_path(&p) {
+            return PathBuf::from(u.as_str());
+        }
+    }
+    p
+}
+
+fn from_the_webview(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if s.starts_with("file://") {
+        if let Some(path) = Url::parse(&s).ok().and_then(|u| u.to_file_path().ok()) {
+            return path;
+        }
+    }
+    p
 }
 
 /// A UI window replaces the current one (the start window, or the UI window of an engine that was restarted). Its
@@ -407,6 +499,41 @@ fn open_ui_window(app: &AppHandle, port: u16, token: &str) -> Result<(), Failure
         .min_inner_size(720.0, 480.0)
         .initialization_script(&script)
         .on_navigation(move |url| allowed_navigation(&nav, url))
+        .on_new_window({
+            let app = app.clone();
+            move |url, _features| {
+                new_window(&app, &url);
+                tauri::webview::NewWindowResponse::Deny
+            }
+        })
+        .on_download({
+            let app = app.clone();
+            move |_webview, event| match event {
+                tauri::webview::DownloadEvent::Requested { url, destination } => {
+                    if classify(&url, app.state::<State>().port.load(Ordering::SeqCst)) != Target::Inside {
+                        log(&format!("download refused: {}:", url.scheme()));
+                        return false;
+                    }
+                    let Ok(dir) = app.path().download_dir() else {
+                        log("download refused: no Downloads folder");
+                        return false;
+                    };
+                    let _ = std::fs::create_dir_all(&dir);
+                    *destination = for_the_webview(download_destination(&dir, destination));
+                    true
+                }
+                tauri::webview::DownloadEvent::Finished { path, success, .. } => {
+                    let path = path.map(from_the_webview);
+                    let name = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+                    log(&format!("download finished: {} ({})", name.unwrap_or_default(), if success { "saved" } else { "failed" }));
+                    if let (true, Some(p)) = (success, path) {
+                        let _ = tauri_plugin_opener::reveal_item_in_dir(p);
+                    }
+                    true
+                }
+                _ => true,
+            }
+        })
         .on_page_load(|_w, p| {
             if p.event() == PageLoadEvent::Finished && p.url().host_str() == Some("127.0.0.1") {
                 log("ui page loaded");
@@ -419,7 +546,39 @@ fn open_ui_window(app: &AppHandle, port: u16, token: &str) -> Result<(), Failure
     if let Some(p) = pos {
         b = b.position(p.x as f64, p.y as f64);
     }
-    b.build().map_err(|e| Failure::new("Resink Catalog could not open its window.", e.to_string()))?;
+    let _window = b.build().map_err(|e| Failure::new("Resink Catalog could not open its window.", e.to_string()))?;
+    // Sign in (push) calls window.open() once the engine has the sign-in URL, after an await: WebKitGTK then no
+    // longer counts the click and drops the popup before on_new_window sees it. Let it through: on_new_window still
+    // denies every second window and only hands outside http(s) to the system browser.
+    #[cfg(target_os = "linux")]
+    let dl_app = app.clone();
+    #[cfg(target_os = "linux")]
+    let _ = _window.with_webview(move |wv| {
+        use webkit2gtk::{DownloadExt, SettingsExt, WebContextExt, WebViewExt};
+        let view = wv.inner();
+        if let Some(s) = WebViewExt::settings(&view) {
+            s.set_javascript_can_open_windows_automatically(true);
+        }
+        // wry reports a failed download without its reason; WebKit has it. Once per process: the context is shared
+        // by every UI window.
+        static WATCHING_DOWNLOADS: AtomicBool = AtomicBool::new(false);
+        if let Some(ctx) = view.context() {
+            if !WATCHING_DOWNLOADS.swap(true, Ordering::SeqCst) {
+                ctx.connect_download_started(move |_, d| {
+                    // WebKit opens its file in the Downloads folder without asking; a missing folder (deleted, or a
+                    // fresh account) fails the download as "Load request cancelled"
+                    if let Ok(dir) = dl_app.path().download_dir() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    d.connect_failed(|d, e| {
+                        let dest = d.destination().map(|x| x.to_string()).unwrap_or_default();
+                        let form = if dest.starts_with("file://") { "a file URI" } else if dest.is_empty() { "none" } else { "a path" };
+                        log(&format!("download failed in the webview: {e} (destination given as {form})"));
+                    });
+                });
+            }
+        }
+    });
     *state.current.lock().unwrap() = label;
     if let Some(w) = prev {
         let _ = w.destroy();
@@ -535,6 +694,48 @@ mod tests {
         let l = "resink-catalog 0.0.3 listening on http://127.0.0.1:41234/#token=abc_DEF-123";
         assert_eq!(parse_listen_line(l), Some((41234, "abc_DEF-123".to_string())));
         assert_eq!(parse_listen_line("warning: something"), None);
+    }
+
+    #[test]
+    fn where_navigations_go() {
+        use super::{classify, Target};
+        let u = |s: &str| tauri::Url::parse(s).unwrap();
+        assert_eq!(classify(&u("http://127.0.0.1:4000/tables"), 4000), Target::Inside);
+        assert_eq!(classify(&u("blob:http://127.0.0.1:4000/5d1f"), 4000), Target::Inside);
+        assert_eq!(classify(&u("tauri://localhost/index.html"), 4000), Target::Inside);
+        assert_eq!(classify(&u("https://accounts.resink.ai/v1/device/authorize?x=1"), 4000), Target::Browser);
+        assert_eq!(classify(&u("http://example.com/"), 4000), Target::Browser);
+        assert_eq!(classify(&u("http://127.0.0.1:5000/"), 4000), Target::Refused); // another local service
+        assert_eq!(classify(&u("http://localhost:4000/"), 4000), Target::Refused);
+        assert_eq!(classify(&u("blob:https://example.com/5d1f"), 4000), Target::Refused);
+        assert_eq!(classify(&u("file:///etc/passwd"), 4000), Target::Refused);
+        assert_eq!(classify(&u("javascript:alert(1)"), 4000), Target::Refused);
+        assert_eq!(classify(&u("mailto:someone@example.com"), 4000), Target::Refused);
+    }
+
+    #[test]
+    fn download_paths_as_the_webview_wants_them() {
+        use super::{for_the_webview, from_the_webview};
+        let p = std::env::temp_dir().join("a b (1).csv");
+        let w = for_the_webview(p.clone());
+        if cfg!(target_os = "linux") {
+            assert!(w.to_string_lossy().starts_with("file:///"));
+            assert!(w.to_string_lossy().ends_with("/a%20b%20(1).csv"));
+        }
+        assert_eq!(from_the_webview(w), p);
+        assert_eq!(from_the_webview(p.clone()), p);
+    }
+
+    #[test]
+    fn downloads_never_overwrite() {
+        use super::download_destination;
+        let dir = std::env::temp_dir().join(format!("rc-dl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = download_destination(&dir, std::path::Path::new("/x/result.csv"));
+        assert_eq!(p, dir.join("result.csv"));
+        std::fs::write(&p, "a").unwrap();
+        assert_eq!(download_destination(&dir, std::path::Path::new("result.csv")), dir.join("result (1).csv"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
