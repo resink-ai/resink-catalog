@@ -28,14 +28,15 @@ def where(cat, sql, **kw):
     [
         ("select * frm shop.orders", "shop.orders"),  # a syntax error: DuckDB's own position
         ("select id,\n  totl\nfrom shop.orders", "totl"),  # an unknown column, on the second line
-        ("select id >< 1 from shop.orders", "id ><"),  # an unknown operator: the start of its expression
+        ("select id >< 1 from shop.orders", ("id ><", "><")),  # an unknown operator: its expression, or itself
         ("select id from shop.order_lines", "shop.order_lines"),  # an unknown table
         ("  use shop;\nselect nope from orders", "nope"),  # after a leading USE, counted in what was sent
     ],
 )
 def test_the_position_points_at_the_problem_in_what_was_sent(cat, sql, at):
     position, _ = where(cat, sql)
-    assert position == sql.index(at), (sql, position)
+    # DuckDB builds differ on where an operator's expression starts: either place points at the problem
+    assert position in {sql.index(a) for a in (at if isinstance(at, tuple) else (at,))}, (sql, position)
 
 
 def test_a_refusal_without_a_place_has_none(cat):
