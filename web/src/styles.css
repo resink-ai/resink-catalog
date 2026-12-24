@@ -351,7 +351,7 @@ a.button.primary:hover { background: var(--accent-hover); border-color: var(--ac
 .about-panel dl.facts { font-size: 13px; }
 .about-panel .sources { padding-left: 0; list-style: none; font-size: 13px; }
 @media (min-width: 1280px) {
-  .obj-body { grid-template-columns: minmax(0, 1fr) 17rem; }
+  .obj-body { grid-template-columns: minmax(0, 1fr) 19rem; }
 }
 .import-note { display: flex; gap: 10px; align-items: flex-start; padding: 8px 12px; margin: 8px 0; border: 1px solid var(--border); border-left: 3px solid var(--info); border-radius: 8px; background: var(--info-bg); font-size: 13px; }
 .import-note > svg { color: var(--info); margin-top: 2px; flex: none; }

@@ -5,6 +5,13 @@ import { fileName, plural } from "./format";
 import { dataChanged } from "./Health";
 
 /** `?source=ID` (from a link on Home) marks that file and scrolls to it. */
+/** A file belongs to the folder it was found in: "/d/reports2/a.csv" is not in the folder "/d/reports". */
+export function inFolder(s: Pick<Source, "path" | "root_id">, root: Pick<Root, "id" | "path">): boolean {
+  if (s.root_id != null) return s.root_id === root.id;
+  const base = root.path.replace(/[\\/]+$/, "");
+  return s.path.length > base.length && s.path.startsWith(base) && "/\\".includes(s.path[base.length]);
+}
+
 export function FoldersView({ go, search = "" }: { go: (to: string) => void; search?: string }) {
   const focus = Number(new URLSearchParams(search).get("source")) || null;
   const [roots, setRoots] = useState<Root[]>([]);
@@ -76,7 +83,7 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
       <ErrorNote error={error} />
       {roots.length === 0 && <p className="muted">No folders added yet.</p>}
       {roots.map((root) => {
-        const mine = sources.filter((s) => s.path.startsWith(root.path));
+        const mine = sources.filter((s) => inFolder(s, root));
         const pending = mine.filter((s) => ["proposed", "changed", "error"].includes(s.status)).length;
         const waiting = mine.filter((s) => s.status === "waiting" && s.question);
         return (

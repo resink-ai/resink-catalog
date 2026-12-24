@@ -73,3 +73,13 @@ test("a folder with nothing to import shows no Import button", async () => {
   await screen.findByText("a.csv");
   expect(screen.queryByRole("button", { name: /^Import \d/ })).not.toBeInTheDocument();
 });
+
+test("a folder lists only its own files, not those of a folder whose name starts the same", async () => {
+  const { inFolder } = await import("./FoldersView");
+  const reports = { id: 1, path: "/d/reports" };
+  expect(inFolder({ path: "/d/reports/a.csv", root_id: 1 }, reports)).toBe(true);
+  expect(inFolder({ path: "/d/reports2/a.csv", root_id: 2 }, reports)).toBe(false);
+  expect(inFolder({ path: "/d/reports2/a.csv" }, reports)).toBe(false); // without a folder number, by the path
+  expect(inFolder({ path: "/d/reports/sub/a.csv" }, reports)).toBe(true);
+  expect(inFolder({ path: "C:\\d\\reports\\a.csv" }, { id: 3, path: "C:\\d\\reports" })).toBe(true);
+});

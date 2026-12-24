@@ -8,7 +8,7 @@ import { splitName } from "./TablesView";
 /** Where a waiting file's question is answered. */
 export const questionLink = (id: number) => `/data/question/${id}`;
 
-const OUTCOME: Record<string, string> = { created: "imported as a new data set", updated: "imported", unchanged: "already up to date", waiting: "waits for another answer", error: "could not be imported" };
+const OUTCOME: Record<string, string> = { created: "imported as a new data set", updated: "imported", unchanged: "already up to date", waiting: "waits for your answer", error: "could not be imported" };
 
 /** What the answer did: each file it imported, its rows, and what the engine says it left out or changed. */
 export function AnswerResults({ results, go }: { results: ImportResult[]; go: (to: string) => void }) {
@@ -119,7 +119,7 @@ export function QuestionForm({ source, question, onAnswered }: { source: Source;
         <button type="submit" className="primary" disabled={!choice || busy}>
           {busy ? "Importing…" : "Use this answer"}
         </button>
-        <span className="muted small">The file is imported with your answer; you can change it later in Folders.</span>
+        <span className="muted small">The file is imported with your answer.</span>
       </div>
     </form>
   );

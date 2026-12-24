@@ -147,6 +147,7 @@ export type Question = {
 };
 export type Source = {
   id: number;
+  root_id?: number | null; // the folder it was found in; none for a file imported on its own
   path: string;
   member?: string; // the table of a SQLite database file; empty for a CSV or Parquet file
   format: string;
