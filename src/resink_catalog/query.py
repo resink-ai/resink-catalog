@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 from decimal import Decimal
 from typing import Any
 
@@ -244,9 +245,17 @@ _cancelled: set[str] = set()
 _registry = threading.Lock()
 
 
+REINTERRUPT_SECONDS = 0.05
+REINTERRUPT_FOR = 30.0
+
+
 def cancel_query(query_id: str) -> bool:
     """Stop a running query (DuckDB interrupts it); a query that has not started yet is refused when it does.
-    Returns whether there was something to stop."""
+    Returns whether there was something to stop.
+
+    DuckDB forgets an interrupt that arrives while no statement runs. A cancel that lands just before the query's
+    statement starts would then be lost, and the person who pressed Cancel would wait for the whole query. So the
+    interrupt is repeated until the query has ended (it unregisters itself), for at most 30 seconds."""
     with _registry:
         con = _running.get(query_id)
         _cancelled.add(query_id)
@@ -255,11 +264,26 @@ def cancel_query(query_id: str) -> bool:
             _cancelled.add(query_id)
     if con is None:
         return False
+    _interrupt(con)
+
+    def again() -> None:
+        deadline = time.monotonic() + REINTERRUPT_FOR
+        while time.monotonic() < deadline:
+            time.sleep(REINTERRUPT_SECONDS)
+            with _registry:
+                if _running.get(query_id) is not con:
+                    return  # the query has ended
+            _interrupt(con)
+
+    threading.Thread(target=again, daemon=True, name=f"cancel-{query_id}").start()
+    return True
+
+
+def _interrupt(con: duckdb.DuckDBPyConnection) -> None:
     try:
         con.interrupt()
     except duckdb.Error:
         pass
-    return True
 
 
 def query_arrow(
@@ -301,13 +325,6 @@ def query_arrow(
         timer = threading.Timer(timeout, stop)
         timer.daemon = True
         timer.start()
-    if query_id:
-        with _registry:
-            if query_id in _cancelled:
-                _cancelled.discard(query_id)
-                con.close()
-                raise QueryError("query cancelled")
-            _running[query_id] = con
 
     def stop_if_cancelled() -> None:
         """A cancel can land at any step, also while tables are being read (nothing runs on the connection then, so
@@ -325,6 +342,15 @@ def query_arrow(
     # shop's own times are in plain timestamp columns, which no time zone changes.
     con.execute("SET TimeZone = 'UTC'")
     con.execute("SET lock_configuration = true")
+    # Registered only now: from here on a cancel may interrupt any statement on this connection, and every one of them
+    # is inside the try below, which then ends the query as "query cancelled".
+    if query_id:
+        with _registry:
+            if query_id in _cancelled:
+                _cancelled.discard(query_id)
+                con.close()
+                raise QueryError("query cancelled")
+            _running[query_id] = con
     try:
         check_read_only(con, sql)
         refs, ctes = _table_refs(con, sql)
@@ -360,8 +386,17 @@ def query_arrow(
         except duckdb.Error as e:
             raise QueryError(_explain(catalog, str(e).splitlines()[0], namespace), place(sent, sql, str(e))) from e
     except QueryError as e:
+        # A cancel can interrupt any statement while the query is registered (#70): whatever it broke, the person
+        # pressed Cancel.
+        if query_id and query_id in _cancelled:
+            raise QueryError("query cancelled") from e
         if e.position is None and not timed_out.is_set() and str(e) != "query cancelled":
             e.position = place(sent, sql, str(e))  # a refusal before the run: a parse error, or a name not found
+        raise
+    except Exception as e:
+        # registering a table, creating a view, parsing: if the person pressed Cancel, that is what happened
+        if query_id and query_id in _cancelled:
+            raise QueryError("query cancelled") from e
         raise
     finally:
         if timer is not None:
