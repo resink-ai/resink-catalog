@@ -122,3 +122,42 @@ def test_a_cancel_while_the_tables_are_loading_stops_the_query(api, monkeypatch)
     assert api.post("/api/v1/query", json={"sql": "select count(*) from shop.orders", "query_id": "load1"}).json()[
         "rows"
     ] == [[2500]]
+
+
+def test_a_cancel_at_any_moment_ends_as_cancelled_or_as_the_answer(api):
+    """A cancel can land while the tables are read, registered or made into views, while the query is parsed, or while
+    it runs: whatever it interrupts, the answer is "query cancelled" (or the result, when the query was done first),
+    never a raw error. Cancels at many random moments, spread over the whole length of the query."""
+    import random
+
+    sql = "select o.id, count(*) as n from shop.orders o join shop.orders p using (id) group by 1 order by 1"
+    lengths = []
+    for w in range(3):  # the first run is cold; the query's usual length is the middle one
+        t0 = time.monotonic()
+        assert api.post("/api/v1/query", json={"sql": sql, "query_id": f"warm{w}"}).status_code == 200
+        lengths.append(time.monotonic() - t0)
+    length = sorted(lengths)[1]
+    rng = random.Random(7)
+    seen = {"cancelled": 0, "answered": 0}
+    for i in range(150):
+        out = {}
+
+        def run(qid=f"any{i}", out=out):
+            try:
+                out["r"] = api.post("/api/v1/query", json={"sql": sql, "query_id": qid})
+            except Exception as e:  # a raw error escaping the app fails the test below, with its text
+                out["e"] = e
+
+        t = threading.Thread(target=run)
+        t.start()
+        time.sleep(rng.uniform(0, length * 1.2))
+        api.post(f"/api/v1/query/any{i}/cancel")
+        t.join(30)
+        assert "e" not in out, f"cancel {i}: {out.get('e')!r}"
+        r = out["r"]
+        if r.status_code == 200:
+            seen["answered"] += 1
+        else:
+            assert r.status_code == 400 and r.json()["detail"] == "query cancelled", (i, r.status_code, r.text)
+            seen["cancelled"] += 1
+    assert seen["cancelled"] >= 10, seen  # the moments did reach into the query, not only after it

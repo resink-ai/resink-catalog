@@ -236,13 +236,6 @@ def query_arrow(
             "autoload_known_extensions": False,
         }
     )
-    if query_id:
-        with _registry:
-            if query_id in _cancelled:
-                _cancelled.discard(query_id)
-                con.close()
-                raise QueryError("query cancelled")
-            _running[query_id] = con
 
     def stop_if_cancelled() -> None:
         """A cancel can land at any step, also while tables are being read (nothing runs on the connection then, so
@@ -258,6 +251,15 @@ def query_arrow(
     # shop's own times are in plain timestamp columns, which no time zone changes.
     con.execute("SET TimeZone = 'UTC'")
     con.execute("SET lock_configuration = true")
+    # Registered only now: from here on a cancel may interrupt any statement on this connection, and every one of them
+    # is inside the try below, which then ends the query as "query cancelled".
+    if query_id:
+        with _registry:
+            if query_id in _cancelled:
+                _cancelled.discard(query_id)
+                con.close()
+                raise QueryError("query cancelled")
+            _running[query_id] = con
     try:
         check_read_only(con, sql)
         refs, ctes = _table_refs(con, sql)
@@ -290,8 +292,10 @@ def query_arrow(
             raise QueryError("query cancelled") from e
         except duckdb.Error as e:
             raise QueryError(_explain(catalog, str(e).splitlines()[0], namespace)) from e
-    except QueryError as e:
-        if query_id and query_id in _cancelled:  # an interrupt that hit a preparing step reads as a parse error
+    except Exception as e:
+        # A cancel can interrupt any statement while the query is registered: registering a table, creating a view,
+        # parsing (where it reads as a parse error). Whatever it broke, the person pressed Cancel.
+        if query_id and query_id in _cancelled:
             raise QueryError("query cancelled") from e
         raise
     finally:
