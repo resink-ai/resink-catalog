@@ -451,7 +451,9 @@ fn download_destination(dir: &Path, suggested: &Path) -> PathBuf {
 }
 
 /// WebKitGTK's GTK 3 API (webkit2gtk-4.1, the one Tauri uses) takes and gives the download destination as a file://
-/// URI, not a path; wry passes our path through as it is, and the download then fails. Elsewhere it is a path.
+/// URI, not a path. WebKitGTK 2.50 does not even ask (no decide-destination, so no Requested event): it saves into
+/// the XDG Downloads folder itself (created on download-started if missing), never over an existing file
+/// ("name (1).csv"), and Finished then carries a URI.
 fn for_the_webview(p: PathBuf) -> PathBuf {
     if cfg!(target_os = "linux") {
         if let Ok(u) = Url::from_file_path(&p) {
@@ -549,7 +551,9 @@ fn open_ui_window(app: &AppHandle, port: u16, token: &str) -> Result<(), Failure
     // longer counts the click and drops the popup before on_new_window sees it. Let it through: on_new_window still
     // denies every second window and only hands outside http(s) to the system browser.
     #[cfg(target_os = "linux")]
-    let _ = _window.with_webview(|wv| {
+    let dl_app = app.clone();
+    #[cfg(target_os = "linux")]
+    let _ = _window.with_webview(move |wv| {
         use webkit2gtk::{DownloadExt, SettingsExt, WebContextExt, WebViewExt};
         let view = wv.inner();
         if let Some(s) = WebViewExt::settings(&view) {
@@ -560,7 +564,12 @@ fn open_ui_window(app: &AppHandle, port: u16, token: &str) -> Result<(), Failure
         static WATCHING_DOWNLOADS: AtomicBool = AtomicBool::new(false);
         if let Some(ctx) = view.context() {
             if !WATCHING_DOWNLOADS.swap(true, Ordering::SeqCst) {
-                ctx.connect_download_started(|_, d| {
+                ctx.connect_download_started(move |_, d| {
+                    // WebKit opens its file in the Downloads folder without asking; a missing folder (deleted, or a
+                    // fresh account) fails the download as "Load request cancelled"
+                    if let Ok(dir) = dl_app.path().download_dir() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
                     d.connect_failed(|d, e| {
                         let dest = d.destination().map(|x| x.to_string()).unwrap_or_default();
                         let form = if dest.starts_with("file://") { "a file URI" } else if dest.is_empty() { "none" } else { "a path" };

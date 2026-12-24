@@ -939,6 +939,13 @@ def check_outside_webdriver():
     fake.chmod(0o755)
     downloads = Path.home() / "Downloads"
     shutil.rmtree(downloads, ignore_errors=True)
+    # WebKitGTK saves a download itself, into the XDG Downloads folder; a desktop login defines it (xdg-user-dirs),
+    # a bare container does not, and then WebKit tries "/". Define it as a desktop session would.
+    user_dirs = Path.home() / ".config" / "user-dirs.dirs"
+    if IS_LINUX and "XDG_DOWNLOAD_DIR" not in (user_dirs.read_text() if user_dirs.exists() else ""):
+        user_dirs.parent.mkdir(parents=True, exist_ok=True)
+        with open(user_dirs, "a") as f:
+            f.write('XDG_DOWNLOAD_DIR="$HOME/Downloads"\n')
     env = dict(os.environ, RESINK_CATALOG_HOME=str(home), BROWSER=str(fake))
     drv = subprocess.Popen(
         [ARGS.tauri_driver, "--port", "4444"],
@@ -1057,12 +1064,20 @@ def check_outside_webdriver():
         d.get(f"{base}/sql?table=data.orders")
         w.until(EC.element_to_be_clickable((By.XPATH, "//button[normalize-space()='Download CSV']"))).click()
         hit = wait_log(t2, r"download finished: .*", 30)
+        time.sleep(1)
+        w.until(EC.element_to_be_clickable((By.XPATH, "//button[normalize-space()='Download CSV']"))).click()
+        end = time.time() + 30
+        while len(logs_since(t2, r"download finished: ")) < 2 and time.time() < end:
+            time.sleep(0.2)
+        finished = logs_since(t2, r"download finished: ")
+        again = finished[1] if len(finished) > 1 else None
         files = sorted(downloads.glob("*")) if downloads.exists() else []
         head = files[0].read_text(errors="replace").splitlines()[0] if files else ""
         item(
-            "Download CSV saves the result to the Downloads folder",
-            bool(hit) and "saved" in hit[1] and "order_id" in head,
-            f"{hit and hit[1]!r}; files {[f.name for f in files]}; first line {head[:60]!r}; "
+            "Download CSV saves the result to the Downloads folder, a second time beside the first",
+            bool(hit) and "saved" in hit[1] and "order_id" in head and bool(again) and len(files) == 2,
+            f"{hit and hit[1]!r}, then {again!r}; files {[f.name for f in files]}; "
+            f"first line {head[:60]!r}; "
             f"log {logs_since(t2, leaving)}",
         )
 

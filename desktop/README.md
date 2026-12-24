@@ -49,8 +49,10 @@ Other things the app does:
   a new tab, and the cloud sign-in for push open in the default browser, never inside the app's window and never in
   a second app window. Other schemes (`file:`, `javascript:`, ...) are refused. Download CSV saves to the Downloads
   folder (never over an existing file) and shows the file in the file manager. On Linux the shell lets the page's
-  `window.open()` through without a fresh click (Sign in opens the page once the engine has the URL), and hands
-  WebKitGTK the download destination as a `file://` URI, which its GTK 3 API expects.
+  `window.open()` through without a fresh click (Sign in opens the page once the engine has the URL). WebKitGTK
+  saves downloads itself into the XDG Downloads folder (`xdg-user-dir DOWNLOAD`), which every desktop login
+  defines (the app creates the folder when a download starts and it is missing); without that setting WebKit
+  tries `/` and the log says "download failed in the webview: ... Permission denied".
 - **Single instance.** Opening the app a second time focuses the first window; there is only ever one engine.
 - **The same catalog as the command line.** The app uses the default catalog folder (`~/.resink-catalog`, or
   `RESINK_CATALOG_HOME`), so `resink-catalog` commands and MCP clients see the same tables.
