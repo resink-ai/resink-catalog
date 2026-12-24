@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { api, type Overview, type Source } from "./api";
 import { Icon } from "./icons";
 import { importNotes } from "./importNotes";
-import { attention } from "./attention";
+import { attention, spreadsheetText, unreadSpreadsheets } from "./attention";
 import { attentionText } from "./Health";
 import { Badge, ErrorNote } from "./components";
 import { bytes, fileName, partName, sourceName } from "./format";
@@ -21,7 +21,9 @@ export function Home({ go }: { go: (to: string) => void }) {
   const [waiting, setWaiting] = useState<Source[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [cloud, setCloud] = useState(false);
+  const [unread, setUnread] = useState<Source[]>([]); // spreadsheets the app could not read: one calm line
   useEffect(() => {
+    api.sources().then((all) => setUnread(unreadSpreadsheets(all)), () => setUnread([]));
     api.overview().then(setOv).catch((e) => setError(e.message));
     api.questions().then(setWaiting).catch(() => setWaiting([]));
     api.cloud().then((c) => setCloud(c.signed_in), () => setCloud(false));
@@ -73,6 +75,11 @@ export function Home({ go }: { go: (to: string) => void }) {
             <span className="muted">{todo.waiting.length > 0 ? "Files are waiting for your answer before they are imported." : "Each one below says what happened and where to fix it."}</span>
           </span>
         </div>
+      )}
+      {unread.length > 0 && (
+        <p className="home-aside" aria-label="Spreadsheets not imported">
+          <span className="muted">{spreadsheetText(unread)}</span> {link(`/data/folders?source=${unread[0].id}`, "See why in Folders")}
+        </p>
       )}
       <div className="stats" aria-label="Counts">
         {stat(c.namespaces === 1 ? "folder" : "folders", c.namespaces.toLocaleString())}

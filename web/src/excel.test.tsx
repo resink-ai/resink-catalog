@@ -1,5 +1,6 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { spreadsheetText, unreadSpreadsheets } from "./attention";
 import { FoldersView } from "./FoldersView";
 import { partName, partsWords, sourceName } from "./format";
 import { Home } from "./Home";
@@ -88,4 +89,80 @@ test("Welcome names Excel first, and counts the sheets of a workbook it found", 
   const found = await screen.findByLabelText("Files found");
   expect(found).toHaveTextContent("1 file and 3 sheets found. 2 sheets left aside (not data).");
   expect(within(found).getByRole("button", { name: "Import 1 file and 3 sheets" })).toBeInTheDocument();
+});
+
+// ---------- spreadsheets the app cannot read: one calm line, never counted ----------
+
+const unreadable = [
+  { ...base, id: 21, path: "/d/old_orders.xls", member: "", format: "xls", target_table: "", status: "skipped", error: "an Excel 97-2003 workbook: open it in Excel and save it as an Excel Workbook (.xlsx)" },
+  { ...base, id: 22, path: "/d/stock.ods", member: "", format: "ods", target_table: "", status: "skipped", error: "an OpenDocument spreadsheet: save it as an Excel Workbook (.xlsx), or each sheet as CSV" },
+];
+const info = [
+  sheet(3, "Cover", "skipped", { error: "no table" }), // a sheet left aside in a workbook that was read: Folders only
+  { ...base, id: 23, path: "/d/_expected.json", member: "", format: "json", target_table: "", status: "skipped", error: "JSON is not supported yet" },
+];
+
+test("only whole spreadsheets the app cannot read are named, and the fix only when it is saving as .xlsx", () => {
+  expect(unreadSpreadsheets([...unreadable, ...info]).map((s) => s.id)).toEqual([21, 22]);
+  expect(spreadsheetText(unreadable)).toBe("2 spreadsheets are not imported: save them as .xlsx.");
+  expect(spreadsheetText([unreadable[0]])).toBe("1 spreadsheet is not imported: save it as .xlsx.");
+  expect(spreadsheetText([{ path: "/d/a.numbers" }])).toBe("1 spreadsheet is not imported: save it as .xlsx.");
+  expect(spreadsheetText([...unreadable, { path: "/d/locked.xlsx" }])).toBe("3 spreadsheets are not imported."); // a password: see why
+  expect(spreadsheetText(unreadSpreadsheets(info))).toBeNull();
+});
+
+test("Everything is fine still says which spreadsheets are not imported, with a link to why, and counts nothing", async () => {
+  const counts = { namespaces: 1, tables: 2, rows: 10, size_bytes: 100, sources: 6 };
+  const skipped = { kind: "skipped", title: "Files and views that were skipped", count: 4, items: [], link: "/data/folders" };
+  routes({
+    "GET /api/v1/overview": { counts, problems: [skipped], recent_imports: [], recent_pushes: [] },
+    "GET /api/v1/questions": [],
+    "GET /api/v1/sources": [...book.slice(0, 2), ...unreadable, ...info],
+  });
+  const go = vi.fn();
+  render(<Home go={go} />);
+  expect(await screen.findByRole("status")).toHaveTextContent("Everything is fine");
+  const line = await screen.findByLabelText("Spreadsheets not imported");
+  expect(line).toHaveTextContent("2 spreadsheets are not imported: save them as .xlsx. See why in Folders");
+  await userEvent.click(within(line).getByRole("link", { name: "See why in Folders" }));
+  expect(go).toHaveBeenCalledWith("/data/folders?source=21"); // opens the reasons, the first one marked
+});
+
+test("with no unreadable spreadsheet there is no such line", async () => {
+  const counts = { namespaces: 1, tables: 2, rows: 10, size_bytes: 100, sources: 3 };
+  routes({ "GET /api/v1/overview": { counts, problems: [], recent_imports: [], recent_pushes: [] }, "GET /api/v1/questions": [], "GET /api/v1/sources": info });
+  render(<Home go={() => {}} />);
+  await screen.findByText("Everything is fine");
+  expect(screen.queryByLabelText("Spreadsheets not imported")).not.toBeInTheDocument();
+});
+
+test("after adding a folder, Welcome and Folders say the same about unreadable spreadsheets", async () => {
+  const found = [book[0], book[5], ...unreadable, info[1]];
+  routes({
+    "GET /api/v1/overview": { counts: { namespaces: 0, tables: 0, rows: 0, size_bytes: 0, sources: 0 }, problems: [], recent_imports: [], recent_pushes: [] },
+    "GET /api/v1/questions": [],
+    "POST /api/v1/roots": found,
+  });
+  render(<Home go={() => {}} />);
+  await userEvent.type(await screen.findByLabelText("Folder or file on this computer"), "/d{Enter}");
+  expect(await screen.findByLabelText("Files found")).toHaveTextContent(
+    "1 file and 1 sheet found. 1 file left aside (not data). 2 spreadsheets are not imported: save them as .xlsx. Nothing is imported",
+  );
+});
+
+test("Folders says it in its message after adding a folder", async () => {
+  const roots: object[] = [];
+  routes({
+    "GET /api/v1/roots": () => roots,
+    "GET /api/v1/sources": [],
+    "POST /api/v1/roots": () => {
+      roots.push({ id: 1, path: "/d", name: "d", last_scan: null, counts: {} });
+      return [book[5], ...unreadable];
+    },
+  });
+  render(<FoldersView go={() => {}} />);
+  await userEvent.type(await screen.findByLabelText("Folder on this computer"), "/d{Enter}");
+  expect(await screen.findByRole("status")).toHaveTextContent(
+    "1 file found. 2 spreadsheets are not imported: save them as .xlsx. Nothing is imported until you confirm.",
+  );
 });

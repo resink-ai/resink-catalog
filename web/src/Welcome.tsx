@@ -2,6 +2,7 @@ import { useCallback, useState } from "react";
 import { api, type ImportResult } from "./api";
 import { ErrorNote } from "./components";
 import { addPlace, useDroppedPaths, type Added } from "./desktop";
+import { spreadsheetText, unreadSpreadsheets } from "./attention";
 import { partsWords } from "./format";
 import { dataChanged } from "./Health";
 import { PathChooser } from "./PathChooser";
@@ -47,7 +48,8 @@ export function Welcome({ go }: { go: (to: string) => void }) {
 
   const files = folders.flatMap((f) => f.files);
   const data = files.filter((s) => s.status !== "skipped");
-  const skipped = files.filter((s) => s.status === "skipped");
+  const unread = unreadSpreadsheets(files); // named on their own: the person can save them as .xlsx
+  const skipped = files.filter((s) => s.status === "skipped" && !unread.includes(s));
   const waitingForImport = folders.length > 0 && !imported;
   return (
     <section className="welcome card" aria-labelledby="welcome-title">
@@ -61,7 +63,8 @@ export function Welcome({ go }: { go: (to: string) => void }) {
         <div aria-label="Files found">
           <p>
             {data.length === 0 ? "No data files here." : `${partsWords(data)} found.`}
-            {skipped.length > 0 && ` ${partsWords(skipped)} left aside (not data).`} Nothing is imported until you say so.
+            {skipped.length > 0 && ` ${partsWords(skipped)} left aside (not data).`}
+            {unread.length > 0 && ` ${spreadsheetText(unread)}`} Nothing is imported until you say so.
           </p>
           <div className="row">
             {data.length > 0 && (

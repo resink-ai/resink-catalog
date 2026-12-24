@@ -4,6 +4,7 @@ import { Badge, DataTable, ErrorNote, statusTone, statusWords, typeWords } from 
 import { fileName, isWorkbook, memberWords, partsWords, plural, sourceName } from "./format";
 import { addPlace, useDroppedPaths } from "./desktop";
 import { dataChanged } from "./Health";
+import { spreadsheetText, unreadSpreadsheets } from "./attention";
 import { PathChooser } from "./PathChooser";
 
 /** `?source=ID` (from a link on Home) marks that file and scrolls to it. */
@@ -91,9 +92,11 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
       for (const p of paths) {
         const a = await addPlace(p, kind);
         if (a.kind === "folder") {
-          const skipped = a.files.filter((s) => s.status === "skipped");
+          const unread = unreadSpreadsheets(a.files);
+          const skipped = a.files.filter((s) => s.status === "skipped" && !unread.includes(s));
           const data = a.files.filter((s) => s.status !== "skipped");
-          found.push(`${partsWords(data)} found${skipped.length ? `, ${partsWords(skipped)} left aside (see why below)` : ""}`);
+          const sheets = spreadsheetText(unread)?.replace(/\.$/, "");
+          found.push(`${partsWords(data)} found${skipped.length ? `, ${partsWords(skipped)} left aside (see why below)` : ""}${sheets ? `. ${sheets}` : ""}`);
         } else imported.push(...a.results);
       }
       if (imported.length) summarize(imported);
