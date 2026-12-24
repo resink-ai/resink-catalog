@@ -253,7 +253,7 @@ def test_a_manifest_that_omits_a_needed_file_is_refused_before_the_catalog_chang
 def test_restore_refuses_while_the_catalog_is_open_and_handles_sqlite_sidecars(cat, home, tmp_path):
     bk = tmp_path / "bk"
     backup(home, bk)
-    with pytest.raises(BackupError, match="open in another process"):
+    with pytest.raises(BackupError, match="open in another program: the Resink Catalog app"):
         restore(bk, home, replace=True)  # `cat` is open here, as a running server would be
     assert Catalog(home).list_tables()[0]["rows"] == 4
     cat.close()
@@ -281,7 +281,7 @@ def test_a_running_server_blocks_restore(cat, home, tmp_path):
     )
     try:
         assert "listening" in proc.stdout.readline()
-        with pytest.raises(BackupError, match="open in another process"):
+        with pytest.raises(BackupError, match="open in another program: the Resink Catalog app"):
             restore(bk, home, replace=True)
     finally:
         proc.terminate()
