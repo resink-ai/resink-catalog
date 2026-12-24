@@ -59,7 +59,7 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor({ va
           syntaxHighlighting(highlight),
           autocompletion({ activateOnTyping: true, override: [mergedSource] }),
           lang.current.of(language()),
-          placeholder("select * from namespace.table limit 10"),
+          placeholder("select * from folder.name limit 10"),
           keymap.of([{ key: "Mod-Enter", run: () => (cb.current.onRun(), true) }, ...completionKeymap, ...historyKeymap, ...defaultKeymap]),
           EditorView.contentAttributes.of({ "aria-label": "SQL query", spellcheck: "false" }),
           EditorView.updateListener.of((u) => {

@@ -28,7 +28,7 @@ from urllib.parse import unquote, urlparse
 from .ai_activity import in_use_message
 from .catalog import Catalog
 from .home import SCHEMA_VERSION
-from .lock import CatalogInUse, CatalogLock
+from .lock import OPEN_ELSEWHERE, CatalogInUse, CatalogLock
 from .restore_journal import JOURNAL, cleanup, durable_rename, fsync_dir, fsync_tree, recover, rollback, write_journal
 
 BACKUP_FORMAT = 1
@@ -255,10 +255,7 @@ def restore(src: Path | str, home: Path | str, replace: bool = False, locked: bo
     except CatalogInUse:
         raise BackupError(
             in_use_message(home)
-            or (
-                f"the catalog at {home} is open in another process (a running `serve` or `mcp`, or a command); "
-                "stop it and run restore again"
-            )
+            or f"the catalog at {home} {OPEN_ELSEWHERE}. Close it (quit the app) and run restore again"
         ) from None
     try:
         recover(home)  # an earlier restore that was killed: undo or finish it first. If this raises, its journal stays.

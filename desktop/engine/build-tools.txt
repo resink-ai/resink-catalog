@@ -1,0 +1,3 @@
+# The tools that turn the engine into a folder. The engine's own libraries come from the repository's uv.lock.
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.11

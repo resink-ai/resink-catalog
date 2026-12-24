@@ -264,6 +264,9 @@ def query_arrow(
 
     con.execute(f'CREATE SCHEMA "{RESOLVED_SCHEMA}"')
     con.execute(f"SET search_path = '{RESOLVED_SCHEMA},main'")
+    # Moments show in UTC whatever this computer's time zone is (a `(UTC)` column must read as its name says); the
+    # shop's own times are in plain timestamp columns, which no time zone changes.
+    con.execute("SET TimeZone = 'UTC'")
     con.execute("SET lock_configuration = true")
     try:
         check_read_only(con, sql)
