@@ -81,16 +81,17 @@ const STATUS_WORDS: Record<string, string> = {
   error: "Couldn't read",
   clash: "Name taken twice",
   changed: "Changed",
-  skipped: "Skipped",
+  skipped: "Not imported",
   dropped: "Removed",
   missing: "File gone",
   forgotten: "Forgotten",
 };
 export const statusWords = (s: string): string => STATUS_WORDS[s] ?? s;
 
-/** Amber and red only for what needs the user (the states counted in attention.ts); a removed data set is the user's own choice. */
+/** Amber and red only for what needs the user (the states counted in attention.ts); a removed data set is the user's own
+ * choice, and a file skipped for a known reason is information. */
 export const statusTone = (s: string): "ok" | "warn" | "bad" | "info" | "plain" =>
-  s === "imported" ? "ok" : s === "error" || s === "missing" ? "bad" : s === "changed" || s === "clash" || s === "waiting" || s === "skipped" ? "warn" : s === "dropped" || s === "forgotten" ? "plain" : "info";
+  s === "imported" ? "ok" : s === "error" || s === "missing" ? "bad" : s === "changed" || s === "clash" || s === "waiting" ? "warn" : s === "dropped" || s === "forgotten" || s === "skipped" ? "plain" : "info";
 
 /** What a column holds, in words; the API's type names (`long`, `double`, ...) stay as they are. */
 const TYPE_WORDS: Record<string, string> = {

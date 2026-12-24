@@ -1,10 +1,13 @@
 import type { Overview, Problem, Source } from "./api";
 
 /**
- * What needs the user, counted once for every screen (sidebar, Data, Home): the files waiting for an answer, then the
- * overview's problems of these kinds. Removed data sets ("dropped") are the user's own choice and are not counted.
+ * What a person can do something about, counted once for every screen (sidebar, Data, Home, the health box): the
+ * files waiting for an answer, then files that failed (also a name taken twice), files that are gone, and files that
+ * changed and were not imported again. Files and sheets skipped for a known reason (not data, a view, a hidden or
+ * empty sheet) are information, listed in Folders with the reason, and never counted. Removed data sets are the
+ * user's own choice and are not counted either.
  */
-export const COUNTED = ["skipped", "error", "clash", "missing", "changed"] as const;
+export const COUNTED = ["error", "clash", "missing", "changed"] as const;
 
 export type Attention = { waiting: Source[]; problems: Problem[]; count: number };
 

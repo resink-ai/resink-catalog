@@ -466,8 +466,11 @@ test("a SQLite table shows its database and table, and a skipped file shows why 
   render(<FoldersView go={() => {}} />);
   expect((await screen.findAllByText("shop.sqlite")).length).toBe(2); // the table and the view of that database
   expect(screen.getByText("› orders")).toBeInTheDocument();
-  expect(screen.getByText(/a view: the catalog has tables, not views/)).toBeInTheDocument();
-  expect(screen.getByText("spreadsheet: export it as CSV")).toBeInTheDocument();
+  const aside = screen.getByRole("list", { name: "Not imported from d" }); // information, under the table
+  expect(screen.getByText("Not imported: 2, and why")).toBeInTheDocument();
+  expect(within(aside).getByText(/a view: the catalog has tables, not views/)).toBeInTheDocument();
+  expect(within(aside).getByText(/spreadsheet: export it as CSV/)).toBeInTheDocument();
+  expect(screen.getAllByRole("row")).toHaveLength(2); // header + the one table; the skipped ones are not rows to act on
   expect(screen.getAllByRole("button", { name: "Review" })).toHaveLength(1); // only the table can be reviewed
   expect(screen.getByRole("button", { name: "Import 1 file" })).toBeInTheDocument(); // skipped files are not pending
 });

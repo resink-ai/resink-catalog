@@ -407,3 +407,7 @@ button.link:hover:not(:disabled) { background: none; color: var(--accent-hover);
 .settings dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0.75rem 0 0; }
 .settings dt { color: var(--muted); }
 .settings dd { margin: 0; overflow-wrap: anywhere; }
+.not-imported { margin-top: 0.75rem; }
+.not-imported > summary { cursor: pointer; color: var(--muted); font-weight: 600; }
+.not-imported ul { margin: 0.4rem 0 0; padding-left: 1.2rem; }
+.not-imported li { margin: 0.15rem 0; }
