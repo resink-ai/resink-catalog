@@ -9,7 +9,7 @@ from contextlib import closing
 from pathlib import Path
 
 HOME_ENV = "RESINK_CATALOG_HOME"
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 
 # Our own tables (design section 5). Iceberg metadata lives in PyIceberg's SQL catalog tables in the same file.
@@ -53,6 +53,11 @@ CREATE TABLE IF NOT EXISTS answers (
 );
 -- Tables of repeated exports that existed before repeats were recognised: the first change that would remove
 -- repeated rows from one asks first.
+CREATE TABLE IF NOT EXISTS superseded (  -- a table whose files now go to an export's table (schema version 10)
+    table_name TEXT PRIMARY KEY,
+    since TEXT NOT NULL,
+    goes_to TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS repeats_unconfirmed (
     table_name TEXT PRIMARY KEY
 );

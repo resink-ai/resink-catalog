@@ -132,6 +132,20 @@ def monthly(ledger: Ledger) -> dict:
     return out
 
 
+def daily(ledger: Ledger) -> dict:
+    """Orders and Total - Refunded Amount per shop-local day of creation (an order at 23:30 New York time belongs to
+    that day, although it is the next day in UTC), and how many orders fall on another day in UTC."""
+    by = defaultdict(lambda: [0, Z])
+    for o in ledger.orders:
+        d = by[str(o.created_local.date())]
+        d[0] += 1
+        d[1] += o.total - o.refunded()
+    return {
+        "by_local_day": {d: {"orders": n, "order_day_kept": s(k)} for d, (n, k) in sorted(by.items())},
+        "orders_on_another_day_in_utc": sum(1 for o in ledger.orders if o.created.date() != o.created_local.date()),
+    }
+
+
 def top_products(ledger: Ledger, months=("2026-08", "2026-09", "2026-10")) -> list[dict]:
     units, sales = Counter(), defaultdict(lambda: Z)
     for o in ledger.orders:
@@ -560,6 +574,7 @@ def build_key(ledger: Ledger) -> dict:
         "timezone": "America/New_York",
         "revenue_definition": REVENUE_DEFINITION,
         "monthly": m,
+        "daily": daily(ledger),
         "top_products_aug_oct": top,
         "below_reorder_level_2026-10-31": low,
         "stripe": stripe,

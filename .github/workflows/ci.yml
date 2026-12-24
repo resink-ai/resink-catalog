@@ -8,6 +8,13 @@ on:
 permissions:
   contents: read
 
+# One run per pull request: a newer commit cancels the older run. A push to a stacked pull request's base branch
+# also starts its CI (the same commit twice, a second apart); this collapses those as well. Runs on main are never
+# cancelled: outside pull requests the group is the run's own id.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     name: test (${{ matrix.os }}, python ${{ matrix.python }})

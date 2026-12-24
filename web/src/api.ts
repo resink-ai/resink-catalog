@@ -15,7 +15,7 @@ export class ApiError extends Error {
 export type Author = "user" | "ai";
 export type Tag = { id: number; tag: string; source: Author };
 export type Note = { id: number; target: string; body: string; author: Author; created_at: string };
-export type TableSummary = { name: string; columns: string[]; snapshots: number; rows: number; tags: Tag[] };
+export type TableSummary = { name: string; columns: string[]; snapshots: number; rows: number; tags: Tag[]; superseded?: string | null };
 export type Snapshot = {
   snapshot_id: string; // text: a 64-bit id does not survive being a JSON number in a browser
   timestamp_ms: number;
@@ -32,12 +32,12 @@ export type TableInfo = {
   notes_next: number | null; // pass as notes_after for the next page
   push_ready: boolean;
   push_blockers: string[];
-  schema: { name: string; type: string; required: boolean }[];
+  schema: { name: string; type: string; required: boolean; about?: string | null }[]; // about: what a column the import added holds
   snapshots: Snapshot[];
   location: string;
   details: Details;
 };
-export type ExploreColumn = { name: string; type: string };
+export type ExploreColumn = { name: string; type: string; about?: string | null };
 export type ExploreTable = { name: string; table: string; rows: number; columns: ExploreColumn[]; tags: string[]; notes: string[] };
 export type Explore = { namespaces: { name: string; tables: ExploreTable[] }[] };
 export type Details = {
@@ -52,6 +52,7 @@ export type Details = {
   last_updated_ms: number;
   last_import: string | null;
   sources: { id: number; path: string; member: string; format: string; status: string; last_import: string | null; root_id: number | null }[];
+  superseded?: string | null; // "no longer updated since ...; its files now go to ..."
 };
 export type CloudStatus = {
   signed_in: boolean;
@@ -160,6 +161,7 @@ export type Source = {
   changed_since_import?: boolean; // the file was modified after it was imported
   question?: Question | null; // status "waiting": the file is not imported until this is answered
   repeats_unchecked?: string | null; // why repeats are not checked for this file's export (an answer); undo: answer "recheck"
+  columns_remembered?: string[]; // renamed or added columns remembered for this file's export; undo: answer "recheck_columns"
 };
 export type PreviewColumn = { name: string; inferred: string; type: string };
 export type Preview = {
