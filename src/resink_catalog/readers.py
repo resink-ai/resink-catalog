@@ -81,11 +81,15 @@ def detect_format(path: Path) -> str | None:
     return None
 
 
+# A document that a Mac may store as a folder (a package): one file to the user, never scanned inside.
+PACKAGE_SUFFIXES = (".numbers",)
+
 # What a user may expect add-folder to import but it does not (yet): reported as skipped, with the reason.
 SKIP_REASONS = {
     ".xls": "an Excel 97-2003 workbook: open it in Excel and save it as an Excel Workbook (.xlsx)",
     ".xlsb": "a binary Excel workbook: open it in Excel and save it as an Excel Workbook (.xlsx)",
     ".ods": "an OpenDocument spreadsheet: save it as an Excel Workbook (.xlsx), or each sheet as CSV",
+    ".numbers": "a Numbers spreadsheet: in Numbers, choose File > Export To > Excel (.xlsx)",
     ".json": "JSON is not supported yet: export it as CSV or Parquet",
     ".jsonl": "JSON lines are not supported yet: export them as CSV or Parquet",
     ".ndjson": "JSON lines are not supported yet: export them as CSV or Parquet",

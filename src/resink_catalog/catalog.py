@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import logging
+import os
 import re
 import sqlite3
 import warnings
@@ -30,6 +31,7 @@ from .home import default_home, ensure_home, init_db
 from .lock import CatalogLock
 from .query import cancel_query, column_types, json_value, query_arrow, run_query
 from .readers import (
+    PACKAGE_SUFFIXES,
     Decisions,
     NeedsAnswer,
     ReadError,
@@ -3007,16 +3009,29 @@ def _view_reason(o) -> str:
     )
 
 
+def _files(root: Path) -> list[Path]:
+    """The files under `root`, hidden ones left out. A document a Mac stores as a folder (`Book.numbers/`) is one
+    file: it is listed, and nothing inside it is."""
+    out: list[Path] = []
+    for folder, dirs, names in os.walk(root):
+        here = Path(folder)
+        for d in [d for d in dirs if Path(d).suffix.lower() in PACKAGE_SUFFIXES]:
+            dirs.remove(d)
+            out.append(here / d)
+        out.extend(p for p in (here / n for n in names) if p.is_file())
+    return sorted(p for p in out if not p.name.startswith("."))
+
+
 def _discover(root: Path, home: Path | None = None) -> tuple[list[_Unit], dict[str, int]]:
     """The units add-folder works on, and a count of the files that are not data files at all, by extension. The
     catalog's own data directory (`home`) is never read as data: its files are the catalog."""
     units: list[_Unit] = []
     ignored: dict[str, int] = defaultdict(int)
-    for p in sorted(x for x in root.rglob("*") if x.is_file() and not x.name.startswith(".")):
+    for p in _files(root):
         if home is not None and home in p.parents:
             ignored["(the catalog's own data)"] += 1
             continue
-        fmt = detect_format(p)
+        fmt = None if p.is_dir() else detect_format(p)
         if fmt in ("csv", "parquet"):
             units.append(_Unit(p, "", fmt))
         elif fmt == "sqlite":

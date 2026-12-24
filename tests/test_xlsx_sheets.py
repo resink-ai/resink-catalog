@@ -92,3 +92,25 @@ def test_a_cover_sheet_is_no_table_and_a_list_of_one_column_is_one(tmp_path):
     assert m["Cover"] == "no table: 3 cells of text and no rows of data (a cover or notes sheet)"
     assert m["Notes"] == "no table: 2 cells of text and no rows of data (a cover or notes sheet)"
     assert m["Names"] is None and m["Year"] is None
+
+
+def test_a_numbers_file_and_a_numbers_package_are_one_skipped_source_each(tmp_path, catalog):
+    root = tmp_path / "data"
+    root.mkdir()
+    (root / "Budget.numbers").write_bytes(b"PK\x03\x04 a Numbers file, as one zip")
+    package = root / "Stock.numbers"  # on a Mac a Numbers document can be a folder
+    (package / "Data").mkdir(parents=True)
+    (package / "Index.zip").write_bytes(b"PK\x03\x04")
+    (package / "Data" / "inside.csv").write_text("a,b\n1,2\n", encoding="utf-8")  # never read as a source
+    (package / "Metadata.plist").write_text("<plist/>", encoding="utf-8")
+    (root / "plain.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    report = catalog.add_folder_report(root)
+    by = {Path(s["path"]).name: s for s in report["sources"]}
+    assert set(by) == {"Budget.numbers", "Stock.numbers", "plain.csv"}
+    reason = "a Numbers spreadsheet: in Numbers, choose File > Export To > Excel (.xlsx)"
+    for name in ("Budget.numbers", "Stock.numbers"):
+        assert (by[name]["status"], by[name]["error"]) == ("skipped", reason)
+    assert report["ignored"] == {}  # nothing inside the package was looked at
+    assert [r.table for r in catalog.import_folder(root)] == ["data.plain"]
+    assert catalog.scan(apply=True) is not None  # a later scan of the folder keeps it so
+    assert {Path(s["path"]).name for s in catalog.add_folder_report(root)["sources"]} == set(by)
