@@ -31,7 +31,9 @@ test("a folder of exports becomes tables you can inspect and query, in both them
   await expect(page).toHaveURL(/\/$/);
   expect(await page.context().cookies()).toEqual([]);
   await expect(page.getByText(/Your files stay on this computer/)).toBeVisible();
-  await expect(page.getByRole("button", { name: "Add your files" })).toBeDisabled(); // nothing typed yet
+  await page.getByRole("button", { name: "Add your files" }).click(); // never greyed out: with nothing typed it says what is missing
+  await expect(page.getByText("Type the place of a folder or a file first.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Choose a folder" })).toHaveCount(0); // a plain browser cannot open the system's window
   await openData(page, "Data sets");
   await expect(page).toHaveURL(/\/data$/);
   await expect(page.getByText(/^No data yet\. Add a folder/)).toBeVisible();

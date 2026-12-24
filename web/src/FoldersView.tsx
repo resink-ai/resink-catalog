@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, changedTypes, TYPE_NAMES, type ImportResult, type Preview, type Question, type Root, type Source } from "./api";
 import { Badge, DataTable, ErrorNote, statusTone, statusWords, typeWords } from "./components";
 import { fileName, plural } from "./format";
+import { addPlace, useDroppedPaths } from "./desktop";
 import { dataChanged } from "./Health";
+import { PathChooser } from "./PathChooser";
 
 /** `?source=ID` (from a link on Home) marks that file and scrolls to it. */
 /** A file belongs to the folder it was found in: "/d/reports2/a.csv" is not in the folder "/d/reports". */
@@ -16,7 +18,6 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
   const focus = Number(new URLSearchParams(search).get("source")) || null;
   const [roots, setRoots] = useState<Root[]>([]);
   const [sources, setSources] = useState<Source[]>([]);
-  const [path, setPath] = useState("");
   const [open, setOpen] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -63,22 +64,29 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
     }
   };
 
+  // a folder is looked at (nothing imported until confirmed); a file is imported at once
+  const addPaths = (paths: string[], kind?: "folder" | "file") =>
+    void guard(async () => {
+      const found: string[] = [];
+      const imported: ImportResult[] = [];
+      for (const p of paths) {
+        const a = await addPlace(p, kind);
+        if (a.kind === "folder") {
+          const skipped = a.files.filter((s) => s.status === "skipped").length;
+          found.push(`${plural(a.files.length - skipped, "file")} found${skipped ? `, ${skipped} skipped (not data)` : ""}`);
+        } else imported.push(...a.results);
+      }
+      if (imported.length) summarize(imported);
+      if (found.length) setNotice((n) => `${found.join("; ")}. Nothing is imported until you confirm.${imported.length && n ? `\n${n}` : ""}`);
+    });
+  const addRef = useRef(addPaths);
+  addRef.current = addPaths;
+  useDroppedPaths(useCallback((paths: string[]) => addRef.current(paths), []));
+
   return (
     <div>
       <h2>Folders</h2>
-      <form
-        className="row"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (path.trim()) void guard(async () => { const found = await api.addFolder(path.trim()); const skipped = found.filter((s) => s.status === "skipped").length; setNotice(`${plural(found.length - skipped, "file")} found${skipped ? `, ${skipped} skipped (not data)` : ""}. Nothing is imported until you confirm.`); setPath(""); });
-        }}
-      >
-        <label htmlFor="folder-path">Folder on this computer</label>
-        <input id="folder-path" value={path} onChange={(e) => setPath(e.target.value)} placeholder="/home/me/exports" />
-        <button type="submit" disabled={busy || !path.trim()}>
-          Find files
-        </button>
-      </form>
+      <PathChooser onPath={(p, kind) => addPaths([p], kind)} busy={busy} label="Folder on this computer" placeholder="/home/me/exports" submit="Find files" />
       {notice && <p role="status" className="notice" style={{ whiteSpace: "pre-line" }}>{notice}</p>}
       <ErrorNote error={error} />
       {roots.length === 0 && <p className="muted">No folders added yet.</p>}
