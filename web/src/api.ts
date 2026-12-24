@@ -9,6 +9,8 @@ export class ApiError extends Error {
     message: string,
     /** For a failed query: where in the SQL sent the problem is (a character offset), when the engine knows. */
     public position: number | null = null,
+    /** For a failed query told in plain words: the engine's own text, shown under "Details". */
+    public details: string | null = null,
   ) {
     super(message);
   }
@@ -220,14 +222,16 @@ async function raw(method: string, path: string, body?: unknown, signal?: AbortS
   if (!res.ok) {
     let detail = res.statusText;
     let position: number | null = null;
+    let details: string | null = null;
     try {
       const data = await res.json();
       detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail ?? data);
       if (Number.isInteger(data.position)) position = data.position;
+      if (typeof data.details === "string" && data.details) details = data.details;
     } catch {
       /* not JSON */
     }
-    throw new ApiError(res.status, res.status === 401 ? "Not signed in: open the link printed by `resink-catalog serve`." : detail, position);
+    throw new ApiError(res.status, res.status === 401 ? "Not signed in: open the link printed by `resink-catalog serve`." : detail, position, details);
   }
   return res;
 }
