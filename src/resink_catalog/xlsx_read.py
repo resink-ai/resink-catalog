@@ -260,7 +260,7 @@ def _wrapped(cell: Cell) -> str:
     return f"{h}:{rest // 60:02d}"
 
 
-def _cells(ws, epoch: datetime) -> Grid:
+def _cells(ws, epoch: datetime, max_row: int | None = None) -> Grid:
     from openpyxl.utils.datetime import to_excel
 
     out = Grid()
@@ -275,7 +275,7 @@ def _cells(ws, epoch: datetime) -> Grid:
             fmt = formats[sid] = c.number_format or "General"
         return fmt
 
-    for row in ws.iter_rows():
+    for row in ws.iter_rows(max_row=max_row):
         for c in row:
             v = c.value
             if v is None or v == "":
@@ -411,37 +411,14 @@ def _read_cells(
     _merged(s, cells, area, notes)
     rows = cells.rows()
     cols = cells.columns()
-    first_row, last_row, first_col, last_col = rows[0], rows[-1], cols[0], cols[-1]
-
-    def plain(cell: Cell | None) -> str:
-        if cell is None:
-            return ""
-        if cell.kind == "number":
-            return _text(value_of(cell))
-        if cell.kind == "date":
-            return _moment_text(cell.value, True)
-        if cell.kind == "clock":
-            return duration_text(timedelta(days=cell.value), "[h]:mm")
-        return str(cell.value)
-
-    # where the header is: the same rule as for a CSV file, on the cells as written (rows, never lines)
-    grouped = None if area is not None else _group_header(s, cells, rows, first_col, last_col, decisions, notes)
-    if grouped is not None:  # a merged header over several columns, with the names in the row below
-        head_row, header = grouped
-        top, raw, named = head_row - first_row, header, True
-    else:
-        look = range(first_row, min(last_row, first_row + LOOK_LINES) + 1)
-        top = grid_header(
-            [[plain(cells.get(r, c)) for c in range(first_col, last_col + 1)] for r in look],
-            notes,
-            decisions,
-            first_row,
-        )
-        head_row = first_row + top
-        raw = {c: plain(cells.get(head_row, c)) for c in cols}
-        named = top > 0 or all(x.kind == "text" for x in (cells.get(head_row, c) for c in cols) if x is not None)
-        header = {c: " ".join(v.split()) if named else v.strip() for c, v in raw.items()}  # `Order⏎ID` is `Order ID`
+    last_row, first_col, last_col = rows[-1], cols[0], cols[-1]
+    head_row, header, top, raw, named = _header(s, cells, rows, cols, area, decisions, notes)
     data_from = head_row + 1
+    if area is None and (blocks := _blocks(cells, rows, cols, head_row, data_from)):
+        raise ReadError(
+            f"sheet {s.name} holds {len(blocks)} tables ({_list(blocks, 4)}), so it is not read as one: make each "
+            "an Excel Table (select it, then Home > Format as Table), or put each on a sheet of its own"
+        )
     broken = [v for v in raw.values() if named and len(v.split()) > 1 and " ".join(v.split()) != v.strip()]
     if broken:
         notes.append(
@@ -506,6 +483,116 @@ def _read_cells(
     notes.extend(more)
     _digit_notes(table, digits, header, notes)
     return table, notes
+
+
+def _blocks(cells: Grid, rows: list[int], cols: list[int], head_row: int, data_from: int) -> list[str]:
+    """Several tables on one sheet, as ranges (`A1:C5`), or [] for one. Side by side: an empty column between
+    them, and they do not cover the same rows (from the header down: a title above is not a table). One above the
+    other: an empty row, then a row of names only, with numbers or dates below it (one table with a blank row in
+    it goes on with data, not with names)."""
+    parts: list[list[int]] = [[cols[0]]]
+    for c in cols[1:]:
+        (parts[-1].append(c) if c == parts[-1][-1] + 1 else parts.append([c]))
+    if len(parts) > 1:
+        spans = []
+        for part in parts:
+            own = [r for c in part for r in (cells.cols[c][0] if c in cells.cols else []) if r >= head_row]
+            spans.append((min(own), max(own)) if own else (0, 0))
+        if len(set(spans)) > 1:
+            return [f"{_ref(r1, p[0])}:{_ref(r2, p[-1])}" for (r1, r2), p in zip(spans, parts, strict=True)]
+    below = [r for r in rows if r >= data_from]
+    starts = [head_row] + [b for a, b in zip(below, below[1:], strict=False) if b > a + 1]
+    heads = []
+    for i, start in enumerate(starts[1:], 1):
+        names = [cells.get(start, c) for c in cols]
+        filled = [x for x in names if x is not None]
+        if len(filled) < 2 or any(x.kind != "text" for x in filled):
+            continue
+        end = next((b for b in starts[i + 1 :]), rows[-1] + 1)
+        under = [cells.get(r, c) for r in below if start < r < end for c in cols if names[cols.index(c)] is not None]
+        if any(x is not None and x.kind in ("number", "date") for x in under):
+            heads.append(start)
+    if not heads:
+        return []
+    edges = [head_row, *heads, rows[-1] + 1]
+    out = []
+    for a, b in zip(edges, edges[1:], strict=False):
+        last = max(r for r in rows if a <= r < b)
+        out.append(f"{_ref(a, cols[0])}:{_ref(last, cols[-1])}")
+    return out
+
+
+def _plain_cell(cell: Cell | None) -> str:
+    """A cell as plain text, to find the header (its exact text comes later, by column)."""
+    if cell is None:
+        return ""
+    if cell.kind == "number":
+        return _text(value_of(cell))
+    if cell.kind == "date":
+        return _moment_text(cell.value, True)
+    if cell.kind == "clock":
+        return duration_text(timedelta(days=cell.value), "[h]:mm")
+    return str(cell.value)
+
+
+def _header(s: SheetScan, cells: Grid, rows: list[int], cols: list[int], area, decisions: Decisions, notes: list[str]):
+    """Where the header is: the same rule as for a CSV file, on the cells as written (rows, never lines). Returns
+    (the header row, {column: name}, the title rows above it, {column: name as written}, whether the row names)."""
+    first_row, last_row, first_col, last_col = rows[0], rows[-1], cols[0], cols[-1]
+    grouped = None if area is not None else _group_header(s, cells, rows, first_col, last_col, decisions, notes)
+    if grouped is not None:  # a merged header over several columns, with the names in the row below
+        head_row, header = grouped
+        return head_row, header, head_row - first_row, header, True
+    look = range(first_row, min(last_row, first_row + LOOK_LINES) + 1)
+    top = grid_header(  # columns with no cell at all (a spacer) are left out: they name nothing
+        [[_plain_cell(cells.get(r, c)) for c in cols] for r in look],
+        notes,
+        decisions,
+        first_row,
+    )
+    head_row = first_row + top
+    raw = {c: _plain_cell(cells.get(head_row, c)) for c in cols}
+    named = top > 0 or all(x.kind == "text" for x in (cells.get(head_row, c) for c in cols) if x is not None)
+    header = {c: " ".join(v.split()) if named else v.strip() for c, v in raw.items()}  # `Order⏎ID` is `Order ID`
+    return head_row, header, top, raw, named
+
+
+def sheet_columns(path: Path, members: list[str]) -> dict[str, list[str] | None]:
+    """The column names of some sheets of a workbook, from their first rows only, without asking anything (to
+    group the sheets of an export when the folder is added). None for a sheet that cannot be read."""
+    import openpyxl
+
+    out: dict[str, list[str] | None] = dict.fromkeys(members)
+    try:
+        book = scan(path)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            wb = openpyxl.load_workbook(path, read_only=True, data_only=True, keep_links=False)
+    except Exception:  # reported when the sheet is imported
+        return out
+    try:
+        for member in members:
+            s = next((x for x in book.sheets if x.name == member and x.kind == "worksheet"), None)
+            if s is None or member not in wb.sheetnames:
+                continue
+            try:
+                ws = wb[member]
+                ws.reset_dimensions()
+                cells = _cells(ws, wb.epoch, max_row=FIRST_ROWS)
+                if not len(cells):
+                    continue
+                _merged(s, cells, None, [])
+                rows, cols = cells.rows()[:FIRST_ROWS], cells.columns()
+                _, header, *_ = _header(s, cells, rows, cols, None, Decisions(ask=False), [])
+                out[member] = [header.get(c) or "" for c in range(cols[0], cols[-1] + 1)]
+            except Exception:  # one sheet that cannot be read is alone; the others are still grouped
+                continue
+    finally:
+        wb.close()
+    return out
+
+
+FIRST_ROWS = 200  # the rows read to find a sheet's column names when its folder is added
 
 
 def _group_header(

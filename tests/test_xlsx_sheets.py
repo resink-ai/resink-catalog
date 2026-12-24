@@ -114,3 +114,161 @@ def test_a_numbers_file_and_a_numbers_package_are_one_skipped_source_each(tmp_pa
     assert [r.table for r in catalog.import_folder(root)] == ["data.plain"]
     assert catalog.scan(apply=True) is not None  # a later scan of the folder keeps it so
     assert {Path(s["path"]).name for s in catalog.add_folder_report(root)["sources"]} == set(by)
+
+
+def test_a_row_written_directly_is_the_same_as_the_csv_writer_writes_it():
+    from resink_catalog.xlsx_read import _csv, _line
+
+    for values in (
+        ["a", "b"],
+        ["", "x"],
+        ["x", ""],
+        ["", ""],
+        ["one"],
+        ["a,b", "c"],
+        ['say "hi"', "d"],
+        ["two\nlines", "e"],
+        ["cr\r", "f"],
+        [" lead", "trail "],
+        ["\u2028", "\x0c"],
+        ["#N/A", "27:30"],
+        ["1,234.50", "x"],
+    ):
+        assert _line(values) == _csv([values]), values
+
+
+def month(rows_: list[list]) -> str:
+    return rows([["order", "day", "amount"], *rows_])
+
+
+def test_a_sheet_per_month_is_one_table_and_a_new_month_is_appended(tmp_path, catalog):
+    from xlsx_book import F
+
+    day = "yyyy-mm-dd"
+    from datetime import date
+
+    root = tmp_path / "data"
+    aug = [["A1", F(date(2026, 8, 3), day), F(10.5, "0.00")], ["A2", F(date(2026, 8, 9), day), F(4, "0.00")]]
+    sep = [["S1", F(date(2026, 9, 1), day), F(7.25, "0.00")]]
+    summary = rows([["month", "total"], ["Aug", 14.5]])
+    Book().sheet("Aug 2026", month(aug)).sheet("Sep 2026", month(sep)).sheet("Summary", summary).write(
+        root / "shop.xlsx"
+    )
+    report = catalog.add_folder_report(root)
+    by = {s["member"]: s for s in report["sources"]}
+    assert {m: (s["target_table"], s["mode"]) for m, s in by.items()} == {
+        "Aug 2026": ("shop.shop", "append"),
+        "Sep 2026": ("shop.shop", "append"),
+        "Summary": ("shop.summary", "overwrite"),
+    }
+    results = catalog.import_folder(root)
+    assert all(r.outcome in ("created", "updated") for r in results), [(r.source, r.outcome, r.error) for r in results]
+    got = catalog.query_json('SELECT _source_file, "order", amount FROM shop.shop ORDER BY "order"')["rows"]
+    assert got == [
+        ["shop.xlsx#Aug 2026", "A1", "10.50"],
+        ["shop.xlsx#Aug 2026", "A2", "4.00"],
+        ["shop.xlsx#Sep 2026", "S1", "7.25"],
+    ]
+
+    # next month the workbook is saved again with a sheet more, and the sheets in another order
+    octo = [["O1", F(date(2026, 10, 2), day), F(3, "0.00")]]
+    Book().sheet("Oct 2026", month(octo)).sheet("Summary", summary).sheet("Aug 2026", month(aug)).sheet(
+        "Sep 2026", month(sep)
+    ).write(root / "shop.xlsx")
+    report = catalog.scan(apply=True)
+    assert len(report["unchanged"]) == 3 and len(report["new"]) == 1  # moved sheets change nothing
+    [r] = catalog.import_folder(root)
+    assert (r.outcome, r.table) == ("updated", "shop.shop")
+    rows_now = catalog.query_json('SELECT _source_file, "order" FROM shop.shop ORDER BY "order"')["rows"]
+    assert [r[1] for r in rows_now] == ["A1", "A2", "O1", "S1"]
+    assert ["shop.xlsx#Oct 2026", "O1"] in rows_now
+
+    # a month removed from the workbook keeps its rows; the folder view says the sheet is missing
+    Book().sheet("Oct 2026", month(octo)).sheet("Aug 2026", month(aug)).sheet("Summary", summary).write(
+        root / "shop.xlsx"
+    )
+    report = catalog.scan(apply=True)
+    assert any("Sep 2026" in m for m in report["missing"])
+    assert catalog.query_json("SELECT count(*) FROM shop.shop")["rows"] == [[4]]
+
+
+STOCK = [["sku", "on hand"], ["T-1", 4], ["T-2", 9], ["C-1", 2], ["C-2", 0]]
+
+
+def test_a_renamed_sheet_goes_on_in_its_table_when_its_rows_prove_it(tmp_path, catalog):
+    root = tmp_path / "data"
+    Book().sheet("Stock", rows(STOCK)).sheet("Notes", rows([["note"], ["x"], ["y"]])).write(root / "shop.xlsx")
+    catalog.add_folder(root)
+    catalog.import_folder(root)
+    Book().sheet("Notes", rows([["note"], ["x"], ["y"]])).sheet("Inventory", rows([*STOCK, ["M-1", 5]])).write(
+        root / "shop.xlsx"
+    )
+    report = catalog.scan(apply=True)
+    assert any("Stock" in m for m in report["missing"]) and any("Inventory" in n for n in report["new"])
+    [r] = catalog.import_folder(root)
+    assert (r.table, r.outcome) == ("shop.stock", "updated")
+    assert any("sheet Stock is now called Inventory (4 of its rows are the same)" in n for n in r.notes)
+    assert catalog.query_json("SELECT count(*) FROM shop.stock")["rows"] == [[5]]
+    assert "shop.inventory" not in {s["target_table"] for s in catalog.sources()}  # no second table
+    assert {s["member"]: s["status"] for s in catalog.sources()}["Stock"] == "forgotten"
+
+
+@pytest.mark.parametrize("choice", ["same", "new"])
+def test_a_renamed_sheet_without_proof_waits_and_each_choice_ends_the_waiting(tmp_path, catalog, choice):
+    root = tmp_path / "data"
+    Book().sheet("Stock", rows(STOCK)).write(root / "shop.xlsx")
+    catalog.add_folder(root)
+    catalog.import_folder(root)
+    counted = [["sku", "on hand"], ["T-1", 5], ["T-2", 8], ["C-1", 2]]  # a new count: one row the same
+    Book().sheet("Count", rows(counted)).write(root / "shop.xlsx")
+    catalog.scan(apply=True)
+    [r] = catalog.import_folder(root)
+    assert (r.outcome, r.question["kind"], r.question["recommended"]) == ("waiting", "sheet_renamed", None)
+    [res] = catalog.answer(r.source_id, choice)
+    assert res.outcome in ("created", "updated")
+    if choice == "same":
+        assert res.table == "shop.stock" and catalog.query_json("SELECT count(*) FROM shop.stock")["rows"] == [[3]]
+    else:
+        assert res.table == "shop.count" and catalog.query_json("SELECT count(*) FROM shop.stock")["rows"] == [[4]]
+
+
+def test_a_sheet_with_several_tables_is_not_read_as_one_and_names_them(tmp_path):
+    from resink_catalog.readers import ReadError
+
+    side = [["item", "units", None, "region", "target"], ["tea", 3, None, "East", 10], ["cake", 1, None, None, None]]
+    side += [["jam", 2, None, None, None]]
+    with pytest.raises(ReadError, match=r"holds 2 tables \(A1:B4, D1:E2\)"):
+        read(Book().sheet("S", rows(side)).write(tmp_path / "side.xlsx"))
+    stacked = [["item", "units"], ["tea", 3], ["cake", 1], [None, None], ["region", "target"], ["East", 10]]
+    with pytest.raises(ReadError, match=r"holds 2 tables \(A1:B3, A5:B6\).*Format as Table"):
+        read(Book().sheet("S", rows(stacked)).write(tmp_path / "stacked.xlsx"))
+
+
+def test_one_table_with_a_blank_row_or_an_empty_column_is_still_one_table(tmp_path):
+    gap = [["item", "units"], ["tea", 3], [None, None], ["cake", 1], ["jam", 2]]
+    t, _ = read(Book().sheet("S", rows(gap)).write(tmp_path / "gap.xlsx"))
+    assert t.num_rows == 3
+    spacer = [["Report", None, None, None], [None], ["item", "units", None, "note"], ["tea", 3, None, "x"]]
+    spacer += [["cake", 1, None, "y"]]
+    t, _ = read(Book().sheet("S", rows(spacer)).write(tmp_path / "spacer.xlsx"))
+    assert t.num_rows == 2 and "note" in t.schema.names
+    names = [["name", "city"], ["Ann", "Oslo"], [None, None], ["Bob", "Rome"]]  # text only after the gap: data
+    t, _ = read(Book().sheet("S", rows(names)).write(tmp_path / "names.xlsx"))
+    assert t.num_rows == 2
+
+
+@pytest.mark.parametrize("first_whole", [True, False])
+def test_the_seconds_of_a_duration_keep_one_type_across_months(tmp_path, catalog, first_whole):
+    from xlsx_book import F
+
+    root = tmp_path / "data"
+    whole = rows([["job", "spent"], ["a", F(1.5 / 24, "[h]:mm:ss")], ["b", F(0.25, "[h]:mm:ss")]])
+    parts = rows([["job", "spent"], ["c", F((3600 + 0.5) / 86400, "[h]:mm:ss.000")]])  # half a second more
+    first, second = (whole, parts) if first_whole else (parts, whole)  # August is imported first
+    Book().sheet("2026-08", first).sheet("2026-09", second).write(root / "jobs.xlsx")
+    catalog.add_folder(root)
+    results = catalog.import_folder(root)
+    assert [r.outcome for r in results] == ["created", "updated"], [(r.outcome, r.error) for r in results]
+    got = catalog.query_json('SELECT job, "spent (seconds)" FROM jobs.jobs ORDER BY job')
+    assert got["rows"] == [["a", "5400.00"], ["b", "21600.00"], ["c", "3600.50"]]
+    assert dict(zip(got["columns"], got["types"], strict=True))["spent (seconds)"].startswith("decimal")  # one type

@@ -43,6 +43,17 @@ SUFFIX = re.compile(
     re.IGNORECASE,
 )
 PERIOD = re.compile(r"(?<!\d)((?:19|20)\d{2})[-_.]?(0[1-9]|1[0-2])(?:[-_.]?(0[1-9]|[12]\d|3[01]))?(?!\d)")
+MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+_MONTH = (
+    r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?"
+    r"|nov(?:ember)?|dec(?:ember)?)"
+)
+# a month by its English name and a year, either way round: `Aug 2026`, `August-2026`, `2026 Aug` (a sheet's name)
+NAMED_PERIOD = re.compile(
+    rf"(?<![a-z]){_MONTH}[ _.-]?((?:19|20)\d{{2}})(?!\d)|(?<!\d)((?:19|20)\d{{2}})[ _.-]?{_MONTH}(?![a-z])",
+    re.IGNORECASE,
+)
+SHEET_NAME = re.compile(r"\.xls[xm]#", re.IGNORECASE)  # `book.xlsx#Aug 2026`: a sheet of a workbook
 
 
 def base_stem(stem: str) -> str:
@@ -55,14 +66,27 @@ def base_stem(stem: str) -> str:
 
 
 def has_suffix(name: str) -> bool:
-    stem = Path(name).stem
+    stem = stem_of(name)
     return base_stem(stem) != stem
 
 
+def stem_of(name: str) -> str:
+    """A file's name without its extension; for a sheet of a workbook (`book.xlsx#Aug 2026`), the sheet's name."""
+    m = SHEET_NAME.search(name)
+    return name[m.end() :] if m else Path(name).stem
+
+
 def period(name: str) -> tuple[int, int, int] | None:
-    """The period a file name states (the last date in it), or None: digits alone are not a period."""
+    """The period a file name (or a sheet's) states (the last date in it), or None: digits alone are not a period.
+    A sheet is often named by its month: `Aug 2026`."""
+    stem = base_stem(stem_of(name))
+    named = list(NAMED_PERIOD.finditer(stem))
+    if named:
+        m = named[-1]
+        month, year = (m.group(1), m.group(2)) if m.group(1) else (m.group(4), m.group(3))
+        return int(year), MONTHS.index(month[:3].lower()) + 1, 0
     found = None
-    for m in PERIOD.finditer(base_stem(Path(name).stem)):
+    for m in PERIOD.finditer(stem):
         y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
         if d:
             try:
