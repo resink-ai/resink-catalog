@@ -31,9 +31,9 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: desktop-${{ github.ref }}
-  cancel-in-progress: true
+concurrency:  # one run per pull request (also when a stacked pull request's base is pushed); never cancelled on main
+  group: desktop-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   RUNS: "3"
