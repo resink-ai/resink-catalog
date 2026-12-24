@@ -6,7 +6,7 @@ export function DataTable({ columns, rows, caption }: { columns: string[]; rows:
   if (columns.length === 0) return <p className="muted">No columns.</p>;
   return (
     <div className="table-wrap">
-      <table>
+      <table className="data">
         {caption && <caption className="sr-only">{caption}</caption>}
         <thead>
           <tr>
@@ -55,5 +55,56 @@ export function Badge({ tone, children }: { tone: "ok" | "warn" | "bad" | "info"
   );
 }
 
-export const statusTone = (s: string): "ok" | "warn" | "bad" | "info" =>
-  s === "imported" ? "ok" : s === "error" || s === "missing" ? "bad" : s === "changed" || s === "clash" || s === "skipped" || s === "dropped" || s === "waiting" ? "warn" : "info";
+/** A file's state in plain words (the API's status names stay as they are). */
+const STATUS_WORDS: Record<string, string> = {
+  imported: "Imported",
+  proposed: "Not imported yet",
+  waiting: "Waiting for you",
+  error: "Couldn't read",
+  clash: "Name taken twice",
+  changed: "Changed",
+  skipped: "Skipped",
+  dropped: "Removed",
+  missing: "File gone",
+  forgotten: "Forgotten",
+};
+export const statusWords = (s: string): string => STATUS_WORDS[s] ?? s;
+
+/** Amber and red only for what needs the user (the states counted in attention.ts); a removed data set is the user's own choice. */
+export const statusTone = (s: string): "ok" | "warn" | "bad" | "info" | "plain" =>
+  s === "imported" ? "ok" : s === "error" || s === "missing" ? "bad" : s === "changed" || s === "clash" || s === "waiting" || s === "skipped" ? "warn" : s === "dropped" || s === "forgotten" ? "plain" : "info";
+
+/** What a column holds, in words; the API's type names (`long`, `double`, ...) stay as they are. */
+const TYPE_WORDS: Record<string, string> = {
+  string: "text",
+  long: "whole number",
+  int: "whole number",
+  integer: "whole number",
+  double: "number",
+  float: "number",
+  boolean: "yes or no",
+  date: "date",
+  timestamp: "date and time",
+  timestamptz: "date and time",
+  "timestamp with time zone": "date and time",
+  bigint: "whole number",
+  smallint: "whole number",
+  tinyint: "whole number",
+  hugeint: "whole number",
+  real: "number",
+  varchar: "text",
+  bool: "yes or no",
+};
+export const typeWords = (t: string): string => TYPE_WORDS[t.toLowerCase()] ?? (t.toLowerCase().startsWith("decimal") ? "number" : t);
+
+/**
+ * A page outside this app: an ordinary link that opens a new browser tab (the desktop app opens it in the system
+ * browser). Never window.open, which a desktop window may block.
+ */
+export function OutsideLink({ href, children, className }: { href: string; children: ReactNode; className?: string }) {
+  return (
+    <a href={href} target="_blank" rel="noopener" className={className}>
+      {children}
+    </a>
+  );
+}

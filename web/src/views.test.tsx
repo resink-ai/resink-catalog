@@ -37,19 +37,24 @@ const info = {
   ],
 };
 
-test("table detail shows schema, sample rows and snapshot history", async () => {
+test("a data set's page shows rows first, then columns in words, notes and versions; no engine words outside For developers", async () => {
   routes({
     "GET /api/v1/tables/shop.orders": info,
     "GET /api/v1/tables/shop.orders/sample": { columns: ["id", "name"], rows: [[1, "ann"], [2, null]] },
   });
-  render(<TableDetail name="shop.orders" />);
-  expect(await screen.findByText("ready to push")).toBeInTheDocument();
-  expect(screen.getByRole("columnheader", { name: "type" })).toBeInTheDocument();
-  expect(screen.getByRole("cell", { name: "long" })).toBeInTheDocument();
-  await userEvent.click(screen.getByRole("tab", { name: "Sample rows" }));
-  expect(await screen.findByRole("cell", { name: "ann" })).toBeInTheDocument();
-  await userEvent.click(screen.getByRole("tab", { name: "Snapshot history" }));
-  expect(screen.getAllByRole("row")).toHaveLength(3); // header + two snapshots
+  const { container } = render(<TableDetail name="shop.orders" />);
+  expect(await screen.findByRole("heading", { name: "orders" })).toBeInTheDocument();
+  expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["Rows", "Columns", "Notes (0)", "Versions", "Data profile", "Cloud"]);
+  expect(await screen.findByRole("cell", { name: "ann" })).toBeInTheDocument(); // Rows is the first tab
+  expect(container.querySelector(".obj-facts")).toHaveTextContent("4 rows");
+  await userEvent.click(screen.getByRole("tab", { name: "Columns" }));
+  expect(screen.getByRole("columnheader", { name: "Holds" })).toBeInTheDocument();
+  expect(screen.getByRole("cell", { name: "whole number" })).toBeInTheDocument();
+  const visible = () => [...container.querySelectorAll("*")].filter((e) => !e.closest("details.dev") && e.children.length === 0).map((e) => e.textContent).join(" ");
+  expect(visible()).not.toMatch(/namespace|snapshot|iceberg|mcp|schema|\btags?\b/i);
+  await userEvent.click(screen.getByRole("tab", { name: "Versions" }));
+  expect(screen.getAllByRole("row")).toHaveLength(3); // header + two versions
+  expect(visible()).not.toMatch(/namespace|snapshot|iceberg|mcp|schema/i);
 });
 
 test("the schema says in plain words what a column the import added holds", async () => {
@@ -64,14 +69,20 @@ test("the schema says in plain words what a column the import added holds", asyn
     },
   });
   render(<TableDetail name="shop.orders" />);
-  expect(await screen.findByRole("columnheader", { name: "about" })).toBeInTheDocument();
+  await userEvent.click(await screen.findByRole("tab", { name: "Columns" }));
+  expect(await screen.findByRole("columnheader", { name: "About" })).toBeInTheDocument();
   expect(screen.getByRole("cell", { name: about })).toBeInTheDocument();
 });
 
-test("a table that cannot be pushed says why", async () => {
-  routes({ "GET /api/v1/tables/t": { ...info, push_ready: false, push_blockers: ["delete files"] } });
+test("a data set that cannot be pushed says why under Cloud", async () => {
+  routes({
+    "GET /api/v1/tables/t": { ...info, push_ready: false, push_blockers: ["delete files"] },
+    "GET /api/v1/cloud": { signed_in: false, login: { state: "idle" } },
+    "GET /api/v1/tables/shop.orders/push": { table: "shop.orders", current_snapshot_id: "5", targets: [], job: null },
+  });
   render(<TableDetail name="t" />);
-  expect(await screen.findByText(/not pushable: delete files/)).toBeInTheDocument();
+  await userEvent.click(await screen.findByRole("tab", { name: "Cloud" }));
+  expect(await screen.findByText(/cannot be pushed yet: delete files/)).toBeInTheDocument();
 });
 
 test("changing a column type saves it, refreshes the preview and imports with the change", async () => {
@@ -101,7 +112,8 @@ test("changing a column type saves it, refreshes the preview and imports with th
   expect(select).toHaveValue("long");
   await userEvent.selectOptions(select, "string");
   await waitFor(() => expect(screen.getByLabelText("Type of id")).toHaveValue("string"));
-  expect(screen.getByText("inferred long")).toBeInTheDocument();
+  expect(screen.getByText("guessed whole number")).toBeInTheDocument();
+  expect(within(select).getByRole("option", { name: "text" })).toHaveValue("string"); // the API's type names stay
   expect(await screen.findByRole("cell", { name: "1" })).toBeInTheDocument();
   await userEvent.click(screen.getByRole("button", { name: "Import this file" }));
   await waitFor(() => expect(done).toHaveBeenCalled());
@@ -122,7 +134,7 @@ test("the theme button cycles and sets the attribute on the page", async () => {
   expect(document.documentElement.hasAttribute("data-theme")).toBe(false);
 });
 
-test("the sidebar has Home, Data, Queries and Settings; Data holds Tables and Folders", async () => {
+test("the sidebar has Home, Data, Queries and Settings; Data holds Data sets and Folders", async () => {
   routes({ "GET /api/v1/tables": [], "GET /api/v1/explore": { namespaces: [] }, "GET /api/v1/roots": [], "GET /api/v1/sources": [], "GET /api/v1/info": { name: "resink-catalog", version: "9.9.9" } });
   history.pushState(null, "", "/");
   render(<App />);
@@ -130,13 +142,16 @@ test("the sidebar has Home, Data, Queries and Settings; Data holds Tables and Fo
   expect(within(main).getAllByRole("link").map((a) => a.textContent)).toEqual(["Home", "Data", "Queries", "Settings"]);
   expect(within(main).getByRole("link", { name: "Home" })).toHaveAttribute("aria-current", "page");
   await userEvent.click(within(main).getByRole("link", { name: "Data" }));
-  expect(await screen.findByRole("heading", { name: "Tables" })).toBeInTheDocument();
+  expect(await screen.findByRole("heading", { name: "Data sets" })).toBeInTheDocument();
+  expect(location.pathname).toBe("/data");
   expect(within(main).getByRole("link", { name: "Data" })).toHaveAttribute("aria-current", "page");
   await userEvent.click(within(screen.getByRole("navigation", { name: "Data" })).getByRole("link", { name: "Folders" }));
   expect(await screen.findByRole("heading", { name: "Folders" })).toBeInTheDocument();
+  expect(location.pathname).toBe("/data/folders");
   expect(within(main).getByRole("link", { name: "Data" })).toHaveAttribute("aria-current", "page"); // Folders is part of Data
   await userEvent.click(within(main).getByRole("link", { name: "Queries" }));
-  expect(await screen.findByRole("heading", { name: "SQL" })).toBeInTheDocument();
+  expect(await screen.findByRole("heading", { name: "Queries" })).toBeInTheDocument();
+  expect(location.pathname).toBe("/queries");
   expect(screen.queryByRole("navigation", { name: "Data" })).not.toBeInTheDocument();
   await userEvent.click(within(main).getByRole("link", { name: "Settings" }));
   expect(await screen.findByRole("heading", { name: "Settings" })).toBeInTheDocument();
@@ -167,11 +182,11 @@ const overview = (tables: number, problems: { kind: string; count: number }[] = 
 });
 
 test("the sidebar says all data is up to date when nothing needs the user", async () => {
-  routes({ "GET /api/v1/overview": overview(3, [{ kind: "skipped", count: 2 }]), "GET /api/v1/questions": [], "GET /api/v1/roots": [{ id: 1, path: "/d", name: "d", last_scan: null, counts: { imported: 3, skipped: 2 } }] });
+  routes({ "GET /api/v1/overview": overview(3, [{ kind: "dropped", count: 2 }]), "GET /api/v1/questions": [], "GET /api/v1/roots": [{ id: 1, path: "/d", name: "d", last_scan: null, counts: { imported: 3, dropped: 2 } }] });
   history.pushState(null, "", "/");
   render(<App />);
   const side = screen.getByRole("complementary");
-  expect(await within(side).findByText("All data up to date")).toBeInTheDocument(); // skipped files are not problems
+  expect(await within(side).findByText("All data up to date")).toBeInTheDocument(); // removed data sets are not problems
   expect(within(side).queryByLabelText(/need attention/)).not.toBeInTheDocument();
 });
 
@@ -209,7 +224,7 @@ test("the sidebar says nothing about health when the overview cannot be read", a
   expect(screen.queryByText(/need attention/)).not.toBeInTheDocument();
 });
 
-test("what the AI wrote is marked ai, what the user wrote is marked you", async () => {
+test("notes stay visible, marked by who wrote them; tags stay in the engine but are not shown", async () => {
   routes({
     "GET /api/v1/tables/shop.orders": {
       ...info,
@@ -225,20 +240,22 @@ test("what the AI wrote is marked ai, what the user wrote is marked you", async 
     },
   });
   render(<TableDetail name="shop.orders" />);
-  await userEvent.click(await screen.findByRole("tab", { name: /Notes and tags \(4\)/ }));
+  await userEvent.click(await screen.findByRole("tab", { name: "Notes (2)" }));
   const ai = screen.getByText("One row per order.").closest("li")!;
   expect(ai).toHaveClass("ai");
   expect(ai.querySelector('[aria-label="written by ai"]')).not.toBeNull();
   const mine = screen.getByText("Order number.").closest("li")!;
   expect(mine).toHaveClass("user");
   expect(mine.querySelector('[aria-label="written by you"]')).not.toBeNull();
-  expect(mine).toHaveTextContent("id"); // the column the note is about
-  const tags = screen.getByRole("list", { name: "Tags (editable)" });
-  expect(tags.querySelector(".tag.ai")).toHaveTextContent("sales");
-  expect(tags.querySelector(".tag.user")).toHaveTextContent("finance");
+  expect(ai).toHaveTextContent("Written by AI");
+  expect(mine).toHaveTextContent("Written by you");
+  expect(mine).toHaveTextContent("column id"); // the column the note is about
+  expect(screen.queryByText("sales")).not.toBeInTheDocument();
+  expect(screen.queryByText("finance")).not.toBeInTheDocument();
+  expect(screen.queryByRole("list", { name: /Tags/ })).not.toBeInTheDocument();
 });
 
-test("adding a note and a tag, and deleting a note, call the API and reload", async () => {
+test("adding and deleting a note call the API and reload; there is no way to add a tag", async () => {
   let notes: unknown[] = [];
   const f = routes({
     "GET /api/v1/tables/shop.orders": () => ({ ...info, tags: [], notes, notes_total: notes.length }),
@@ -246,23 +263,20 @@ test("adding a note and a tag, and deleting a note, call the API and reload", as
       notes = [{ id: 9, target: JSON.parse(String(init?.body)).target, body: JSON.parse(String(init?.body)).body, author: "user", created_at: "2026-11-14T10:00:00+00:00" }];
       return notes[0];
     },
-    "POST /api/v1/tables/shop.orders/tags": [],
     "DELETE /api/v1/notes/9": () => {
       notes = [];
       return { removed: 9 };
     },
   });
   render(<TableDetail name="shop.orders" />);
-  await userEvent.click(await screen.findByRole("tab", { name: /Notes and tags/ }));
-  await userEvent.selectOptions(screen.getByLabelText("About"), "shop.orders.id");
+  await userEvent.click(await screen.findByRole("tab", { name: /^Notes/ }));
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "About" }), "shop.orders.id");
   await userEvent.type(screen.getByLabelText("Note"), "Order number");
   await userEvent.click(screen.getByRole("button", { name: "Add note" }));
   expect(await screen.findByText("Order number")).toBeInTheDocument();
   const post = f.mock.calls.find((c) => String(c[0]).endsWith("/notes"))!;
   expect(JSON.parse(String((post[1] as RequestInit).body))).toEqual({ body: "Order number", target: "shop.orders.id" });
-  await userEvent.type(screen.getByLabelText("Add tags (comma separated)"), "sales, finance");
-  await userEvent.click(screen.getByRole("button", { name: "Add" }));
-  await waitFor(() => expect(f.mock.calls.some((c) => String(c[0]).endsWith("/tags"))).toBe(true));
+  expect(screen.queryByLabelText(/tag/i)).not.toBeInTheDocument();
   await userEvent.click(screen.getByRole("button", { name: "Delete note 9" }));
   expect(await screen.findByText("No notes yet.")).toBeInTheDocument();
 });
@@ -276,7 +290,7 @@ test("long note lists come a page at a time, with a button for the next page", a
         : { ...info, notes: [note(1), note(2)], notes_total: 3, notes_next: 2 },
   });
   render(<TableDetail name="shop.orders" />);
-  await userEvent.click(await screen.findByRole("tab", { name: /Notes and tags \(3\)/ }));
+  await userEvent.click(await screen.findByRole("tab", { name: "Notes (3)" }));
   expect(screen.queryByText("note 3")).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Show more notes (2 of 3)" }));
   expect(await screen.findByText("note 3")).toBeInTheDocument();
@@ -286,7 +300,7 @@ test("long note lists come a page at a time, with a button for the next page", a
 
 // ---------- default namespace and name clashes ----------
 
-test("a file in a name clash asks for a table name and saves the one chosen", async () => {
+test("a file in a name clash asks for a data set name and saves the one chosen", async () => {
   const clash = (id: number, path: string): Record<string, unknown> => ({
     id, root_id: 1, path, format: "csv", target_table: "db.orders", mode: "overwrite", status: "clash",
     error: "the table name db.orders is wanted by more than one file", rows: null, column_types: {},
@@ -301,8 +315,8 @@ test("a file in a name clash asks for a table name and saves the one chosen", as
     },
   });
   render(<FoldersView go={() => {}} />);
-  expect(await screen.findByRole("note")).toHaveTextContent(/want the same table name/);
-  const box = screen.getByLabelText("Table name for orders.csv", { selector: "#table-2" });
+  expect(await screen.findByRole("note")).toHaveTextContent(/want the same data set name/);
+  const box = screen.getByLabelText("Data set name for orders.csv", { selector: "#table-2" });
   await userEvent.clear(box);
   await userEvent.type(box, "db.orders_old");
   await userEvent.click(within(box.closest("form")!).getByRole("button", { name: "Use this name" }));
@@ -429,7 +443,7 @@ test("the folders view lists the notes of an import under the count", async () =
     "POST /api/v1/sources/import": [{ source_id: 1, path: src.path, table: "d.film", outcome: "created", rows: 1, error: null, notes: [note] }],
   });
   render(<FoldersView go={() => {}} />);
-  await userEvent.click(await screen.findByRole("button", { name: /Import 1 pending/ }));
+  await userEvent.click(await screen.findByRole("button", { name: "Import 1 file" }));
   const status = await screen.findByRole("status");
   expect(status).toHaveTextContent("1 imported, 0 failed.");
   expect(status).toHaveTextContent("d.film: column x: the file gives it no type");
@@ -455,7 +469,7 @@ test("a SQLite table shows its database and table, and a skipped file shows why 
   expect(screen.getByText(/a view: the catalog has tables, not views/)).toBeInTheDocument();
   expect(screen.getByText("spreadsheet: export it as CSV")).toBeInTheDocument();
   expect(screen.getAllByRole("button", { name: "Review" })).toHaveLength(1); // only the table can be reviewed
-  expect(screen.getByRole("button", { name: /Import 1 pending/ })).toBeInTheDocument(); // skipped files are not pending
+  expect(screen.getByRole("button", { name: "Import 1 file" })).toBeInTheDocument(); // skipped files are not pending
 });
 
 // ---------- rename, drop, and files whose table was dropped ----------
@@ -467,7 +481,7 @@ const detailRoutes = (extra: Record<string, unknown> = {}) =>
     ...extra,
   });
 
-test("renaming a table asks for the new name and goes to the table under it", async () => {
+test("renaming a data set asks for the new name and goes to it under that name", async () => {
   const go = vi.fn();
   const f = detailRoutes({ "POST /api/v1/tables/shop.orders/rename": { renamed: "shop.orders", to: "crm.sales", sources: 1 } });
   render(<TableDetail name="shop.orders" go={go} />);
@@ -476,7 +490,7 @@ test("renaming a table asks for the new name and goes to the table under it", as
   await userEvent.clear(box);
   await userEvent.type(box, "crm.sales");
   await userEvent.click(screen.getByRole("button", { name: "Rename" }));
-  await waitFor(() => expect(go).toHaveBeenCalledWith("/tables/crm.sales"));
+  await waitFor(() => expect(go).toHaveBeenCalledWith("/data/crm.sales"));
   const call = f.mock.calls.find((c) => String(c[0]).endsWith("/rename"))!;
   expect(JSON.parse(String(call[1]?.body))).toEqual({ to: "crm.sales" });
 });
@@ -499,24 +513,24 @@ test("a refused rename shows the reason and stays", async () => {
   expect(go).not.toHaveBeenCalled();
 });
 
-test("dropping a table asks first, says what stays, and only then deletes", async () => {
+test("deleting a data set asks first, says the files stay, and only then deletes", async () => {
   const go = vi.fn();
   const f = detailRoutes({ "DELETE /api/v1/tables/shop.orders": { dropped: "shop.orders", sources: 1 } });
   render(<TableDetail name="shop.orders" go={go} />);
-  await userEvent.click(await screen.findByRole("button", { name: "Drop table" }));
-  const dialog = screen.getByRole("alertdialog", { name: "Drop shop.orders" });
-  expect(dialog).toHaveTextContent("delete its data");
-  expect(dialog).toHaveTextContent("marked dropped");
+  await userEvent.click(await screen.findByRole("button", { name: "Delete…" }));
+  const dialog = screen.getByRole("alertdialog", { name: "Delete orders" });
+  expect(dialog).toHaveTextContent("Delete orders from the app?");
+  expect(dialog).toHaveTextContent("The files it came from stay on your computer, untouched");
   expect(f.mock.calls.some((c) => c[1]?.method === "DELETE")).toBe(false); // nothing happened yet
   await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
   expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
-  await userEvent.click(screen.getByRole("button", { name: "Drop table" }));
-  await userEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Drop table" }));
-  await waitFor(() => expect(go).toHaveBeenCalledWith("/tables"));
+  await userEvent.click(screen.getByRole("button", { name: "Delete…" }));
+  await userEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete" }));
+  await waitFor(() => expect(go).toHaveBeenCalledWith("/data"));
   expect(f.mock.calls.filter((c) => c[1]?.method === "DELETE")).toHaveLength(1);
 });
 
-test("a file whose table was dropped offers re-import and forget", async () => {
+test("a file whose data set was deleted offers to import it again or forget it", async () => {
   const dropped = { id: 4, root_id: 1, path: "/d/orders.csv", member: "", format: "csv", target_table: "shop.orders", mode: "overwrite", status: "dropped", error: "the table was dropped; import this file again, or forget it", rows: null, column_types: {} };
   let sources: unknown[] = [dropped];
   const f = routes({
@@ -534,7 +548,7 @@ test("a file whose table was dropped offers re-import and forget", async () => {
   const first = render(<FoldersView go={() => {}} />);
   expect(await screen.findByText(/the table was dropped/)).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Review" })).not.toBeInTheDocument();
-  await userEvent.click(screen.getByRole("button", { name: "Re-import shop.orders" }));
+  await userEvent.click(screen.getByRole("button", { name: "Import shop.orders again" }));
   await waitFor(() => expect(f.mock.calls.some((c) => String(c[0]).endsWith("/sources/import"))).toBe(true));
   expect(JSON.parse(String(f.mock.calls.find((c) => String(c[0]).endsWith("/sources/import"))![1]?.body))).toEqual({ source_id: 4 });
   first.unmount();
@@ -542,7 +556,7 @@ test("a file whose table was dropped offers re-import and forget", async () => {
   render(<FoldersView go={() => {}} />);
   await userEvent.click(await screen.findByRole("button", { name: "Forget orders.csv" }));
   await waitFor(() => expect(f.mock.calls.some((c) => c[1]?.method === "DELETE")).toBe(true));
-  expect(await screen.findByText("forgotten")).toBeInTheDocument();
+  expect(await screen.findByText("Forgotten")).toBeInTheDocument();
 });
 
 test("forgetting one table of a database file names the table", async () => {
@@ -566,10 +580,10 @@ test("Folders marks a file that changed after it was imported, and the Home link
   });
   render(<FoldersView go={() => {}} search="?source=2" />);
   const b = await screen.findByRole("row", { name: /b\.csv/ });
-  expect(within(b).getByText("file changed since import")).toBeInTheDocument();
+  expect(within(b).getByText("Changed since import")).toBeInTheDocument();
   expect(b).toHaveAttribute("aria-current", "location"); // the file the link named
   const a = screen.getByRole("row", { name: /a\.csv/ });
-  expect(within(a).queryByText("file changed since import")).not.toBeInTheDocument();
+  expect(within(a).queryByText("Changed since import")).not.toBeInTheDocument();
   expect(a).not.toHaveAttribute("aria-current");
   await userEvent.click(within(b).getByRole("button", { name: "Import b.csv again" }));
   await waitFor(() => expect(f.mock.calls.some((c) => String(c[0]).endsWith("/sources/import"))).toBe(true));

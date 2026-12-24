@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { FoldersView } from "./FoldersView";
 import { attentionText, Health, useHealth } from "./Health";
 import { Home } from "./Home";
+import { QuestionPage } from "./QuestionPanel";
 import { Icon, type IconName } from "./icons";
 import { Settings } from "./Settings";
 import { SqlView } from "./SqlView";
@@ -12,12 +13,14 @@ import { usePath } from "./useRoute";
 const THEME_LABEL: Record<Theme, string> = { system: "Theme: system", light: "Theme: light", dark: "Theme: dark" };
 const THEME_ICON: Record<Theme, IconName> = { system: "monitor", light: "sun", dark: "moon" };
 
-export type Section = "home" | "tables" | "folders" | "sql" | "settings";
+export type Section = "home" | "tables" | "folders" | "question" | "sql" | "settings";
 
+/** The place for a path (already moved to its new address by `usePath`). */
 export function sectionOf(path: string): Section {
-  if (path.startsWith("/folders")) return "folders";
-  if (path.startsWith("/sql")) return "sql";
-  if (path.startsWith("/tables")) return "tables";
+  if (path === "/data/folders") return "folders";
+  if (/^\/data\/question\/\d+$/.test(path)) return "question";
+  if (path === "/data" || path.startsWith("/data/")) return "tables";
+  if (path.startsWith("/queries")) return "sql";
   if (path.startsWith("/settings")) return "settings";
   return "home";
 }
@@ -25,8 +28,8 @@ export function sectionOf(path: string): Section {
 /** The main places, in the order of the sidebar. A place shows only once its screen exists. */
 const NAV: { to: string; label: string; icon: IconName; sections: Section[] }[] = [
   { to: "/", label: "Home", icon: "home", sections: ["home"] },
-  { to: "/tables", label: "Data", icon: "data", sections: ["tables", "folders"] },
-  { to: "/sql", label: "Queries", icon: "query", sections: ["sql"] },
+  { to: "/data", label: "Data", icon: "data", sections: ["tables", "folders", "question"] },
+  { to: "/queries", label: "Queries", icon: "query", sections: ["sql"] },
   { to: "/settings", label: "Settings", icon: "gear", sections: ["settings"] },
 ];
 
@@ -37,7 +40,7 @@ export function App() {
 
   const health = useHealth(path);
   const section = sectionOf(path);
-  const selected = path.startsWith("/tables/") ? decodeURIComponent(path.slice("/tables/".length)) : null;
+  const selected = section === "tables" && path.startsWith("/data/") ? decodeURIComponent(path.slice("/data/".length)) : null;
   const link = (to: string, label: string, current: boolean, extra?: React.ReactNode, icon?: IconName) => (
     <a href={to} aria-current={current ? "page" : undefined} onClick={(e) => { e.preventDefault(); go(to); }}>
       {icon && <Icon name={icon} />}
@@ -81,15 +84,16 @@ export function App() {
         </div>
       </aside>
       <main id="main" tabIndex={-1}>
-        {(section === "tables" || section === "folders") && (
+        {(section === "tables" || section === "folders" || section === "question") && (
           <nav aria-label="Data" className="subnav">
-            {link("/tables", "Tables", section === "tables")}
-            {link("/folders", "Folders", section === "folders")}
+            {link("/data", "Data sets", section === "tables")}
+            {link("/data/folders", "Folders", section === "folders" || section === "question")}
           </nav>
         )}
         {section === "home" && <Home go={go} />}
         {section === "tables" && <TablesView selected={selected} go={go} />}
         {section === "folders" && <FoldersView key={search} go={go} search={search} />}
+        {section === "question" && <QuestionPage key={path} id={Number(path.slice("/data/question/".length))} go={go} />}
         {section === "sql" && <SqlView key={search} search={search} go={go} />}
         {section === "settings" && <Settings theme={theme} setTheme={setTheme} />}
       </main>
