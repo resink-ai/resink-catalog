@@ -35,6 +35,7 @@ on:
 
 permissions:
   contents: read
+  actions: read # only to download an earlier test build's installer (DESKTOP_PREVIOUS_RUN)
 
 concurrency:  # one run per pull request (also when a stacked pull request's base is pushed); never cancelled on main
   group: desktop-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
@@ -44,6 +45,11 @@ env:
   RUNS: "3"
   IDLE: "20"
   ONLY: ${{ inputs.only }}
+  # A test branch may set these: its own version number for the test build (higher than an earlier test build's, so a
+  # person sees which one is installed; nothing else changes), and the run of an earlier test build whose installer
+  # this one must upgrade, keeping the data. Empty: the package's version, no such check.
+  DESKTOP_TEST_VERSION: ""
+  DESKTOP_PREVIOUS_RUN: ""
 
 jobs:
   linux:
@@ -61,6 +67,17 @@ jobs:
           DESKTOP_CPUS: "4"
           DESKTOP_MEMORY: 12g
         run: desktop/linux/run.sh build
+      - name: The earlier test build's .deb (DESKTOP_PREVIOUS_RUN)
+        if: env.DESKTOP_PREVIOUS_RUN != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DESKTOP_WORK: ${{ runner.temp }}/out
+        run: |
+          d="$RUNNER_TEMP/previous"; rm -rf "$d"
+          gh run download "$DESKTOP_PREVIOUS_RUN" -R "$GITHUB_REPOSITORY" -n desktop-linux-x64 -D "$d"
+          f=$(find "$d" -name '*.deb' | sort -V | head -1); echo "previous: $f"
+          mkdir -p "$DESKTOP_WORK/previous" && cp "$f" "$DESKTOP_WORK/previous/"
+          echo "DESKTOP_PREVIOUS=previous/$(basename "$f")" >> "$GITHUB_ENV"
       - name: Install and check in a clean Debian 12 desktop (Xvfb, WebKitGTK, WebDriver)
         timeout-minutes: 25
         env:
@@ -124,7 +141,7 @@ jobs:
         env:
           RESINK_ADHOC_SEAL: "1" # test builds: macOS bundles sealed ad hoc (no certificate), see desktop/macos/sign.sh
         run: |
-          v=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -1)
+          v=${DESKTOP_TEST_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -1)}
           b=$(sh desktop/tests/next_version.sh "$v")
           bash desktop/build-app.sh "$OUT/engine-build" "${{ matrix.bundles }}" "$OUT" "$v"
           bash desktop/build-app.sh "$OUT/engine-build" "${{ matrix.bundles }}" "$OUT" "$b"
@@ -152,6 +169,15 @@ jobs:
             { echo "APP=$dir/resink-catalog-desktop.exe"; echo "ENGINE_DIR=$dir/engine"; echo "INSTALL_DIR=$dir"
               echo "INSTALLER_A=$a"; echo "INSTALLER_B=$(ls "$APP_B"/*-setup.exe)"; echo "INSTALL_CMD={} /S"; } >> "$GITHUB_ENV"
           fi
+      - name: The earlier test build's installer (DESKTOP_PREVIOUS_RUN)
+        if: env.DESKTOP_PREVIOUS_RUN != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          d="$RUNNER_TEMP/previous"; rm -rf "$d"
+          gh run download "$DESKTOP_PREVIOUS_RUN" -R "$GITHUB_REPOSITORY" -n "desktop-$RUNNER_OS" -D "$d"
+          f=$(find "$d" \( -name '*.dmg' -o -name '*-setup.exe' \) | sort -V | head -1); echo "previous: $f"
+          echo "PREVIOUS=$f" >> "$GITHUB_ENV"
       - name: Checks
         timeout-minutes: 30
         run: |
@@ -159,7 +185,8 @@ jobs:
             --app "$APP" --engine-dir "$ENGINE_DIR" --install-dir "$INSTALL_DIR" \
             --installers "$INSTALLER_A" --fixtures "$OUT/fixtures" --out "$OUT/results" \
             --scratch "$RUNNER_TEMP/scratch" --runs "$RUNS" --idle "$IDLE" \
-            --upgrade-to "$INSTALLER_B" --downgrade-to "$INSTALLER_A" --install-cmd "$INSTALL_CMD" ${ONLY:+--only "$ONLY"}
+            --upgrade-to "$INSTALLER_B" --downgrade-to "$INSTALLER_A" --install-cmd "$INSTALL_CMD" \
+            ${PREVIOUS:+--previous "$PREVIOUS"} ${ONLY:+--only "$ONLY"}
       - name: Push and Parquet from the installed engine (fake cloud on 127.0.0.1)
         timeout-minutes: 10
         run: |

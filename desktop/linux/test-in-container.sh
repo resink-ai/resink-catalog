@@ -18,6 +18,6 @@ python3 /desktop/tests/checks.py --app /usr/bin/resink-catalog-desktop --engine-
   --installers /work/"$APP_A"/*.deb --fixtures /work/fixtures --out "$out" --scratch /tmp/desktop-scratch \
   --tauri-driver /work/tauri-driver --runs "${RUNS:-5}" --idle "${IDLE:-30}" \
   --upgrade-to "$(ls /work/"$APP_B"/*.deb)" --downgrade-to "$(ls /work/"$APP_A"/*.deb)" \
-  --install-cmd "sudo dpkg -i {}" ${ONLY:+--only "$ONLY"} || code=$?
+  --install-cmd "sudo dpkg -i {}" ${PREVIOUS:+--previous "/work/$PREVIOUS"} ${ONLY:+--only "$ONLY"} || code=$?
 cp -r /tmp/desktop-scratch/shell-logs "$out/" 2>/dev/null || true
 exit $code
