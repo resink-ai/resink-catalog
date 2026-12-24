@@ -28,7 +28,7 @@ from . import columns as cm
 from . import repeats as rp
 from .home import default_home, ensure_home, init_db
 from .lock import CatalogLock
-from .query import cancel_query, query_arrow, run_query
+from .query import cancel_query, column_types, json_value, query_arrow, run_query
 from .readers import (
     Decisions,
     NeedsAnswer,
@@ -686,7 +686,10 @@ class Catalog:
         data = t.scan(limit=limit).to_arrow()
         return {
             "columns": data.column_names,
-            "rows": json.loads(json.dumps([list(r.values()) for r in data.to_pylist()], default=str)),
+            "types": column_types(data.schema),
+            "rows": json.loads(
+                json.dumps([[json_value(v) for v in r.values()] for r in data.to_pylist()], default=str)
+            ),
         }
 
     def add_folder(self, folder: Path | str) -> list[dict]:
@@ -913,10 +916,12 @@ class Catalog:
             return [Path(p) for p in sorted(paths, reverse=True) if Path(p).is_file()]
 
         text_columns: dict = {}  # a column that is text in the table stays text (its type cannot change)
+        table_types: dict = {}
         target = src["target_table"]
         if target and self._exists(target):
             try:
                 schema = self.iceberg.load_table(split_name(target)).schema().as_arrow()
+                table_types = {f.name: f.type for f in schema}
                 text = [f.name for f in schema if pa.types.is_string(f.type) or pa.types.is_large_string(f.type)]
                 # a column without any value is text only by default: it is no proof that the column is text, and it
                 # takes the type of the first values (`_retype_empty`), unless the table was pushed
@@ -934,7 +939,9 @@ class Catalog:
                 }
             except Exception:  # an unreadable table is reported by the import itself
                 pass
-        return Decisions(answers=answers, siblings=siblings, ask=ask, text_columns=text_columns)
+        return Decisions(
+            answers=answers, siblings=siblings, ask=ask, text_columns=text_columns, table_types=table_types
+        )
 
     def questions(self) -> list[dict]:
         """Every source waiting for an answer, with its question."""

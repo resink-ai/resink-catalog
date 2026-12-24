@@ -282,7 +282,9 @@ def test_the_http_api_imports_a_database_and_shows_the_member(tmp_path, home):
     found = api.post("/api/v1/roots", json={"path": str(tmp_path)}).json()
     assert {s["member"] for s in found} == {"customer", "orders", "empty_one", "big_orders"}
     pre = api.get(f"/api/v1/sources/{next(s['id'] for s in found if s['member'] == 'customer')}/preview").json()
-    assert {c["name"]: c["type"] for c in pre["columns"]}["balance"] == "double"  # a decimal is shown as a number
+    assert {c["name"]: c["type"] for c in pre["columns"]}[
+        "balance"
+    ] == "decimal(10,2)"  # a declared decimal stays exact
     res = api.post("/api/v1/sources/import", json={"file": str(db), "namespace": "mine"}).json()
     assert {r["table"]: r["outcome"] for r in res} == {
         "mine.big_orders": "skipped",

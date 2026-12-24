@@ -43,10 +43,10 @@ def test_preview_shows_inferred_types_and_rows(api, folder):
     p = api.get(f"/api/v1/sources/{sid}/preview").json()
     assert [(c["name"], c["inferred"], c["type"]) for c in p["columns"]] == [
         ("id", "long", "long"),
-        ("amount", "double", "double"),  # '1,234.50' recognised as a number
+        ("amount", "decimal(18,2)", "decimal(18,2)"),  # '1,234.50' recognised as an exact amount
         ("day", "date", "date"),
     ]
-    assert p["rows"][0] == {"id": 1, "amount": 1234.5, "day": "2026-10-01"} and p["total_rows"] == 2
+    assert p["rows"][0] == {"id": 1, "amount": "1234.50", "day": "2026-10-01"} and p["total_rows"] == 2
     assert p["error"] is None
 
 
@@ -60,7 +60,7 @@ def test_override_then_import_changes_the_table_schema(api, folder, home):
     done = api.post("/api/v1/sources/import", json={"source_id": sid}).json()
     assert done[0]["outcome"] == "created"
     schema = {c["name"]: c["type"] for c in api.get("/api/v1/tables/exports.sales").json()["schema"]}
-    assert schema == {"id": "string", "amount": "double", "day": "string"}
+    assert schema == {"id": "string", "amount": "decimal(18, 2)", "day": "string"}
     assert Catalog(home).read_table("exports.sales")["id"].tolist() == ["1", "2"]
 
 

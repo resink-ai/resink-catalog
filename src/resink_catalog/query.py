@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+from decimal import Decimal
 from typing import Any
 
 import duckdb
@@ -274,6 +275,39 @@ def query_arrow(
         con.close()
 
 
+def json_value(v: Any) -> Any:
+    """A decimal as text (`19.99`), exactly; a whole one (a sum of whole numbers is a DuckDB HUGEINT, a decimal with
+    no digits after the point) as an integer."""
+    if isinstance(v, Decimal):
+        return int(v) if v == v.to_integral_value() and v.as_tuple().exponent >= 0 else str(v)
+    return v
+
+
+def column_types(schema: pa.Schema) -> list[str]:
+    """The type of each result column, named as in the table schema (`long`, `double`, `decimal(18,2)`, `string`,
+    `timestamp`, `timestamptz`, ...): a decimal comes as text, and the type says it is a number."""
+    out = []
+    for f in schema:
+        t = f.type
+        if pa.types.is_decimal(t):
+            out.append(f"decimal({t.precision},{t.scale})")
+        elif pa.types.is_integer(t):
+            out.append("long" if t.bit_width == 64 else "int")
+        elif pa.types.is_floating(t):
+            out.append("double" if t.bit_width == 64 else "float")
+        elif pa.types.is_string(t) or pa.types.is_large_string(t):
+            out.append("string")
+        elif pa.types.is_boolean(t):
+            out.append("boolean")
+        elif pa.types.is_date(t):
+            out.append("date")
+        elif pa.types.is_timestamp(t):
+            out.append("timestamptz" if t.tz else "timestamp")
+        else:
+            out.append(str(t))
+    return out
+
+
 def run_query(
     catalog: IcebergCatalog,
     sql: str,
@@ -287,6 +321,8 @@ def run_query(
     rows = table.to_pylist()
     return {
         "columns": table.column_names,
-        "rows": jsonable_encoder([list(r.values()) for r in rows[:limit]]),
+        "types": column_types(table.schema),
+        # decimals as text ("19.99"): a JSON number would be a double, and exact amounts would not stay exact
+        "rows": jsonable_encoder([[json_value(v) for v in r.values()] for r in rows[:limit]]),
         "truncated": len(rows) > limit,
     }

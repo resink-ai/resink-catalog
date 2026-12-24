@@ -1,6 +1,7 @@
 """Numbers written for people: currency signs, brackets for negatives, thousands separators, a decimal comma. A
 column is converted only when every value fits one format; `1,234` is settled by proof or asked; codes never change."""
 
+from decimal import Decimal as D
 from pathlib import Path
 
 import pytest
@@ -32,7 +33,10 @@ def test_brackets_and_a_trailing_minus_are_negative(tmp_path):
 
 def test_decimal_comma_and_a_currency_after_the_number(tmp_path):
     t, notes = read(tmp_path, "Booking date;Amount;Fee\n03/08/2026;-850,00;1,50 €\n17/08/2026;1.240,63;12,00 €\n")
-    assert t.column("Amount").to_pylist() == [-850.0, 1240.63] and t.column("Fee").to_pylist() == [1.5, 12.0]
+    assert t.column("Amount").to_pylist() == [D("-850.00"), D("1240.63")] and t.column("Fee").to_pylist() == [
+        D("1.50"),
+        D("12.00"),
+    ]
     assert "decimal comma" in note(notes, "Amount") and "the currency € removed" in note(notes, "Fee")
 
 
@@ -73,12 +77,14 @@ def test_identifiers_are_never_converted(tmp_path, header, values):
 
 def test_a_balance_is_not_an_identifier(tmp_path):
     t, _ = read(tmp_path, 'day,Account balance\n2026-08-01,"$1,204.10"\n2026-08-02,$12.00\n')
-    assert t.column("Account balance").to_pylist() == [1204.1, 12.0]
+    assert t.column("Account balance").to_pylist() == [D("1204.10"), D("12.00")]
 
 
 def test_plain_numbers_read_as_before(tmp_path):
     t, notes = read(tmp_path, "id,amount\n1,12.50\n2,4.00\n")
-    assert str(t.column("amount").type) == "double" and notes == []
+    assert str(t.column("amount").type) == "decimal128(18, 2)" and notes == [
+        "column amount: exact amounts, stored as decimal(18,2)"
+    ]
 
 
 AMBIGUOUS = 'id,amount\nK1,"1,234"\nK2,"2,500"\n'
@@ -95,7 +101,7 @@ def test_one_comma_and_three_digits_asks_without_a_recommendation(tmp_path):
 
 def test_the_column_s_own_values_decide(tmp_path):
     t, _ = read(tmp_path, 'id,amount\nK1,"1,234"\nK2,"12,5"\n')  # 12,5 has a decimal comma
-    assert t.column("amount").to_pylist() == [1.234, 12.5]
+    assert t.column("amount").to_pylist() == [D("1.234"), D("12.500")]
 
 
 def test_another_number_column_of_the_file_decides(tmp_path):
@@ -118,10 +124,10 @@ def test_another_file_of_the_export_decides(catalog, tmp_path):
     r = res["sales_2026-10.csv"]
     assert r.outcome == "updated" and "as sales_2026-09.csv of the same export shows" in " ".join(r.notes)
     got = catalog.query_json("SELECT amount FROM shop.sales WHERE id IN ('J1', 'K1') ORDER BY 1")["rows"]
-    assert got == [[1234.0], [1234.5]]
+    assert got == [["1234.00"], ["1234.50"]]  # exact amounts come back as text
 
 
-@pytest.mark.parametrize("choice,first", [("point", 1234.0), ("comma", 1.234), ("text", "1,234")])
+@pytest.mark.parametrize("choice,first", [("point", 1234), ("comma", "1.234"), ("text", "1,234")])
 def test_every_choice_ends_the_waiting_and_holds_for_the_export(catalog, tmp_path, choice, first):
     d = tmp_path / "shop"
     d.mkdir()

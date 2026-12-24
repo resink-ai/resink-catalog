@@ -1,7 +1,9 @@
 import type { ReactNode } from "react";
-import { formatCell } from "./api";
+import { formatCell, isNumberType } from "./api";
 
-export function DataTable({ columns, rows, caption }: { columns: string[]; rows: unknown[][]; caption?: string }) {
+/** A table of rows. A cell is right aligned when it is a number, or when `types` says its column is one (an exact amount
+ * comes as text). */
+export function DataTable({ columns, rows, caption, types }: { columns: string[]; rows: unknown[][]; caption?: string; types?: string[] }) {
   if (columns.length === 0) return <p className="muted">No columns.</p>;
   return (
     <div className="table-wrap">
@@ -20,7 +22,7 @@ export function DataTable({ columns, rows, caption }: { columns: string[]; rows:
           {rows.map((r, i) => (
             <tr key={i}>
               {r.map((v, j) => (
-                <td key={j} className={typeof v === "number" ? "num" : undefined}>
+                <td key={j} className={typeof v === "number" || isNumberType(types?.[j]) ? "num" : undefined}>
                   {formatCell(v)}
                 </td>
               ))}

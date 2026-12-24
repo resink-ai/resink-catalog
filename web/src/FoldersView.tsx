@@ -304,7 +304,7 @@ export function SourceReview({ source, onDone }: { source: Source; onDone: (r: I
           <label key={c.name}>
             <span>{c.name}</span>
             <select value={c.type} onChange={(e) => void refreshPreview({ ...types, [c.name]: e.target.value })} aria-label={`Type of ${c.name}`}>
-              {TYPE_NAMES.map((t) => (
+              {[...(TYPE_NAMES as readonly string[]).includes(c.inferred) ? [] : [c.inferred], ...TYPE_NAMES].map((t) => (
                 <option key={t} value={t}>
                   {t}
                 </option>
@@ -314,7 +314,7 @@ export function SourceReview({ source, onDone }: { source: Source; onDone: (r: I
           </label>
         ))}
       </div>
-      <DataTable caption="Preview" columns={preview.columns.map((c) => c.name)} rows={rows} />
+      <DataTable caption="Preview" columns={preview.columns.map((c) => c.name)} types={preview.columns.map((c) => c.type)} rows={rows} />
       <div className="row">
         <button className="primary" onClick={() => void doImport()} disabled={busy}>
           Import this file

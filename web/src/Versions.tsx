@@ -73,7 +73,7 @@ export function Versions({ name, snapshots, go }: { name: string; snapshots: Sna
       {sample && (
         <section aria-label={`Rows as of snapshot ${sample.id}`}>
           <h3>Rows as of snapshot {sample.id}</h3>
-          <DataTable caption={`Sample as of ${sample.id}`} columns={sample.data.columns} rows={sample.data.rows} />
+          <DataTable caption={`Sample as of ${sample.id}`} columns={sample.data.columns} types={sample.data.types} rows={sample.data.rows} />
         </section>
       )}
       {diff && <DiffView d={diff} />}
@@ -106,8 +106,8 @@ export function DiffView({ d }: { d: Diff }) {
           {s.retyped.map((c) => <li key={`t${c.name}`}>column <code>{c.name}</code> changed type from {c.from} to {c.to}</li>)}
         </ul>
       )}
-      {d.columns && d.added_sample && d.added_sample.length > 0 && <DataTable caption="Rows added (sample)" columns={d.columns} rows={d.added_sample} />}
-      {d.columns && d.deleted_sample && d.deleted_sample.length > 0 && <DataTable caption="Rows deleted (sample)" columns={d.columns} rows={d.deleted_sample} />}
+      {d.columns && d.added_sample && d.added_sample.length > 0 && <DataTable caption="Rows added (sample)" columns={d.columns} types={d.types} rows={d.added_sample} />}
+      {d.columns && d.deleted_sample && d.deleted_sample.length > 0 && <DataTable caption="Rows deleted (sample)" columns={d.columns} types={d.types} rows={d.deleted_sample} />}
     </section>
   );
 }

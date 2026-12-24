@@ -175,7 +175,20 @@ class Product:
         spec = self.home.parent / f"spec-{self.home.name}.json"
         spec.write_text(json.dumps({"dump": dump, "queries": queries}))
         p = sh([str(self.bin / "python"), str(HERE / "probe.py"), str(self.home), str(spec)], env=self.env)
-        return json.loads(p.stdout)
+        out = json.loads(p.stdout)
+        for res in [*out["tables"].values(), *out["queries"].values()]:
+            exact_decimals(res)
+        return out
+
+
+def exact_decimals(res: dict) -> None:
+    """A decimal comes as text ("19.99") with its column type; read it back as an exact Decimal, so a money check
+    compares it exactly, with no rounding."""
+    dec = [i for i, t in enumerate(res.get("types") or []) if str(t).startswith("decimal")]
+    for r in res.get("rows") or [] if dec else []:
+        for i in dec:
+            if r[i] is not None:
+                r[i] = Decimal(str(r[i]))
 
 
 # ------------------------------------------------------------------ what each file means (the file oracle)
@@ -302,6 +315,8 @@ def compare(kind: str, raw: str, v) -> str:
     if kind == "int":
         return "ok" if isinstance(v, int) and not isinstance(v, bool) and v == t else "wrong"
     if kind in ("money", "money_text", "euro"):
+        if isinstance(v, Decimal):  # an exact amount: compared exactly, no rounding
+            return "ok" if v == t else "wrong"
         if isinstance(v, (int, float)) and not isinstance(v, bool):
             try:
                 return "ok" if Decimal(repr(v)).quantize(Decimal("0.01")) == t else "wrong"
@@ -537,6 +552,10 @@ def grade_files(stage: str, exports: Path, snap: dict, notes: dict, repro_of: di
 
 
 def cents(v) -> str:
+    """A sum as cents. A double is rounded to cents (it carries binary noise); an exact decimal is not rounded: a
+    digit after the cents is shown, so it differs from the expected value."""
+    if isinstance(v, Decimal):
+        return f"{v:.2f}" if v == v.quantize(Decimal("0.01")) else str(v)
     try:
         return f"{Decimal(repr(v)).quantize(Decimal('0.01'))}" if isinstance(v, float) else f"{Decimal(v):.2f}"
     except (InvalidOperation, TypeError):
@@ -1005,29 +1024,29 @@ REPROS = {
     "currency": (
         ["currency/prices.csv"],
         "currency.prices",
-        "SELECT typeof(amount), round(sum(amount), 2) FROM currency.prices GROUP BY 1",
-        [["DOUBLE", 1247.0]],
+        "SELECT typeof(amount), sum(amount) FROM currency.prices GROUP BY 1",
+        [["DECIMAL(18,2)", Decimal("1247.00")]],  # an exact sum, no rounding
         "currency text left as text",
     ),
     "brackets": (
         ["brackets/returns.csv"],
         "brackets.returns",
-        "SELECT typeof(amount), round(sum(amount), 2) FROM brackets.returns GROUP BY 1",
-        [["DOUBLE", 8.0]],
+        "SELECT typeof(amount), sum(amount) FROM brackets.returns GROUP BY 1",
+        [["DECIMAL(18,2)", Decimal("8.00")]],
         "negative in brackets left as text",
     ),
     "thousands": (
         ["thousands/amounts.csv"],
         "thousands.amounts",
-        "SELECT typeof(amount), round(sum(amount), 2) FROM thousands.amounts GROUP BY 1",
-        [["DOUBLE", 1247.0]],
+        "SELECT typeof(amount), sum(amount) FROM thousands.amounts GROUP BY 1",
+        [["DECIMAL(18,2)", Decimal("1247.00")]],
         "thousands separator not removed when some values are under 1,000",
     ),
     "decimal_comma": (
         ["decimal_comma/bank.csv"],
         "decimal_comma.bank",
-        'SELECT typeof("Amount"), round(sum("Amount"), 2) FROM decimal_comma.bank GROUP BY 1',
-        [["DOUBLE", 390.63]],
+        'SELECT typeof("Amount"), sum("Amount") FROM decimal_comma.bank GROUP BY 1',
+        [["DECIMAL(18,2)", Decimal("390.63")]],
         "decimal comma left as text",
     ),
     "header": (

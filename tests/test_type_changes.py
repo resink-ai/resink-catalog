@@ -65,7 +65,7 @@ def test_the_order_of_import_does_not_change_an_empty_column(tmp_path, order):
         assert shape(a) == shape(b)
         kinds = dict(shape(b)[0])
         assert kinds["Cancelled at"] == "timestamp" and kinds["Cancelled at (UTC)"] == "timestamptz"
-        assert kinds["Discount"] == "double"
+        assert kinds["Discount"] == "decimal(18, 2)"
         notes = res["orders_2026-08.csv"].notes
         assert any("column Cancelled at of" in n and "had no value in any row" in n and "timestamp" in n for n in notes)
         assert any("column Discount of" in n and "had no value in any row" in n for n in notes)

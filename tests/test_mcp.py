@@ -96,7 +96,7 @@ async def test_sample_limit_is_capped(mcp):
 
 async def test_query_sql_reads(mcp):
     r = data(await mcp.call_tool("query_sql", {"sql": "select count(*) as n, sum(amount) as total from shop.orders"}))
-    assert r == {"columns": ["n", "total"], "rows": [[30, 45.0]], "truncated": False}
+    assert r == {"columns": ["n", "total"], "types": ["long", "double"], "rows": [[30, 45.0]], "truncated": False}
     r = data(await mcp.call_tool("query_sql", {"sql": "select id from shop.orders order by id", "limit": 5}))
     assert len(r["rows"]) == 5 and r["truncated"] is True
 

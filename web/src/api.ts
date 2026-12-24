@@ -129,11 +129,12 @@ export type Diff = {
   added_sample: string[][] | null;
   deleted_sample: string[][] | null;
   columns: string[] | null;
+  types?: string[]; // the type of each column; the samples are text
   note: string | null;
   schema: { added: { name: string; type: string }[]; dropped: { name: string; type: string }[]; renamed: { from: string; to: string }[]; retyped: { name: string; from: string; to: string }[] };
 };
 export type SavedQuery = { id: number; name: string; sql: string; namespace: string; created_at: string; updated_at: string };
-export type Sample = { columns: string[]; rows: unknown[][] };
+export type Sample = { columns: string[]; types?: string[]; rows: unknown[][] };
 export type Root = { id: number; path: string; name: string; last_scan: string | null; counts: Record<string, number> };
 /** What a waiting file needs the user to decide before it imports (one value read both ways, for dates). */
 export type Question = {
@@ -181,7 +182,9 @@ export type ImportResult = {
   notes?: string[]; // what was changed to make the file importable
   question?: Question | null; // outcome "waiting"
 };
-export type QueryResult = { columns: string[]; rows: unknown[][]; truncated: boolean };
+/** `types` names each column's type (`long`, `double`, `decimal(18,2)`, `string`, ...). An exact amount (a decimal)
+ * comes as text, such as "19.99", so it stays exact; its type says it is a number. */
+export type QueryResult = { columns: string[]; types?: string[]; rows: unknown[][]; truncated: boolean };
 
 export const TYPE_NAMES = ["string", "long", "double", "boolean", "date", "timestamp"] as const;
 
@@ -274,6 +277,11 @@ export const api = {
 /** Only the choices that differ from what was inferred need to be sent (and remembered). */
 export function changedTypes(columns: PreviewColumn[]): Record<string, string> {
   return Object.fromEntries(columns.filter((c) => c.type !== c.inferred).map((c) => [c.name, c.type]));
+}
+
+/** Whether a column type is a number: integers, doubles and exact amounts (decimals, which come as text). */
+export function isNumberType(t: string | undefined): boolean {
+  return !!t && /^(long|int|integer|double|float|decimal)\b/.test(t);
 }
 
 export function formatCell(v: unknown): string {

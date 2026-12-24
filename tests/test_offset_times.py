@@ -51,7 +51,7 @@ def test_shopify_times_keep_the_shops_clock_and_add_the_moment(catalog, tmp_path
     assert rows[0] == ["2026-10-01 23:30:00", "2026-10-02 03:30:00+00"]
     # the obvious query gives the shop's day: the 23:30 sale is a sale of 1 October
     days = q(catalog, f'SELECT CAST("Created at" AS DATE) AS d, sum("Total") FROM {r.table} GROUP BY 1 ORDER BY 1')
-    assert [(str(a), b) for a, b in days] == [("2026-10-01", 10.0), ("2026-10-02", 5.0)]
+    assert [(str(a), b) for a, b in days] == [("2026-10-01", "10.00"), ("2026-10-02", "5.00")]
     (note,) = [n for n in r.notes if "Created at" in n]
     assert "-04:00" in note and "Created at (UTC) holds the exact moment" in note and "shop's day" in note
 
@@ -133,7 +133,7 @@ def test_london_in_january_then_july_gives_one_kind_of_column(catalog, tmp_path)
         "Name": "string",
         "Created at": "timestamp",
         "Created at (UTC)": "timestamptz",
-        "Total": "double",
+        "Total": "decimal(18, 2)",
         "_source_file": "string",
     }
     rows = q(catalog, f'SELECT CAST("Created at" AS DATE), CAST("Created at (UTC)" AS DATE) FROM {table} ORDER BY 1')

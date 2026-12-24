@@ -145,7 +145,7 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
             rows={info.schema.map((f) => [f.name, f.type, f.required ? "yes" : "no", f.about ?? ""])}
           />
         )}
-        {tab === "sample" && (sample ? <DataTable caption="Sample rows" columns={sample.columns} rows={sample.rows} /> : <p className="muted">Loading…</p>)}
+        {tab === "sample" && (sample ? <DataTable caption="Sample rows" columns={sample.columns} types={sample.types} rows={sample.rows} /> : <p className="muted">Loading…</p>)}
         {tab === "details" && <DetailsPanel d={info.details} go={go} />}
         {tab === "push" && <PushPanel name={info.name} blockers={info.push_blockers} />}
         {tab === "profile" && <ProfilePanel name={info.name} />}
