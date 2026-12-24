@@ -11,7 +11,7 @@ import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from dataclasses import field as dc_field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import duckdb
@@ -164,10 +164,10 @@ def csv_columns(path: Path) -> list[str]:
     if len(raw) > HEAD_BYTES:  # cut at the last whole line (a decoding error in the cut part is ignored)
         raw = raw[: raw.rfind(b"\n") + 1] or raw[:HEAD_BYTES]
         try:
-            return read_csv_notes(path, _raw=raw, decisions=Decisions(ask=False))[0].schema.names
+            return _own_names(read_csv_notes(path, _raw=raw, decisions=Decisions(ask=False))[0].schema)
         except ReadError:
             pass
-    return read_csv_notes(path, decisions=Decisions(ask=False))[0].schema.names
+    return _own_names(read_csv_notes(path, decisions=Decisions(ask=False))[0].schema)
 
 
 # DuckDB errors that are about the file's content; any other (a busy connection, memory) is not the file's fault
@@ -191,7 +191,57 @@ def _duck_csv(path: Path, **options) -> pa.Table:
         con.close()
 
 
-ZERO_OFFSET = re.compile(r"(\+00(:?00)?|Z)\s*$")
+def _own_names(schema: pa.Schema) -> list[str]:
+    """The file's columns, without those the import adds (a `(UTC)` moment column): files are matched by these."""
+    added = added_columns(schema)
+    return [n for n in schema.names if n not in added]
+
+
+# A date and time with a UTC offset: ISO (`2026-10-01T23:30:00-04:00`, `...Z`) and Shopify's `2026-08-31 21:15:53 -0400`
+OFFSET_TIME = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?\s?(Z|[+-]\d{2}(?::?\d{2})?)$"
+)
+PLAIN_TIME = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$")
+MOMENT_DOC = (
+    "the exact moment, in UTC, of the time in {col}; {col} keeps the clock as written in the file (the shop's own "
+    "time, which gives its day). Added by the import, from the column: {col}"
+)
+LOCAL_DOC = (
+    "the clock as written in the file for {col}, which holds the exact moment; this column gives the shop's own "
+    "day. Added by the import, from the column: {col}"
+)
+ADDED_FROM = re.compile(r"Added by the import, from the column: (.*)$", re.DOTALL)
+
+
+def added_from(field: pa.Field) -> str | None:
+    """The column an added column was made from (`Created at` for `Created at (UTC)`), or None for a file's own."""
+    doc = (field.metadata or {}).get(b"doc")
+    m = ADDED_FROM.search(doc.decode("utf-8", "replace")) if doc else None
+    return m.group(1) if m else None
+
+
+def added_columns(schema: pa.Schema) -> dict[str, str]:
+    """{added column: the column it was made from}."""
+    return {f.name: src for f in schema if (src := added_from(f)) is not None}
+
+
+def free_name(base: str, taken) -> str:
+    """`Created at (UTC)`, or, when that name is taken, `Created at (UTC, added)`, then `... (UTC, added 2)`."""
+    if base not in taken:
+        return base
+    stem = base[:-1] if base.endswith(")") else base + " ("
+    n = 1
+    while (name := f"{stem}, added{'' if n == 1 else f' {n}'})") in taken:
+        n += 1
+    return name
+
+
+def moment_field(name: str, col: str) -> pa.Field:
+    return pa.field(name, pa.timestamp("us", tz="UTC"), metadata={b"doc": MOMENT_DOC.format(col=col).encode()})
+
+
+def local_field(name: str, col: str) -> pa.Field:
+    return pa.field(name, pa.timestamp("us"), metadata={b"doc": LOCAL_DOC.format(col=col).encode()})
 
 
 def read_csv(path: Path, _raw: bytes | None = None, decisions: Decisions | None = None) -> pa.Table:
@@ -250,7 +300,7 @@ def read_csv_notes(
             except duckdb.Error:
                 raise ReadError(f"not a readable CSV: {msg}") from e
         table = _total_row(table, text, parse, notes, decisions)
-        table = _keep_offsets(table, utf8, notes)
+        table, moments = _offset_times(table, utf8, bool(header), notes, decisions)
         table = _settle_dates(table, utf8, path, notes, decisions)
     if table.num_columns == 0:
         raise ReadError("the file is empty")
@@ -261,7 +311,8 @@ def read_csv_notes(
     table = _numbers(table, path, notes, decisions)
     table = _empty_quoted_cells(table, notes)
     names = _clean_names(table.schema.names)
-    return table.rename_columns(names), notes
+    renamed = dict(zip(table.schema.names, names, strict=True))
+    return _add_moments(table.rename_columns(names), moments, renamed, notes), notes
 
 
 def _empty_quoted_cells(table: pa.Table, notes: list[str]) -> pa.Table:
@@ -281,23 +332,144 @@ def _empty_quoted_cells(table: pa.Table, notes: list[str]) -> pa.Table:
     return table
 
 
-def _keep_offsets(table: pa.Table, utf8: Path, notes: list[str]) -> pa.Table:
-    """DuckDB reads `2017-09-10 09:50:00+03` as an instant and converts it to UTC, so the wall clock of the file is
-    lost. A column whose values carry an offset other than UTC keeps its text exactly instead."""
-    cols = [f.name for f in table.schema if pa.types.is_timestamp(f.type) and f.type.tz]
-    if not cols:
-        return table
-    raw = _duck_csv(utf8, sample_size=-1, dtype=dict.fromkeys(cols, "VARCHAR"))
-    for name in cols:
-        values = [v for v in raw.column(name).to_pylist() if v not in (None, "")]
-        if all(ZERO_OFFSET.search(v) for v in values):
-            continue  # every value is UTC: the instant is the wall clock
-        table = table.set_column(table.schema.get_field_index(name), name, raw.column(name))
-        example = next(v for v in values if not ZERO_OFFSET.search(v))
-        notes.append(
-            f"column {name}: the values carry a UTC offset (for example {example!r}), "
-            "which an Iceberg timestamp cannot keep; stored as text, exactly as in the file"
+def _offset(text: str) -> timedelta:
+    if text == "Z":
+        return timedelta(0)
+    sign = -1 if text[0] == "-" else 1
+    digits = text[1:].replace(":", "")
+    return sign * timedelta(hours=int(digits[:2]), minutes=int(digits[2:4] or 0))
+
+
+def _offset_text(d: timedelta) -> str:
+    minutes = int(d.total_seconds() // 60)
+    return f"{'-' if minutes < 0 else '+'}{abs(minutes) // 60:02d}:{abs(minutes) % 60:02d}"
+
+
+def _one_zone(offsets: set[timedelta]) -> bool:
+    """One place's offsets: a single one, or two an hour apart (summer and winter time)."""
+    return len(offsets) == 1 or (len(offsets) == 2 and abs(max(offsets) - min(offsets)) == timedelta(hours=1))
+
+
+def _offset_times(
+    table: pa.Table, utf8: Path, header: bool, notes: list[str], decisions: Decisions
+) -> tuple[pa.Table, dict[str, pa.Array]]:
+    """Times with a UTC offset (`2026-10-01T23:30:00-04:00`, Shopify's `2026-08-31 21:15:53 -0400`). The moment must
+    never change silently and the shop's own day must stay visible, so such a column keeps the clock as written in
+    the file (a timestamp: grouping by it gives the shop's days), and the moment goes into a column added beside it,
+    `<column> (UTC)`, returned here to be added after the names are cleaned. `+00:00` is an offset like any other
+    (a London shop gets the same two columns in January and in July); only a column where every value ends in `Z`
+    is one moment column, as DuckDB reads it. A column where only some values have an offset is kept as text: the
+    moment of the others is unknown. Returns the table and {column: its moments}."""
+    zoned = [f.name for f in table.schema if pa.types.is_timestamp(f.type) and f.type.tz]
+    text = [f.name for f in table.schema if pa.types.is_string(f.type)]
+    if not zoned and not text:
+        return table, {}
+    raw = None
+    if zoned:
+        options = {"header": True} if header else {}
+        raw = _duck_csv(utf8, sample_size=-1, dtype=dict.fromkeys(zoned, "VARCHAR"), **options)
+        if raw.num_rows != table.num_rows:
+            raw = None
+    moments: dict[str, pa.Array] = {}
+    for name in [*zoned, *text]:
+        column = raw.column(name) if name in zoned and raw is not None else table.column(name)
+        if name in zoned and raw is None:
+            continue  # cannot happen: the same file read twice; the column stays as DuckDB read it
+        values = column.to_pylist()
+        filled = [v.strip() for v in values if v not in (None, "") and v.strip()]
+        found = [OFFSET_TIME.match(v) for v in filled]
+        hits = sum(1 for m in found if m)
+        if not hits:
+            continue
+        index = table.schema.get_field_index(name)
+        if hits < len(filled):
+            if name in zoned:
+                table = table.set_column(index, name, column)
+            if all(m or PLAIN_TIME.match(v) for v, m in zip(filled, found, strict=True)):
+                with_offset = next(v for v, m in zip(filled, found, strict=True) if m)
+                without = next(v for v, m in zip(filled, found, strict=True) if not m)
+                notes.append(
+                    f"column {name}: {hits} of {len(filled)} times carry a UTC offset and the others do not (for "
+                    f"example {with_offset!r} and {without!r}), so the moment of those is unknown; stored as text, "
+                    "exactly as in the file"
+                )
+            continue
+        if name in decisions.text_columns:
+            if name in zoned:
+                table = table.set_column(index, name, column)
+            notes.append(
+                f"column {name}: kept as text, as it is in the table {decisions.text_columns[name]}, although its "
+                f"values are times with a UTC offset (for example {filled[0]!r}); to store the times, drop the "
+                "table and import again"
+            )
+            continue
+        bad = next((v for v, m in zip(filled, found, strict=True) if _moment(m) is None), None)
+        if bad is not None:  # `2026-02-30`, second 60, offset +99:00: not a time, whatever its form
+            if name in zoned:
+                table = table.set_column(index, name, column)
+            notes.append(
+                f"column {name}: kept as text: {bad!r} looks like a time with a UTC offset but is not a real one "
+                "(no such date, time or offset), so no value of the column is converted"
+            )
+            continue
+        if all(m.group(8) == "Z" for m in found):
+            if name in text:  # DuckDB did not read them as times: read them here, as one moment column
+                table = table.set_column(index, name, _moments(values)[1])
+            continue
+        walls, utc = _moments(values)
+        table = table.set_column(index, name, walls)
+        moments[name] = utc
+        offsets = {_offset(m.group(8)) for m in found}
+        listed = " and ".join(_offset_text(o) for o in sorted(offsets)[:4]) + (", ..." if len(offsets) > 4 else "")
+        note = (
+            f"column {name}: the times carry a UTC offset ({listed}); {name} keeps the clock as written in the file, "
+            f"which gives the shop's day, and the added column {name} (UTC) holds the exact moment"
         )
+        if not _one_zone(offsets):
+            note += "; times from more than one time zone; each day is the day where the sale was written down"
+        notes.append(note)
+    return table, moments
+
+
+MAX_OFFSET = timedelta(hours=14)  # the largest offset in use (Kiribati); -12:00 the smallest
+
+
+def _moment(m: re.Match) -> tuple[datetime, datetime] | None:
+    """The clock as written and the moment in UTC of a value matching OFFSET_TIME; None if it is no real time."""
+    y, mo, d, h, mi, sec, frac, off = m.groups()
+    if off != "Z" and len(off.replace(":", "")) == 5 and int(off.replace(":", "")[3:]) >= 60:
+        return None
+    offset = _offset(off)
+    if not -timedelta(hours=12) <= offset <= MAX_OFFSET:
+        return None
+    try:
+        wall = datetime(int(y), int(mo), int(d), int(h), int(mi), int(sec or 0), int((frac or "0").ljust(6, "0")))
+        return wall, (wall - offset).replace(tzinfo=timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _moments(values: list) -> tuple[pa.Array, pa.Array]:
+    """The clock as written and the moment in UTC of each value (every filled one is a real time, see `_moment`)."""
+    walls, utc = [], []
+    for v in values:
+        m = OFFSET_TIME.match(v.strip()) if v not in (None, "") and v.strip() else None
+        both = _moment(m) if m else None
+        walls.append(both[0] if both else None)
+        utc.append(both[1] if both else None)
+    return pa.array(walls, pa.timestamp("us")), pa.array(utc, pa.timestamp("us", tz="UTC"))
+
+
+def _add_moments(table: pa.Table, moments: dict[str, pa.Array], renamed: dict[str, str], notes: list[str]) -> pa.Table:
+    """Each moment column right after its column, named `<column> (UTC)` (another free name if the file has that)."""
+    for raw_name, utc in moments.items():
+        col = renamed.get(raw_name, raw_name)
+        if col not in table.schema.names:
+            continue
+        name = free_name(f"{col} (UTC)", table.schema.names)
+        if name != f"{col} (UTC)":
+            notes.append(f"column {col}: the file already has a column {col} (UTC), so the exact moment is in {name}")
+        table = table.add_column(table.schema.get_field_index(col) + 1, moment_field(name, col), utc)
     return table
 
 

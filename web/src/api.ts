@@ -31,12 +31,12 @@ export type TableInfo = {
   notes_next: number | null; // pass as notes_after for the next page
   push_ready: boolean;
   push_blockers: string[];
-  schema: { name: string; type: string; required: boolean }[];
+  schema: { name: string; type: string; required: boolean; about?: string | null }[]; // about: what a column the import added holds
   snapshots: Snapshot[];
   location: string;
   details: Details;
 };
-export type ExploreColumn = { name: string; type: string };
+export type ExploreColumn = { name: string; type: string; about?: string | null };
 export type ExploreTable = { name: string; table: string; rows: number; columns: ExploreColumn[]; tags: string[]; notes: string[] };
 export type Explore = { namespaces: { name: string; tables: ExploreTable[] }[] };
 export type Details = {

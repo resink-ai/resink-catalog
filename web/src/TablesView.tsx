@@ -141,8 +141,8 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
         {tab === "schema" && (
           <DataTable
             caption="Schema"
-            columns={["column", "type", "required"]}
-            rows={info.schema.map((f) => [f.name, f.type, f.required ? "yes" : "no"])}
+            columns={["column", "type", "required", "about"]}
+            rows={info.schema.map((f) => [f.name, f.type, f.required ? "yes" : "no", f.about ?? ""])}
           />
         )}
         {tab === "sample" && (sample ? <DataTable caption="Sample rows" columns={sample.columns} rows={sample.rows} /> : <p className="muted">Loading…</p>)}
