@@ -39,19 +39,12 @@ if [ $win = 1 ]; then bin="$work/venv/Scripts"; else bin="$work/venv/bin"; fi
 
 echo "== PyInstaller folder"
 t0=$(date +%s)
-# macOS: also a bundle (resink-catalog-engine.app), PyInstaller's layout for code signing: the executable in
-# Contents/MacOS, every library in Contents/Frameworks, every data file in Contents/Resources, linked both ways.
-# The app nests it in Contents/Helpers. It is still a command-line program: --windowed only asks for the bundle.
-mac=()
-if [ "$(uname -s)" = Darwin ]; then mac=(--windowed --osx-bundle-identifier ai.resink.catalog.engine); fi
-# mcp.cli needs the optional typer and is never used by the engine
-(cd "$work" && "$bin/pyinstaller" --noconfirm --clean --log-level WARN --onedir \
-    --name resink-catalog-engine --console ${mac[@]+"${mac[@]}"} \
-    --collect-all resink_catalog --collect-all pyiceberg --collect-all duckdb --collect-submodules uvicorn \
-    --copy-metadata pyiceberg --copy-metadata mcp --copy-metadata fastapi \
-    --copy-metadata resink-catalog --copy-metadata pydantic --exclude-module tkinter --exclude-module mcp.cli \
-    --distpath "$work/dist" --workpath "$work/build" --specpath "$work" \
-    "$here/entry.py")
+# desktop/engine/engine.spec: the options, and the parts of PyArrow left out (ENGINE_TRIM=0 keeps them). On macOS
+# also a bundle (resink-catalog-engine.app), PyInstaller's layout for code signing: the executable in Contents/MacOS,
+# every library in Contents/Frameworks, every data file in Contents/Resources, linked both ways. The app nests it in
+# Contents/Helpers. It is still a command-line program.
+(cd "$work" && ENGINE_SPEC_DIR="$here" "$bin/pyinstaller" --noconfirm --clean --log-level WARN \
+    --distpath "$work/dist" --workpath "$work/build" "$here/engine.spec")
 echo "pyinstaller took $(( $(date +%s) - t0 ))s"
 rm -rf "$out/engine" && cp -a "$work/dist/resink-catalog-engine" "$out/engine"
 # Tauri copies resources with symbolic links resolved, so each of PyInstaller's links (to the real libraries inside
@@ -65,8 +58,6 @@ fi
 echo "engine: $(du -sm "$out/engine" | cut -f1) MiB, $(find "$out/engine" -type f | wc -l) files"
 if [ "$(uname -s)" = Darwin ]; then
   rm -rf "$out/engine.app" && ditto "$work/dist/resink-catalog-engine.app" "$out/engine.app"   # links kept
-  # never a Dock icon or a menu bar of its own, should anything launch it as an app
-  plutil -replace LSBackgroundOnly -bool YES "$out/engine.app/Contents/Info.plist"
   echo "engine.app: $(du -sm "$out/engine.app" | cut -f1) MiB, $(find "$out/engine.app" -type f | wc -l) files," \
        "$(find "$out/engine.app" -type l | wc -l) links"
   "$out/engine.app/Contents/MacOS/resink-catalog-engine" desktop-selfcheck

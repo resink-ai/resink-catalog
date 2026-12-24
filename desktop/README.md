@@ -76,6 +76,7 @@ Where the engine is installed:
 desktop/
   engine/build.sh          the engine folder: product wheel + uv.lock libraries (wheels only) -> PyInstaller
   engine/build-tools.txt   the PyInstaller version
+  engine/engine.spec       the PyInstaller spec, and the parts of PyArrow the engine never loads, left out
   engine/entry.py          the engine's entry point: the CLI, plus a self-check of the packaged libraries
   shell/                   the Tauri app (Rust in src-tauri/, the start page in ui/)
   build-app.sh             the app around an engine folder: .deb, .app + .dmg, or NSIS
@@ -84,6 +85,7 @@ desktop/
   macos/engine.entitlements  the engine's hardened-runtime entitlements (to be confirmed with a real certificate)
   ci/install-mac.sh        installs a .dmg as a user does (drag to /Applications)
   tests/checks.py          the checks: install, start, import, MCP, quit, killed app or engine, upgrade, token, sizes
+  tests/push_check.py      sign in, import Parquet and CSV, push, sign out: the packaged engine and the fake cloud
 ```
 
 ## macOS bundle

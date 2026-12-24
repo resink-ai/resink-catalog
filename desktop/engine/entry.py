@@ -21,6 +21,7 @@ def selfcheck() -> int:
     import pyarrow as pa
     import pyarrow.parquet as pq
     import pyiceberg
+    import zstandard
     from pyiceberg.catalog.sql import SqlCatalog
 
     import resink_catalog
@@ -44,6 +45,9 @@ def selfcheck() -> int:
         assert s == 6, s
         con.close()
         cat.engine.dispose()
+    # the C backend: the cffi one is left out of the package (desktop/engine/engine.spec)
+    assert zstandard.backend == "cext", zstandard.backend
+    assert zstandard.decompress(zstandard.compress(b"x" * 100)) == b"x" * 100
     print(
         f"ok resink_catalog {resink_catalog.__version__}, duckdb {duckdb.__version__}, pyarrow {pa.__version__}, "
         f"pyiceberg {pyiceberg.__version__}; imports took {t_import:.2f}s",
