@@ -157,6 +157,7 @@ def profile(cat: Catalog, name: str, sample_rows: int = PROFILE_SAMPLE_ROWS, sec
     if data.num_rows > sample_rows:
         data = data.slice(0, sample_rows)
     con = duckdb.connect(config={"enable_external_access": False, "memory_limit": PROFILE_MEMORY, "threads": "2"})
+    con.execute("SET TimeZone = 'UTC'")  # moments in UTC, as in queries
     deadline = _clock() + seconds
     # The timer interrupts a running query; an interrupt that lands between two queries is lost, so the deadline is
     # also checked before each column.
@@ -305,6 +306,7 @@ def diff(cat: Catalog, name: str, a_id: int, b_id: int) -> dict:
         out["note"] = "The two snapshots share no column name, so rows cannot be compared."
         return out
     con = duckdb.connect(config={"enable_external_access": False, "memory_limit": PROFILE_MEMORY})
+    con.execute("SET TimeZone = 'UTC'")  # moments in UTC, as in queries
     try:
         cols = ", ".join(_q(c) for c in common)
         con.register("a_raw", ta.select(common))

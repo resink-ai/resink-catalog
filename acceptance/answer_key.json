@@ -85,6 +85,459 @@
    "units_sold": 144
   }
  },
+ "daily": {
+  "by_local_day": {
+   "2026-08-01": {
+    "orders": 5,
+    "order_day_kept": "218.26"
+   },
+   "2026-08-02": {
+    "orders": 3,
+    "order_day_kept": "133.23"
+   },
+   "2026-08-03": {
+    "orders": 1,
+    "order_day_kept": "14.72"
+   },
+   "2026-08-04": {
+    "orders": 1,
+    "order_day_kept": "26.06"
+   },
+   "2026-08-05": {
+    "orders": 2,
+    "order_day_kept": "136.44"
+   },
+   "2026-08-06": {
+    "orders": 1,
+    "order_day_kept": "12.78"
+   },
+   "2026-08-08": {
+    "orders": 2,
+    "order_day_kept": "34.73"
+   },
+   "2026-08-09": {
+    "orders": 3,
+    "order_day_kept": "73.32"
+   },
+   "2026-08-10": {
+    "orders": 1,
+    "order_day_kept": "57.97"
+   },
+   "2026-08-11": {
+    "orders": 2,
+    "order_day_kept": "17.15"
+   },
+   "2026-08-12": {
+    "orders": 1,
+    "order_day_kept": "84.78"
+   },
+   "2026-08-14": {
+    "orders": 4,
+    "order_day_kept": "125.45"
+   },
+   "2026-08-15": {
+    "orders": 3,
+    "order_day_kept": "245.30"
+   },
+   "2026-08-16": {
+    "orders": 5,
+    "order_day_kept": "152.82"
+   },
+   "2026-08-17": {
+    "orders": 3,
+    "order_day_kept": "212.36"
+   },
+   "2026-08-18": {
+    "orders": 2,
+    "order_day_kept": "45.64"
+   },
+   "2026-08-19": {
+    "orders": 1,
+    "order_day_kept": "15.69"
+   },
+   "2026-08-20": {
+    "orders": 2,
+    "order_day_kept": "57.36"
+   },
+   "2026-08-21": {
+    "orders": 2,
+    "order_day_kept": "81.28"
+   },
+   "2026-08-22": {
+    "orders": 3,
+    "order_day_kept": "96.08"
+   },
+   "2026-08-23": {
+    "orders": 2,
+    "order_day_kept": "28.36"
+   },
+   "2026-08-25": {
+    "orders": 2,
+    "order_day_kept": "144.86"
+   },
+   "2026-08-26": {
+    "orders": 3,
+    "order_day_kept": "89.57"
+   },
+   "2026-08-27": {
+    "orders": 3,
+    "order_day_kept": "96.94"
+   },
+   "2026-08-29": {
+    "orders": 3,
+    "order_day_kept": "96.40"
+   },
+   "2026-08-30": {
+    "orders": 4,
+    "order_day_kept": "99.43"
+   },
+   "2026-08-31": {
+    "orders": 4,
+    "order_day_kept": "124.22"
+   },
+   "2026-09-01": {
+    "orders": 2,
+    "order_day_kept": "62.92"
+   },
+   "2026-09-02": {
+    "orders": 2,
+    "order_day_kept": "61.84"
+   },
+   "2026-09-03": {
+    "orders": 2,
+    "order_day_kept": "51.04"
+   },
+   "2026-09-04": {
+    "orders": 2,
+    "order_day_kept": "51.04"
+   },
+   "2026-09-05": {
+    "orders": 3,
+    "order_day_kept": "112.60"
+   },
+   "2026-09-06": {
+    "orders": 3,
+    "order_day_kept": "134.46"
+   },
+   "2026-09-07": {
+    "orders": 1,
+    "order_day_kept": "49.28"
+   },
+   "2026-09-08": {
+    "orders": 3,
+    "order_day_kept": "87.69"
+   },
+   "2026-09-09": {
+    "orders": 1,
+    "order_day_kept": "30.92"
+   },
+   "2026-09-11": {
+    "orders": 3,
+    "order_day_kept": "223.16"
+   },
+   "2026-09-12": {
+    "orders": 4,
+    "order_day_kept": "143.38"
+   },
+   "2026-09-13": {
+    "orders": 2,
+    "order_day_kept": "44.42"
+   },
+   "2026-09-14": {
+    "orders": 2,
+    "order_day_kept": "61.84"
+   },
+   "2026-09-15": {
+    "orders": 1,
+    "order_day_kept": "67.50"
+   },
+   "2026-09-16": {
+    "orders": 4,
+    "order_day_kept": "147.84"
+   },
+   "2026-09-17": {
+    "orders": 4,
+    "order_day_kept": "114.08"
+   },
+   "2026-09-18": {
+    "orders": 1,
+    "order_day_kept": "48.20"
+   },
+   "2026-09-19": {
+    "orders": 2,
+    "order_day_kept": "51.53"
+   },
+   "2026-09-20": {
+    "orders": 3,
+    "order_day_kept": "172.94"
+   },
+   "2026-09-21": {
+    "orders": 2,
+    "order_day_kept": "42.94"
+   },
+   "2026-09-22": {
+    "orders": 2,
+    "order_day_kept": "93.02"
+   },
+   "2026-09-23": {
+    "orders": 2,
+    "order_day_kept": "104.50"
+   },
+   "2026-09-24": {
+    "orders": 1,
+    "order_day_kept": "62.10"
+   },
+   "2026-09-25": {
+    "orders": 3,
+    "order_day_kept": "58.60"
+   },
+   "2026-09-26": {
+    "orders": 3,
+    "order_day_kept": "128.26"
+   },
+   "2026-09-27": {
+    "orders": 3,
+    "order_day_kept": "62.52"
+   },
+   "2026-09-28": {
+    "orders": 2,
+    "order_day_kept": "25.12"
+   },
+   "2026-09-29": {
+    "orders": 4,
+    "order_day_kept": "97.62"
+   },
+   "2026-09-30": {
+    "orders": 2,
+    "order_day_kept": "24.98"
+   },
+   "2026-10-01": {
+    "orders": 2,
+    "order_day_kept": "146.48"
+   },
+   "2026-10-02": {
+    "orders": 1,
+    "order_day_kept": "18.50"
+   },
+   "2026-10-03": {
+    "orders": 2,
+    "order_day_kept": "74.12"
+   },
+   "2026-10-04": {
+    "orders": 3,
+    "order_day_kept": "114.90"
+   },
+   "2026-10-05": {
+    "orders": 3,
+    "order_day_kept": "100.86"
+   },
+   "2026-10-06": {
+    "orders": 2,
+    "order_day_kept": "55.36"
+   },
+   "2026-10-07": {
+    "orders": 2,
+    "order_day_kept": "82.22"
+   },
+   "2026-10-08": {
+    "orders": 3,
+    "order_day_kept": "120.16"
+   },
+   "2026-10-09": {
+    "orders": 1,
+    "order_day_kept": "39.56"
+   },
+   "2026-10-10": {
+    "orders": 4,
+    "order_day_kept": "130.56"
+   },
+   "2026-10-11": {
+    "orders": 3,
+    "order_day_kept": "117.60"
+   },
+   "2026-10-12": {
+    "orders": 1,
+    "order_day_kept": "20.66"
+   },
+   "2026-10-13": {
+    "orders": 2,
+    "order_day_kept": "80.74"
+   },
+   "2026-10-14": {
+    "orders": 2,
+    "order_day_kept": "79.66"
+   },
+   "2026-10-15": {
+    "orders": 1,
+    "order_day_kept": "9.86"
+   },
+   "2026-10-16": {
+    "orders": 2,
+    "order_day_kept": "61.30"
+   },
+   "2026-10-17": {
+    "orders": 3,
+    "order_day_kept": "162.82"
+   },
+   "2026-10-18": {
+    "orders": 4,
+    "order_day_kept": "120.01"
+   },
+   "2026-10-19": {
+    "orders": 3,
+    "order_day_kept": "47.26"
+   },
+   "2026-10-20": {
+    "orders": 1,
+    "order_day_kept": "20.66"
+   },
+   "2026-10-21": {
+    "orders": 2,
+    "order_day_kept": "32.14"
+   },
+   "2026-10-23": {
+    "orders": 4,
+    "order_day_kept": "134.48"
+   },
+   "2026-10-24": {
+    "orders": 2,
+    "order_day_kept": "47.26"
+   },
+   "2026-10-25": {
+    "orders": 5,
+    "order_day_kept": "117.34"
+   },
+   "2026-10-27": {
+    "orders": 1,
+    "order_day_kept": "32.00"
+   },
+   "2026-10-28": {
+    "orders": 3,
+    "order_day_kept": "110.98"
+   },
+   "2026-10-29": {
+    "orders": 4,
+    "order_day_kept": "167.28"
+   },
+   "2026-10-30": {
+    "orders": 4,
+    "order_day_kept": "158.64"
+   },
+   "2026-10-31": {
+    "orders": 6,
+    "order_day_kept": "169.32"
+   },
+   "2026-11-01": {
+    "orders": 2,
+    "order_day_kept": "218.84"
+   },
+   "2026-11-04": {
+    "orders": 1,
+    "order_day_kept": "44.42"
+   },
+   "2026-11-05": {
+    "orders": 3,
+    "order_day_kept": "170.78"
+   },
+   "2026-11-06": {
+    "orders": 2,
+    "order_day_kept": "37.54"
+   },
+   "2026-11-07": {
+    "orders": 5,
+    "order_day_kept": "96.28"
+   },
+   "2026-11-08": {
+    "orders": 3,
+    "order_day_kept": "80.88"
+   },
+   "2026-11-09": {
+    "orders": 1,
+    "order_day_kept": "15.26"
+   },
+   "2026-11-10": {
+    "orders": 1,
+    "order_day_kept": "19.04"
+   },
+   "2026-11-11": {
+    "orders": 1,
+    "order_day_kept": "69.12"
+   },
+   "2026-11-12": {
+    "orders": 3,
+    "order_day_kept": "71.96"
+   },
+   "2026-11-13": {
+    "orders": 2,
+    "order_day_kept": "219.92"
+   },
+   "2026-11-14": {
+    "orders": 2,
+    "order_day_kept": "61.30"
+   },
+   "2026-11-15": {
+    "orders": 4,
+    "order_day_kept": "130.56"
+   },
+   "2026-11-16": {
+    "orders": 2,
+    "order_day_kept": "67.24"
+   },
+   "2026-11-17": {
+    "orders": 3,
+    "order_day_kept": "229.64"
+   },
+   "2026-11-19": {
+    "orders": 3,
+    "order_day_kept": "72.24"
+   },
+   "2026-11-20": {
+    "orders": 4,
+    "order_day_kept": "175.92"
+   },
+   "2026-11-21": {
+    "orders": 3,
+    "order_day_kept": "44.16"
+   },
+   "2026-11-22": {
+    "orders": 3,
+    "order_day_kept": "98.70"
+   },
+   "2026-11-23": {
+    "orders": 4,
+    "order_day_kept": "381.66"
+   },
+   "2026-11-24": {
+    "orders": 2,
+    "order_day_kept": "22.28"
+   },
+   "2026-11-25": {
+    "orders": 4,
+    "order_day_kept": "178.62"
+   },
+   "2026-11-26": {
+    "orders": 4,
+    "order_day_kept": "123.68"
+   },
+   "2026-11-27": {
+    "orders": 2,
+    "order_day_kept": "218.16"
+   },
+   "2026-11-28": {
+    "orders": 4,
+    "order_day_kept": "154.32"
+   },
+   "2026-11-29": {
+    "orders": 3,
+    "order_day_kept": "171.46"
+   },
+   "2026-11-30": {
+    "orders": 2,
+    "order_day_kept": "167.00"
+   }
+  },
+  "orders_on_another_day_in_utc": 72
+ },
  "top_products_aug_oct": [
   {
    "rank": 1,
