@@ -33,7 +33,7 @@ export function starters(explore: Explore | null): Starter[] {
     out.push({
       title: `Rows per month in ${label(dated)}`,
       namespace: ns(dated),
-      sql: `select date_trunc('month', ${ident(d.name)}) as month, count(*) as rows\nfrom ${qualified(dated.name)}\ngroup by month\norder by month`,
+      sql: `select cast(date_trunc('month', ${ident(d.name)}) as date) as month, count(*) as rows\nfrom ${qualified(dated.name)}\ngroup by month\norder by month`,
     });
   }
   const grouped = biggest(explore, (t) => t.rows > 0 && t.columns.some(isGroup) && t.columns.some(isAmount));
