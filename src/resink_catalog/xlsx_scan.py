@@ -60,6 +60,9 @@ class SheetScan:
     pivot: bool = False
     missing: bool = False  # listed in the workbook, but its part is not in the file
     outside_tables: int = 0  # filled cells outside its Excel Tables, other than title lines above them
+    text_only: bool = True  # every filled cell holds text
+    widest_row: int = 0  # the most filled cells in one row
+    first_cells: list[tuple[int, int]] = field(default_factory=list)  # (row, column) of the first filled cells
 
 
 @dataclass
@@ -368,6 +371,12 @@ def _scan_sheet(r: _Reader, s: SheetScan, empty_strings: set[int]) -> None:
             if filled:
                 s.cells += 1
                 state["row_filled"] += 1
+                s.widest_row = max(s.widest_row, state["row_filled"])
+                if state["t"] not in ("s", "inlineStr", "str"):
+                    s.text_only = False
+                if len(s.first_cells) <= COVER_CELLS:
+                    at = cell_at(ref) if ref else None
+                    s.first_cells.append(at[:2] if at else (state["row"], 0))
                 if areas:
                     at = cell_at(ref) if ref else None
                     if at is None or not any(a[0] <= at[0] <= a[2] and a[1] <= at[1] <= a[3] for a in areas):
@@ -380,6 +389,23 @@ def _scan_sheet(r: _Reader, s: SheetScan, empty_strings: set[int]) -> None:
     s.outside_tables = sum(
         n for row, n in outside.items() if not (first_table_row is not None and row < first_table_row and n <= 1)
     )
+
+
+COVER_CELLS = 200  # a cover or notes sheet has fewer cells than this
+
+
+def cover(s: SheetScan) -> bool:
+    """A cover or notes sheet: text only, in at most 2 cells or one cell per row (a cell may be merged across
+    columns), so no row of data. One column of text in a run of rows without a gap is a list, not a cover."""
+    if not s.text_only or s.cells > COVER_CELLS or s.tables:
+        return False
+    if s.cells <= 2:
+        return True
+    if s.widest_row > 1:
+        return False
+    rows = sorted(r for r, _ in s.first_cells)
+    one_column = len({c for _, c in s.first_cells}) == 1
+    return not (one_column and rows[-1] - rows[0] == len(rows) - 1)
 
 
 def sheet_members(book: WorkbookScan) -> list[tuple[str, str | None]]:
@@ -411,6 +437,14 @@ def sheet_members(book: WorkbookScan) -> list[tuple[str, str | None]]:
             )
         elif s.cells == 0:
             out.append((s.name, "the sheet is empty"))
+        elif cover(s):
+            out.append(
+                (
+                    s.name,
+                    f"no table: {s.cells} {'cell' if s.cells == 1 else 'cells'} of text and no rows of data (a "
+                    "cover or notes sheet)",
+                )
+            )
         elif len(s.tables) == 1 and s.outside_tables == 0:
             out.append((s.name, None))  # one Excel Table and nothing else of substance: the sheet is the source
         elif s.tables:

@@ -332,15 +332,23 @@ def _read_cells(
         return str(cell.value)
 
     # where the header is: the same rule as for a CSV file, on the cells as written (rows, never lines)
-    look = range(first_row, min(last_row, first_row + LOOK_LINES) + 1)
-    top = grid_header(
-        [[plain(cells.get((r, c))) for c in range(first_col, last_col + 1)] for r in look], notes, decisions, first_row
-    )
-    head_row = first_row + top
+    grouped = None if area is not None else _group_header(s, cells, rows, first_col, last_col, decisions, notes)
+    if grouped is not None:  # a merged header over several columns, with the names in the row below
+        head_row, header = grouped
+        top, raw, named = head_row - first_row, header, True
+    else:
+        look = range(first_row, min(last_row, first_row + LOOK_LINES) + 1)
+        top = grid_header(
+            [[plain(cells.get((r, c))) for c in range(first_col, last_col + 1)] for r in look],
+            notes,
+            decisions,
+            first_row,
+        )
+        head_row = first_row + top
+        raw = {c: plain(cells.get((head_row, c))) for c in cols}
+        named = top > 0 or all(cells[(head_row, c)].kind == "text" for c in cols if (head_row, c) in cells)
+        header = {c: " ".join(v.split()) if named else v.strip() for c, v in raw.items()}  # `Order⏎ID` is `Order ID`
     data_from = head_row + 1
-    raw = {c: plain(cells.get((head_row, c))) for c in cols}
-    named = top > 0 or all(cells[(head_row, c)].kind == "text" for c in cols if (head_row, c) in cells)
-    header = {c: " ".join(v.split()) if named else v.strip() for c, v in raw.items()}  # `Order⏎ID` is `Order ID`
     broken = [v for v in raw.values() if named and len(v.split()) > 1 and " ".join(v.split()) != v.strip()]
     if broken:
         notes.append(
@@ -405,6 +413,87 @@ def _read_cells(
     notes.extend(more)
     _digit_notes(table, by_col, header, notes)
     return table, notes
+
+
+def _group_header(
+    s: SheetScan, cells: dict, rows: list[int], first_col: int, last_col: int, decisions: Decisions, notes: list[str]
+) -> tuple[int, dict[int, str]] | None:
+    """A header in two rows: cells merged across several columns (`Customer` over B1:C1) name a group, and the row
+    below names each column (`Name`, `City`). Title rows (one cell each) may be above. Returns (the lower row, the
+    column names) or None. Nothing in the file shows whether the names should keep their group, so the sheet waits,
+    unless the lower row alone repeats a name: then only the combined names keep the columns apart."""
+
+    def text(r: int, c: int) -> str:
+        cell = cells.get((r, c))
+        return " ".join(str(cell.value).split()) if cell is not None and cell.kind == "text" else ""
+
+    def filled(r: int) -> list[Cell]:
+        return [cells[(r, c)] for c in range(first_col, last_col + 1) if (r, c) in cells]
+
+    spans = [x for x in (range_of(ref) for ref in s.merged) if x and x[3] > x[1] and x[0] == x[2]]
+    titles: list[int] = []
+    for upper in rows[:LOOK_LINES]:
+        groups = [g for g in spans if g[0] == upper and first_col <= g[1] and g[3] <= last_col and text(upper, g[1])]
+        groups = [g for g in groups if not (g[1] == first_col and g[3] == last_col)]  # across all: a title
+        if not groups:
+            if len(filled(upper)) > 1:
+                return None
+            titles.append(upper)
+            continue
+        lower = upper + 1
+        body = [r for r in rows if r > lower]
+        if not body or not filled(lower) or any(c.kind != "text" for r in (upper, lower) for c in filled(r)):
+            return None
+        if not all(text(lower, c) for g in groups for c in range(g[1], g[3] + 1)):
+            return None
+        break
+    else:
+        return None
+    group_of = {c: text(upper, g[1]) for g in groups for c in range(g[1], g[3] + 1)}
+    cols = range(first_col, last_col + 1)
+    up = {c: group_of.get(c) or text(upper, c) for c in cols}
+    low = {c: text(lower, c) for c in cols}
+    combined = {c: f"{up[c]} {low[c]}" if up[c] and low[c] and up[c] != low[c] else (up[c] or low[c]) for c in cols}
+    below = {c: low[c] or up[c] for c in cols}
+    merged = [f"{_ref(g[0], g[1])}:{_ref(g[2], g[3])} ({text(upper, g[1])})" for g in groups]
+    names = [n for n in below.values() if n]
+    repeated = sorted({n for n in names if names.count(n) > 1})
+    left_out = [", ".join(str(c.value) for c in filled(r)) for r in titles if filled(r)]
+    above = f"; the {len(titles)} rows above were left out: {'; '.join(map(repr, left_out))}" if left_out else ""
+    if repeated:
+        notes.append(
+            f"the header is rows {upper} and {lower}: the merged cells {_list(merged, 3)} name groups of the columns "
+            f"below. The lower row alone repeats {_list(repeated, 3)}, so each name keeps its group "
+            f"({_list([combined[c] for c in cols if group_of.get(c)], 3)}){above}"
+        )
+        return lower, combined
+    answer = decisions.answers.get(("merged_header", ""))
+    if answer not in ("combine", "lower"):
+        if not decisions.ask:
+            return lower, combined
+        raise NeedsAnswer(
+            {
+                "kind": "merged_header",
+                "column": None,
+                "text": f"The header is in two rows ({upper} and {lower}): the merged cells {_list(merged, 3)} name "
+                "groups of the columns below them. Should each column name keep its group, or be the name in the "
+                "lower row only?",
+                "examples": [", ".join(up.values()), ", ".join(low.values())],
+                "choices": [
+                    {"id": "combine", "label": "keep the group: " + ", ".join(combined.values())},
+                    {"id": "lower", "label": "the lower row only: " + ", ".join(below.values())},
+                ],
+                "recommended": None,
+                "why": "both readings name every column apart; nothing in the file favours one",
+            }
+        )
+    chosen = combined if answer == "combine" else below
+    how = "each name keeps its group" if answer == "combine" else "the names are those of the lower row"
+    notes.append(
+        f"the header is rows {upper} and {lower}: the merged cells {_list(merged, 3)} name groups of the columns "
+        f"below; {how} ({_list([chosen[c] for c in cols if group_of.get(c)], 3)}), as you answered{above}"
+    )
+    return lower, chosen
 
 
 def _csv(rows: list[list[str]]) -> str:
