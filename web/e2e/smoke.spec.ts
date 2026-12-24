@@ -42,7 +42,7 @@ test("a folder of exports becomes tables you can inspect and query, in both them
   await openData(page, "Folders");
   await page.getByLabel("Folder on this computer").fill(EXPORTS);
   await page.getByRole("button", { name: "Find files" }).click();
-  await expect(page.getByRole("status")).toContainText("50 files found, 1 skipped (not data)");
+  await expect(page.getByRole("status")).toContainText("50 files found, 1 file left aside (see why below)");
   await expect(page.getByRole("row")).toHaveCount(51); // header + 50 files; the sample set's _expected.json is listed apart
   await page.getByText("Not imported: 1, and why").click();
   await expect(page.getByRole("list", { name: /^Not imported from/ })).toContainText("_expected.json");
