@@ -19,7 +19,7 @@ from mcp_types import ToolAnnotations
 from pydantic import Field
 from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
 
-from . import __version__, insight
+from . import __version__, ai_activity, insight
 from .catalog import Catalog, ImportErrorForUser
 from .query import QueryError
 
@@ -59,8 +59,9 @@ def _guard(fn: Callable[[], Any]) -> Any:
         raise ToolError(f"no such table: {e}") from e
 
 
-def build_server(get_catalog: Callable[[], Catalog]) -> MCPServer:
+def build_server(get_catalog: Callable[[], Catalog], running: ai_activity.Running | None = None) -> MCPServer:
     mcp = MCPServer("resink-catalog", instructions=INSTRUCTIONS, version=__version__)
+    _record_calls(mcp, get_catalog, running)
 
     @mcp.tool(annotations=READ_ONLY)
     def list_tables() -> list[dict]:
@@ -153,3 +154,39 @@ def build_server(get_catalog: Callable[[], Catalog]) -> MCPServer:
         return _guard(lambda: get_catalog().write_note(target, text, author=AUTHOR))
 
     return mcp
+
+
+def _client_name(context: Any) -> str:
+    try:
+        return context.request_context.session.client_params.client_info.name or ""
+    except AttributeError:
+        return ""
+
+
+def _record_calls(mcp: MCPServer, get_catalog: Callable[[], Catalog], running: ai_activity.Running | None) -> None:
+    """Every tool call goes into the activity record (the app, the tool, the data sets it named, the time; never the
+    SQL or a result). A process older than the app that last opened the catalog answers only "quit Claude"."""
+    call_tool = mcp.call_tool
+
+    async def recorded(name: str, arguments: dict[str, Any], context: Any = None) -> Any:
+        cat = get_catalog()
+        if ai_activity.out_of_date(cat.home):
+            raise ToolError(ai_activity.UPDATED)
+        client = _client_name(context) or "an AI app"
+        if running is not None:
+            running.seen(client)
+        ok = False
+        try:
+            result = await call_tool(name, arguments, context)
+            ok = not getattr(result, "is_error", False)
+            return result
+        finally:
+            tables: list[str] = []
+            if any(k in arguments for k in ("table", "target", "sql")):
+                try:
+                    tables = ai_activity.tables_named(name, arguments, (t["name"] for t in cat.list_tables()))
+                except Exception:  # noqa: BLE001 - the record is best effort, the call's own result stands
+                    tables = []
+            ai_activity.record(cat.home, client, name, tables, ok)
+
+    mcp.call_tool = recorded  # type: ignore[method-assign]

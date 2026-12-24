@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlparse
 
+from .ai_activity import in_use_message
 from .catalog import Catalog
 from .home import SCHEMA_VERSION
 from .lock import CatalogInUse, CatalogLock
@@ -253,8 +254,11 @@ def restore(src: Path | str, home: Path | str, replace: bool = False) -> dict:
         lock = CatalogLock(home, exclusive=True)
     except CatalogInUse:
         raise BackupError(
-            f"the catalog at {home} is open in another process (a running `serve` or `mcp`, or a command); "
-            "stop it and run restore again"
+            in_use_message(home)
+            or (
+                f"the catalog at {home} is open in another process (a running `serve` or `mcp`, or a command); "
+                "stop it and run restore again"
+            )
         ) from None
     try:
         recover(home)  # an earlier restore that was killed: undo or finish it first. If this raises, its journal stays.

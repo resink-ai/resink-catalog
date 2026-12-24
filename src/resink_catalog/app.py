@@ -15,10 +15,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
 
-from . import __version__, insight
+from . import __version__, connect, insight
 from .catalog import Catalog, ImportErrorForUser
 from .cloud.http import CloudError
 from .cloud.ui import CloudUi
+from .home import default_home
 from .iceberg_rest import build_router
 from .mcp_server import build_server
 from .query import QueryError
@@ -197,6 +198,7 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
             on_drop=lambda name: catalog()._table_dropped(name),
         )
     )
+    app.include_router(connect.build_router(Path(home) if home else default_home()))  # the Claude desktop app
     app.mount("/mcp", mcp_app)  # MCP over HTTP, behind the same token as every other route
 
     @app.exception_handler(ImportErrorForUser)

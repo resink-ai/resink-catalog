@@ -16,6 +16,7 @@ import logging
 import time
 from pathlib import Path
 
+from .ai_activity import in_use_message
 from .backup import referenced_files
 from .catalog import Catalog
 from .lock import CatalogInUse, CatalogLock
@@ -55,8 +56,11 @@ def cleanup(home: Path | str, min_age_seconds: float = DEFAULT_MIN_AGE_SECONDS, 
         lock = CatalogLock(home, exclusive=True)
     except CatalogInUse:
         raise CleanupRefused(
-            f"the catalog at {home} is open in another process (a running `serve` or `mcp`, or an import); "
-            "stop it and run cleanup again"
+            in_use_message(home)
+            or (
+                f"the catalog at {home} is open in another process (a running `serve` or `mcp`, or an import); "
+                "stop it and run cleanup again"
+            )
         ) from None
     try:
         recover(home)
