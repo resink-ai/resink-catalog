@@ -61,7 +61,7 @@ def _hold_catalog(home: Path) -> CatalogLock:
     return hold
 
 
-def serve(home: Path, port: int, open_browser: bool) -> None:  # noqa: PLR0913
+def serve(home: Path, port: int, open_browser: bool, exit_with_parent: bool = False) -> None:  # noqa: PLR0913
     ensure_home(home)
     hold = _hold_catalog(home)  # held for the life of the server, even while idle, so `restore` refuses
     init_db(home)
@@ -74,8 +74,16 @@ def serve(home: Path, port: int, open_browser: bool) -> None:  # noqa: PLR0913
     if open_browser:
         webbrowser.open(url)
     config = uvicorn.Config(create_app(token, home), log_level="warning")
+    server = uvicorn.Server(config)
+    if exit_with_parent:
+        from .parent_watch import watch_parent
+
+        def stop() -> None:
+            server.should_exit = True  # uvicorn's own graceful stop, as on Ctrl+C
+
+        watch_parent(stop)
     try:
-        uvicorn.Server(config).run(sockets=[sock])
+        server.run(sockets=[sock])
     finally:
         hold.release()
 
@@ -88,6 +96,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=int, default=DEFAULT_PORT, help="0 picks a free port")
     p.add_argument("--home", type=Path, default=None, help="data directory")
     p.add_argument("--no-browser", action="store_true", help="do not open the browser")
+    p.add_argument(
+        "--exit-with-parent",
+        action="store_true",
+        help="stop when stdin closes: for an app that starts the catalog and keeps a pipe to it open",
+    )
     m = sub.add_parser("mcp", help="MCP server on stdio, for Claude Code, Codex and other MCP clients")
     m.add_argument("--home", type=Path, default=None, help="data directory")
     k = sub.add_parser("agent-kit", help="install skill files for Claude Code and Codex")
@@ -537,7 +550,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"{len(files)} file(s)")
         return 0
     if args.command == "serve":
-        serve(args.home or default_home(), args.port, not args.no_browser)
+        serve(args.home or default_home(), args.port, not args.no_browser, args.exit_with_parent)
         return 0
     return run_command(args)
 

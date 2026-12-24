@@ -68,7 +68,7 @@ packages = ["src/resink_catalog"]
 artifacts = ["src/resink_catalog/static/**"]
 
 [tool.hatch.build.targets.sdist]
-exclude = ["web/node_modules", "web/test-results", "acceptance"]
+exclude = ["web/node_modules", "web/test-results", "acceptance", "desktop"]
 # git-ignored, but a wheel built from the sdist (what `uv build` does) needs it
 artifacts = ["src/resink_catalog/static/**"]
 
