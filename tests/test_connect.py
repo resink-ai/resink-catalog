@@ -208,7 +208,7 @@ def test_a_settings_file_that_is_a_link_is_written_behind_the_link(cfg, home, tm
     except OSError:
         pytest.skip("this Windows account may not create links")
     connect.connect(home)
-    assert cfg.is_symlink() and Path(os.readlink(cfg)) == real
+    assert cfg.is_symlink() and cfg.samefile(real)  # Windows reads the link back in its long form
     assert read(real)["mcpServers"]["resink-catalog"]["args"][-1] == str(home)
     assert json.loads((cfg.parent / connect.BACKUP_FILE).read_text()) == OTHERS
     connect.disconnect(home)
