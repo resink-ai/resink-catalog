@@ -1,5 +1,6 @@
 // Thin client for the local API. The access token comes from the link printed by `resink-catalog serve` (see token.ts)
 // and is sent as a Bearer header; nothing is stored in a cookie.
+import { rememberImport } from "./importNotes";
 import { getToken } from "./token";
 
 export class ApiError extends Error {
@@ -14,7 +15,7 @@ export class ApiError extends Error {
 export type Author = "user" | "ai";
 export type Tag = { id: number; tag: string; source: Author };
 export type Note = { id: number; target: string; body: string; author: Author; created_at: string };
-export type TableSummary = { name: string; columns: string[]; snapshots: number; rows: number; tags: Tag[] };
+export type TableSummary = { name: string; columns: string[]; snapshots: number; rows: number; tags: Tag[]; superseded?: string | null };
 export type Snapshot = {
   snapshot_id: string; // text: a 64-bit id does not survive being a JSON number in a browser
   timestamp_ms: number;
@@ -31,12 +32,12 @@ export type TableInfo = {
   notes_next: number | null; // pass as notes_after for the next page
   push_ready: boolean;
   push_blockers: string[];
-  schema: { name: string; type: string; required: boolean }[];
+  schema: { name: string; type: string; required: boolean; about?: string | null }[]; // about: what a column the import added holds
   snapshots: Snapshot[];
   location: string;
   details: Details;
 };
-export type ExploreColumn = { name: string; type: string };
+export type ExploreColumn = { name: string; type: string; about?: string | null };
 export type ExploreTable = { name: string; table: string; rows: number; columns: ExploreColumn[]; tags: string[]; notes: string[] };
 export type Explore = { namespaces: { name: string; tables: ExploreTable[] }[] };
 export type Details = {
@@ -51,6 +52,7 @@ export type Details = {
   last_updated_ms: number;
   last_import: string | null;
   sources: { id: number; path: string; member: string; format: string; status: string; last_import: string | null; root_id: number | null }[];
+  superseded?: string | null; // "no longer updated since ...; its files now go to ..."
 };
 export type CloudStatus = {
   signed_in: boolean;
@@ -142,9 +144,11 @@ export type Question = {
   choices: { id: string; label: string }[];
   recommended: string | null;
   why: string;
+  for_export?: string[]; // choices that hold for every file of the export, not only this one
 };
 export type Source = {
   id: number;
+  root_id?: number | null; // the folder it was found in; none for a file imported on its own
   path: string;
   member?: string; // the table of a SQLite database file; empty for a CSV or Parquet file
   format: string;
@@ -157,6 +161,7 @@ export type Source = {
   changed_since_import?: boolean; // the file was modified after it was imported
   question?: Question | null; // status "waiting": the file is not imported until this is answered
   repeats_unchecked?: string | null; // why repeats are not checked for this file's export (an answer); undo: answer "recheck"
+  columns_remembered?: string[]; // renamed or added columns remembered for this file's export; undo: answer "recheck_columns"
 };
 export type PreviewColumn = { name: string; inferred: string; type: string };
 export type Preview = {
@@ -211,7 +216,15 @@ async function call<T>(method: string, path: string, body?: unknown, signal?: Ab
 
 const enc = encodeURIComponent;
 
+/** Every import's notes are kept for its data set's page. */
+const imported = (p: Promise<ImportResult[]>) =>
+  p.then((r) => {
+    rememberImport(r);
+    return r;
+  });
+
 export const api = {
+  info: () => call<{ name: string; version: string }>("GET", "/api/v1/info"),
   tables: () => call<TableSummary[]>("GET", "/api/v1/tables"),
   cloud: () => call<CloudStatus>("GET", "/api/v1/cloud"),
   cloudLogin: (workspace?: string) => call<CloudStatus["login"]>("POST", "/api/v1/cloud/login", workspace ? { workspace } : undefined),
@@ -237,19 +250,23 @@ export const api = {
   removeNote: (id: number) => call<unknown>("DELETE", `/api/v1/notes/${id}`),
   roots: () => call<Root[]>("GET", "/api/v1/roots"),
   sources: () => call<Source[]>("GET", "/api/v1/sources"),
+  /** The files that wait for an answer before they import. */
+  questions: () => call<Source[]>("GET", "/api/v1/questions"),
   addFolder: (path: string) => call<Source[]>("POST", "/api/v1/roots", { path }),
   preview: (id: number) => call<Preview>("GET", `/api/v1/sources/${id}/preview`),
   setTypes: (id: number, column_types: Record<string, string>) =>
     call<Source>("POST", `/api/v1/sources/${id}/types`, { column_types }),
   importSource: (id: number, column_types?: Record<string, string>) =>
-    call<ImportResult[]>("POST", "/api/v1/sources/import", { source_id: id, column_types }),
-  importFolder: (root: string) => call<ImportResult[]>("POST", "/api/v1/sources/import", { root }),
+    imported(call<ImportResult[]>("POST", "/api/v1/sources/import", { source_id: id, column_types })),
+  importFolder: (root: string) => imported(call<ImportResult[]>("POST", "/api/v1/sources/import", { root })),
+  /** One file, imported at once (a folder is proposed first). */
+  importFile: (file: string) => imported(call<ImportResult[]>("POST", "/api/v1/sources/import", { file })),
   scan: () => call("POST", "/api/v1/sources/scan"),
   renameTable: (name: string, to: string) =>
     call<{ renamed: string; to: string; sources: number }>("POST", `/api/v1/tables/${enc(name)}/rename`, { to }),
   dropTable: (name: string) => call<{ dropped: string; sources: number }>("DELETE", `/api/v1/tables/${enc(name)}`),
   forgetSource: (id: number) => call<Source>("DELETE", `/api/v1/sources/${id}`),
-  answer: (id: number, choice: string) => call<ImportResult[]>("POST", `/api/v1/sources/${id}/answer`, { choice }),
+  answer: (id: number, choice: string) => imported(call<ImportResult[]>("POST", `/api/v1/sources/${id}/answer`, { choice })),
   setTable: (id: number, table: string) => call<Source>("POST", `/api/v1/sources/${id}/table`, { table }),
   /** `namespace` is the default for table names written without one. */
   query: (sql: string, namespace?: string, opts: { queryId?: string; signal?: AbortSignal; asOf?: Record<string, string> } = {}) =>
