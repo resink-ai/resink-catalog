@@ -1646,9 +1646,8 @@ OCTOBER_TOTAL = (
     'SELECT sum("Total") - sum("Refunded Amount") FROM shopify.orders_export '
     """WHERE "Financial Status" IS NOT NULL AND substr(CAST("Created at" AS VARCHAR), 1, 7) = '2026-10'"""
 )
-# the shop's Excel stage (acceptance/shop/excel.py), when the engine reads Excel: one workbook dropped on its own
-# (its #REF! cell asks a question), and a dropped folder of a workbook per month (one data set)
-STOCK_VALUE = 'SELECT sum("On hand" * "Unit cost") FROM {table}'
+# the shop's Excel stage (acceptance/shop/excel.py), when the engine reads Excel: one month's workbook dropped on
+# its own, and a dropped folder of a workbook per month (one data set)
 ORDERS_TOTAL = 'SELECT count(*), sum("Total") FROM {table}'
 
 
@@ -1704,7 +1703,7 @@ def check_owner_path():
     """The path the owner cares about, with the fictional shop of the acceptance tests and its answer key: install,
     choose the shop folder (the system window's answer injected), import, answer the waiting questions, read the
     October total; the next month's files arrive (the corrected October export, November); quit, upgrade, the
-    same total. With the Excel stage, a workbook and a folder of monthly workbooks are dropped on the window first
+    same total. With the Excel stage, one month's workbook and a folder of monthly workbooks are dropped on the window first
     (a real drop, handled by the page). The page's part goes through the engine's API, as the screens do."""
     shop = Path(ARGS.fixtures) / "shop"
     if not (shop / "answer_key.json").exists():
@@ -1723,13 +1722,13 @@ def check_owner_path():
     }
     excel = shop / "excel"
     workbook = monthly = None
-    if (excel / "stock.xlsx").exists() and (excel / "monthly").is_dir():
-        workbook = Path(ARGS.scratch) / "Fernhill workbooks" / "stock.xlsx"
+    if (excel / "orders_2026-10.xlsx").exists() and (excel / "monthly").is_dir():
+        workbook = Path(ARGS.scratch) / "Fernhill workbooks" / "orders_2026-10.xlsx"
         monthly = Path(ARGS.scratch) / "Fernhill monthly"
         for d in (workbook.parent, monthly):
             shutil.rmtree(d, ignore_errors=True)
         workbook.parent.mkdir(parents=True)
-        shutil.copy2(excel / "stock.xlsx", workbook)
+        shutil.copy2(excel / "orders_2026-10.xlsx", workbook)
         shutil.copytree(excel / "monthly", monthly)
         env["RESINK_DESKTOP_TEST_DROP"] = json.dumps([str(workbook), str(monthly)])
     home = fresh_home("owner")
@@ -1779,14 +1778,16 @@ def check_owner_path():
             answer_waiting(app, asked)
             got_file = sources_under(app, workbook)
             table = got_file[0]["target_table"] if got_file else None
-            value = money(app, STOCK_VALUE.format(table=table)) if table else None
-            want = key["excel"]["stock.xlsx"]["stock_value_total"]
-            kept["stock value"] = value
+            r = api(app.port, app.token(), "/api/v1/query", {"sql": ORDERS_TOTAL.format(table=table)}) if table else {}
+            rows, total = (r.get("rows") or [[None, None]])[0]
+            total = None if total is None else f"{float(total):.2f}"
+            want = key["excel"]["orders_2026-10.xlsx"]
+            kept["dropped workbook"] = total
             item(
-                "a workbook dropped on the window is imported, its question answered, its total right",
-                value == want and all(s["status"] == "imported" for s in got_file),
-                f"{workbook.name}: {[(s.get('member'), s['status'], s['target_table']) for s in got_file]}; stock "
-                f"value (on hand x unit cost) {value}, the answer key {want}; questions {asked}; "
+                "one workbook dropped on the window is imported at once, with the right total",
+                rows == want["rows"] and total == want["sum_Total"] and all(s["status"] == "imported" for s in got_file),
+                f"{workbook.name}: {[(s.get('member'), s['status'], s['target_table']) for s in got_file]}; {rows} "
+                f"orders, Total {total}; the answer key {want['rows']} orders, {want['sum_Total']}; questions {asked}; "
                 f"{time.time() - t:.1f}s after the window was ready",
             )
             # the dropped folder: nothing imported until the person confirms, as for any folder
@@ -1851,7 +1852,7 @@ def check_owner_path():
         if workbook is not None and app2.port:
             tw = sources_under(app2, workbook)
             tm = sources_under(app2, monthly)
-            after["stock value"] = money(app2, STOCK_VALUE.format(table=tw[0]["target_table"])) if tw else None
+            after["dropped workbook"] = money(app2, ORDERS_TOTAL.format(table=tw[0]["target_table"])) if tw else None
             after["monthly total"] = money(app2, ORDERS_TOTAL.format(table=tm[0]["target_table"])) if tm else None
         item(
             "after quitting and upgrading, the same totals",
