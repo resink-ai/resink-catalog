@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 
 import pytest
-from xlsx_book import Book, rows
+from xlsx_book import Book, F, rows
 
 from resink_catalog.readers import Decisions, NeedsAnswer
 from resink_catalog.xlsx_read import read_sheet_notes
@@ -272,3 +273,17 @@ def test_the_seconds_of_a_duration_keep_one_type_across_months(tmp_path, catalog
     got = catalog.query_json('SELECT job, "spent (seconds)" FROM jobs.jobs ORDER BY job')
     assert got["rows"] == [["a", "5400.00"], ["b", "21600.00"], ["c", "3600.50"]]
     assert dict(zip(got["columns"], got["types"], strict=True))["spent (seconds)"].startswith("decimal")  # one type
+
+
+def test_a_long_code_kept_as_text_next_to_a_date_column(tmp_path):
+    """A 16-digit account typed as a number is kept as text; the date check reads the sheet again and must keep it
+    text too (it failed with a TypeError: found by the Excel stage of the shop test)."""
+    data = [
+        ["Supplier account", "Counted"],
+        [4000123412341234.0, F(date(2026, 10, 31), "yyyy-mm-dd")],
+        [4000567856785678.0, F(date(2026, 10, 30), "yyyy-mm-dd")],
+    ]
+    t, notes = read(Book().sheet("S", rows(data)).write(tmp_path / "stock.xlsx"))
+    assert t.column("Supplier account").to_pylist() == ["4000123412341230", "4000567856785680"]
+    assert str(t.schema.field("Counted").type) == "date32[day]"
+    assert any("Excel keeps 15 digits" in n and "stored as text" in n for n in notes)

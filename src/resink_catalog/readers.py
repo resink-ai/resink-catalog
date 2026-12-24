@@ -199,16 +199,23 @@ class Written:
         self.columns, self.everything = columns, everything
 
     @classmethod
-    def of_csv(cls, utf8: Path) -> Written:
+    def of_csv(cls, utf8: Path, text: frozenset[str] = frozenset()) -> Written:
+        """`text`: the columns that are text whatever they look like (a sheet's codes): read as text every time."""
         return cls(
-            lambda names, **options: _duck_csv(utf8, sample_size=-1, dtype=dict.fromkeys(names, "VARCHAR"), **options),
+            lambda names, **options: _duck_csv(
+                utf8, sample_size=-1, dtype=dict.fromkeys([*names, *text], "VARCHAR"), **options
+            ),
             lambda header: _duck_csv(utf8, sample_size=-1, all_varchar=True, header=header),
         )
 
 
 def _duck_csv(path: Path, **options) -> pa.Table:
     """Read a CSV with a connection of its own: DuckDB's module-level functions share one default connection, and
-    two reads at the same time (two requests of the web UI) would fail with "connection is busy"."""
+    two reads at the same time (two requests of the web UI) would fail with "connection is busy".
+
+    No line is a comment: the sniffer may take `#` for a comment sign when many lines start with it, and then drops
+    each of those lines without a word. Shopify's order names (`#1001`) start every row of an orders export."""
+    options.setdefault("comment", "")
     con = duckdb.connect()
     try:
         return con.read_csv(str(path), **options).to_arrow_table()
@@ -431,7 +438,8 @@ def read_text_notes(
             without_last = lambda: without([*removed, rows_read - 1])  # noqa: E731
         last_line = text.rstrip("\r\n").rsplit("\n", 1)[-1].strip()
         table = _total_row(table, last_line, without_last, notes, decisions)
-        written = Written.of_csv(utf8)
+        forced = {table.schema.names[i] for i in sheet.text_columns if i < table.num_columns} | wide
+        written = Written.of_csv(utf8, frozenset(forced))
         table, moments = _offset_times(table, written, bool(header), notes, decisions)
         table = _settle_dates(table, written, path, notes, decisions)
         numeric = [f.name for f in table.schema if pa.types.is_floating(f.type) or pa.types.is_integer(f.type)]
