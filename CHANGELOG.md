@@ -31,6 +31,8 @@
 - **A workbook per month is an export.** Workbooks whose names differ only by the period (`sales_2026-08.xlsx`,
   `sales_2026-09.xlsx`) are one table per matching sheet, as CSV files of an export are, also mixed with CSV files
   of the same export. A workbook with one sheet of data is a table named after the file, not `sheet1`.
+- **File names with a month's name** (`sales Aug 2026.csv`, `may_orders.csv`, `sales_Aug.xlsx`) are an export when at
+  least two match in their columns, as dated names are. The join question is in plain words.
 - **Numbers files** are listed as skipped, with how to export them to Excel; a Numbers package is one file.
 - **Subtotal rows** between groups (`Subtotal East`, `Total for March`), in CSV files and sheets, are left out when
   their numbers prove it, with a note; otherwise the file waits.

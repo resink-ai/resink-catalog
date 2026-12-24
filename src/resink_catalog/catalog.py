@@ -103,8 +103,11 @@ def _now() -> str:
 
 
 def _group_key(path: Path) -> str:
-    """'sales_2026-10-01.csv' and 'sales_2026-10-02.csv' share the key 'sales_#'."""
-    return DATE_PARTS.sub("#", rp.base_stem(path.stem).lower())
+    """'sales_2026-10-01.csv' and 'sales_2026-10-02.csv' share the key 'sales_#', and so do 'sales Aug 2026.csv' and
+    'sales Sep 2026.csv' ('sales #'), 'may_orders.csv' and 'june_orders.csv' ('#_orders'): a month's name counts as a
+    whole word only ('mark.csv' and 'marketing.csv' are no months). Files of one key are an export only when there
+    are at least two and their columns match (`_plan`); a single file keeps its own name."""
+    return _sheet_key(path.stem)
 
 
 def _sheet_key(member: str) -> str:
@@ -1726,9 +1729,7 @@ class Catalog:
             question = {
                 "kind": "join",
                 "column": None,
-                "text": f"{len(apart)} {'file' if len(apart) == 1 else 'files'} of the export {export} went to "
-                f"{'a table' if len(apart) == 1 else 'tables'} of their own ({shown}), made by an older version or "
-                "before the export had more files. Should they join the export's table?",
+                "text": _join_text(apart, [s for s in group if s["target_table"] == export], export),
                 "examples": [shown],
                 "choices": [
                     {
@@ -1960,7 +1961,7 @@ class Catalog:
         for r in others:
             table_rec[str(r[key])].setdefault(r[SOURCE_COLUMN], []).append(r)
             rows_of[r[SOURCE_COLUMN]].append(r)
-        years = rp.sheet_years({name: mine, **rows_of})  # sheets named by a month alone: the year of their dates
+        years = rp.name_years({name: mine, **rows_of})  # files named by a month alone: the year of their dates
         states = {s["id"]: _repeat_state(s) for s in sibs}
         states[src["id"]] = _repeat_state(src)
         by_name = {_source_name(s): s for s in sibs}
@@ -3443,6 +3444,33 @@ def _clusters(members: list, heads: dict) -> list[tuple[tuple, list]]:
         out.append((ref, cluster))
         left = [f for f in left if f not in cluster]
     return out
+
+
+def _join_text(apart: list[dict], export_files: list[dict], export: str) -> str:
+    """The join question in plain words: 'sales_2026-08.xlsx is a data set of its own, and sales_2026-09.xlsx looks
+    like its next month. Put them together in one data set?'"""
+    names = [_source_name(s) for s in apart]
+    files = sorted(_source_name(s) for s in export_files)
+    first = names[0]
+    mine = rp.period(first)
+    later = sorted((p, f) for f in files if (p := rp.period(f)) is not None and mine is not None and p > mine)
+    other = later[0][1] if later else files[0]
+    if len(names) == 1:
+        what = f"{first} is a data set of its own"
+        like = (
+            "looks like its next month" if later and later[0][0][:2] == _next_month(mine) else "looks like more of it"
+        )
+    else:
+        what = f"{', '.join(names[:-1])} and {names[-1]} are data sets of their own"
+        like = "looks like more of them"
+    return f"{what}, and {other} {like}. Put them together in one data set ({export})?"
+
+
+def _next_month(p: tuple | None) -> tuple | None:
+    if p is None:
+        return None
+    y, m = p[0], p[1]
+    return (y + 1, 1) if m == 12 else (y, m + 1)
 
 
 def _label(s: dict) -> str:

@@ -117,6 +117,11 @@ def test_the_first_month_imported_alone_is_asked_to_join_when_the_second_arrives
     catalog.add_folder(root)
     [r] = [r for r in catalog.import_folder(root) if r.outcome == "waiting"]
     assert (r.question["kind"], r.question["recommended"]) == ("join", None)
+    assert r.question["text"] == (
+        "sales_2026-08.xlsx#Sheet1 is a data set of its own, and sales_2026-09.xlsx#Sheet1 looks like its next month. "
+        "Put them together in one data set (sales.sales)?"
+    )
+    assert [c["id"] for c in r.question["choices"]] == ["join", "separate"]
     [res] = catalog.answer(r.source_id, "join")
     assert (res.table, res.outcome) == ("sales.sales", "updated")
     got = catalog.query_json("SELECT _source_file, count(*) FROM sales.sales GROUP BY 1 ORDER BY 1")["rows"]
@@ -147,3 +152,54 @@ def test_a_csv_month_and_an_excel_month_with_other_columns_stay_apart_with_a_not
     results = imported(catalog, root)
     [r] = [r for r in results if r.table == "sales_2026_09.sales_2026_09"]
     assert any("not added to the export data.sales" in n for n in r.notes), r.notes
+
+
+def csv(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8", newline="")
+    return path
+
+
+def test_file_names_with_a_month_name_are_an_export_for_csv_and_excel(tmp_path, catalog):
+    root = tmp_path / "data"
+    csv(root / "sales Aug 2026.csv", "order,amount\na1,1.50\n")
+    csv(root / "sales Sep 2026.csv", "order,amount\ns1,2.50\n")
+    csv(root / "may_orders.csv", "order,amount\nm1,1.00\n")
+    csv(root / "june_orders.csv", "order,amount\nj1,2.00\n")
+    book(root / "stock_Aug.xlsx", Sheet1=month("a"))
+    book(root / "stock_Sep.xlsx", Sheet1=month("s"))
+    plan = planned(catalog, root)
+    assert plan[("sales Aug 2026.csv", "")] == plan[("sales Sep 2026.csv", "")] == ("data.sales", "append")
+    assert plan[("may_orders.csv", "")] == plan[("june_orders.csv", "")] == ("data.orders", "append")
+    assert plan[("stock_Aug.xlsx", "Sheet1")] == plan[("stock_Sep.xlsx", "Sheet1")] == ("stock.stock", "append")
+    imported(catalog, root)
+    got = catalog.query_json('SELECT _source_file, "order" FROM data.sales ORDER BY 2')["rows"]
+    assert got == [["sales Aug 2026.csv", "a1"], ["sales Sep 2026.csv", "s1"]]
+
+
+def test_month_words_count_only_as_whole_words_and_a_single_file_keeps_its_name(tmp_path, catalog):
+    root = tmp_path / "data"
+    csv(root / "mark.csv", "order,amount\nx,1.00\n")
+    csv(root / "marketing.csv", "order,amount\ny,2.00\n")
+    csv(root / "report Aug 2026.csv", "order,amount\nr,3.00\n")  # alone: its own name, as today
+    csv(root / "notes_Aug.csv", "order,amount\nn,4.00\n")
+    csv(root / "notes_Sep.csv", "sku,stock,bin\n00412,4,A1\n")  # other columns: no export
+    plan = planned(catalog, root)
+    assert plan[("mark.csv", "")] == ("data.mark", "overwrite")
+    assert plan[("marketing.csv", "")] == ("data.marketing", "overwrite")
+    assert plan[("report Aug 2026.csv", "")] == ("data.report_aug_2026", "overwrite")
+    assert plan[("notes_Aug.csv", "")] == ("data.notes_aug", "overwrite")
+    assert plan[("notes_Sep.csv", "")] == ("data.notes_sep", "overwrite")
+
+
+def test_the_period_of_a_file_named_by_a_month_alone():
+    from datetime import date
+
+    from resink_catalog import repeats as rp
+
+    assert rp.period("sales Aug 2026.csv") == (2026, 8, 0)
+    assert rp.period("may_orders.csv") is None  # no year: unknown, never guessed
+    assert rp.period("may_orders.csv", 2026) == (2026, 5, 0)
+    rows_of = {"may_orders.csv": [{"day": date(2026, 5, 3)}], "june_orders.csv": [{"day": date(2026, 6, 1)}]}
+    assert rp.name_years(rows_of) == {"may_orders.csv": 2026, "june_orders.csv": 2026}
+    assert rp.name_years({"mark.csv": [{"day": date(2026, 5, 3)}]}) == {}

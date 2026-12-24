@@ -1312,6 +1312,12 @@ def grade_excel(prod: Product, out: Path, key: dict, gen: Path) -> None:
     queries["monthly"] = (
         'SELECT count(*), count(DISTINCT "Order"), sum("Total"), count(DISTINCT _source_file) FROM orders.orders'
     )
+    queries["named"] = 'SELECT count(*), sum("Orders"), sum("Total"), typeof(min("Day")) FROM sales.sales'
+    queries["named:months"] = (
+        'SELECT strftime("Day", \'%Y-%m\'), count(*), sum("Orders"), sum("Total") FROM sales.sales '
+        "GROUP BY 1 ORDER BY 1"
+    )
+    queries["named:marketing"] = "SELECT count(*) FROM sales_marketing.sales_marketing"
     queries["daily"] = 'SELECT count(*), sum("Orders"), sum("Total"), typeof(min("Day")) FROM daily_2026.daily_2026'
     queries["daily:months"] = (
         'SELECT strftime("Day", \'%Y-%m\'), count(*), sum("Orders"), sum("Total") FROM daily_2026.daily_2026 '
@@ -1478,30 +1484,39 @@ def grade_excel(prod: Product, out: Path, key: dict, gen: Path) -> None:
         [s for n in ("orders_2026-08.xlsx", "orders_2026-09.xlsx", "orders_2026-10.xlsx") for s in by_file.get(n, [])]
         or twice,
     )
-    want = k["daily_2026.xlsx"]
-    r, m = _rows(snap, "daily"), _rows(snap, "daily:months")
-    got = (
-        {"days": r if isinstance(r, str) else m}
-        if isinstance(r, str) or isinstance(m, str)
-        else {
-            "days": r[0][0],
-            "orders": int(r[0][1]),
-            "sum_Total": cents(r[0][2]),
-            "Day": r[0][3],
-            "by_month": {x[0]: {"days": x[1], "orders": int(x[2]), "sum_Total": cents(x[3])} for x in m},
-        }
-    )
-    expected = {k2: want[k2] for k2 in ("days", "orders", "sum_Total", "by_month")} | {"Day": "DATE"}
-    _same(
-        snap,
-        "excel:daily_2026:months",
-        "daily_2026.xlsx: the sheets Aug, Sep and Oct (the year only in the file's name) are one table, without "
-        "their Total rows",
-        "daily_2026.daily_2026",
-        expected,
-        got,
-        by_file.get("daily_2026.xlsx", []),
-    )
+    for prefix, query, file in (("daily_2026", "daily", "daily_2026.xlsx"), ("sales", "named", "named")):
+        want = k["daily_2026.xlsx" if file == "daily_2026.xlsx" else "named/sales_<month>.xlsx"]
+        r, m = _rows(snap, query), _rows(snap, f"{query}:months")
+        got = (
+            {"days": r if isinstance(r, str) else m}
+            if isinstance(r, str) or isinstance(m, str)
+            else {
+                "days": r[0][0],
+                "orders": int(r[0][1]),
+                "sum_Total": cents(r[0][2]),
+                "Day": r[0][3],
+                "by_month": {x[0]: {"days": x[1], "orders": int(x[2]), "sum_Total": cents(x[3])} for x in m},
+            }
+        )
+        expected = {k2: want[k2] for k2 in ("days", "orders", "sum_Total", "by_month")} | {"Day": "DATE"}
+        if file == "named":
+            n = _rows(snap, "named:marketing")
+            got["not_a_month"] = {"sales_marketing.xlsx": n if isinstance(n, str) else n[0][0]}
+            expected["not_a_month"] = want["not_a_month"]
+        _same(
+            snap,
+            "excel:daily_2026:months" if file == "daily_2026.xlsx" else "excel:named_by_month",
+            "daily_2026.xlsx: the sheets Aug, Sep and Oct (the year only in the file's name) are one table, without "
+            "their Total rows"
+            if file == "daily_2026.xlsx"
+            else "named/: sales_Aug.xlsx, sales_Sep.xlsx and sales_Oct.xlsx (the month alone in the file's name) are "
+            "one table; sales_marketing.xlsx, with the same columns, names no month and stays a table of its own",
+            f"{prefix}.{prefix}",
+            expected,
+            got,
+            by_file.get(file, [])
+            or [s for n in ("sales_Aug.xlsx", "sales_Sep.xlsx", "sales_Oct.xlsx") for s in by_file.get(n, [])],
+        )
 
     refused = {}
     for name in k["refused"]:

@@ -432,7 +432,7 @@ def test_the_year_of_a_month_sheet_from_its_dates_or_unknown():
         "sales_2026.xlsx#Sep": [{"day": date(2025, 9, 1)}],  # the workbook's name says: not needed
         "orders.csv": [{"day": date(2026, 8, 1)}],
     }
-    assert rp.sheet_years(rows_of) == {"sales.xlsx#Aug": 2026}
+    assert rp.name_years(rows_of) == {"sales.xlsx#Aug": 2026}
     assert rp.period("sales.xlsx#Aug", 2026) == (2026, 8, 0)
 
 

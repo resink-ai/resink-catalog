@@ -121,6 +121,7 @@ def stem_of(name: str) -> str:
 
 def period(name: str, year: int | None = None) -> tuple[int, int, int] | None:
     """The period a file name (or a sheet's) states (the last date in it), or None: digits alone are not a period.
+    A file may be named by its month as well (`sales Aug 2026.csv`, `may_orders.csv`).
     A sheet is often named by its month, with its year (`Aug 2026`) or without (`Aug`, `8月`, `Q3`, `Week 32`); one
     that names none has its workbook's period (`sales_2026-08.xlsx#Sheet1` is August 2026). The
     year of such a sheet comes from the workbook's name (`sales_2026.xlsx#Aug`), otherwise from `year` (the one year
@@ -233,13 +234,13 @@ def _updated(block: list[dict]) -> object | None:
     return max(times, key=str) if times else None
 
 
-def sheet_years(rows_of: dict[str, list[dict]]) -> dict[str, int]:
-    """{file: year} for the sheets named by a period without its year (`book.xlsx#Aug`) whose workbook's name states
-    none either: the one year of all dates in the sheet's rows, when they all fall in one year. Others are left out:
-    their period is unknown."""
+def name_years(rows_of: dict[str, list[dict]]) -> dict[str, int]:
+    """{file: year} for the files and sheets named by a period without its year (`may_orders.csv`, `book.xlsx#Aug`)
+    whose name (and workbook's name) states none: the one year of all dates in its rows, when they all fall in one
+    year. Others are left out: their period is unknown, never guessed."""
     out = {}
     for f, rows in rows_of.items():
-        if period(f) is not None or not SHEET_NAME.search(f) or not PERIOD_WORD.search(stem_of(f)):
+        if period(f) is not None or not PERIOD_WORD.search(stem_of(f)):
             continue
         years = {v.year for r in rows for v in r.values() if isinstance(v, dt.date)}
         if len(years) == 1:
@@ -250,7 +251,7 @@ def sheet_years(rows_of: dict[str, list[dict]]) -> dict[str, int]:
 def choose(copies: dict[str, list[dict]], ignore: set[str], years: dict | None = None) -> tuple[str | None, str]:
     """The file whose copy of a record is kept, and why; (None, reason) when nothing proves it (a conflict, or
     copies that differ with no proof of which is newer). `years`: the year of a sheet named by its month alone, from
-    its dates (`sheet_years`)."""
+    its dates (`name_years`)."""
     years = years or {}
     files = sorted(copies)
     first = copies[files[0]]

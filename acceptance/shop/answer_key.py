@@ -621,6 +621,7 @@ def excel(ledger: Ledger) -> dict:
             "workbooks": 3,
         },
         "daily_2026.xlsx": sales,
+        "named/sales_<month>.xlsx": sales | {"not_a_month": {"sales_marketing.xlsx": 1}},
         "orders_2026-10.xlsx": {
             "rows": len(orders),
             "first_last": [f"#{min(o.number for o in orders)}", f"#{max(o.number for o in orders)}"],
