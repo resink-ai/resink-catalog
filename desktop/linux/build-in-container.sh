@@ -7,8 +7,8 @@ t0=$(date +%s)
 uv run -q --no-project --with pyarrow python /src/desktop/tests/make_fixtures.py /out/fixtures
 # push and Parquet from the packaged engine, against the repository's fake cloud (its dev dependencies, no network
 # beyond installing them)
-UV_PROJECT_ENVIRONMENT=/tmp/push-check-venv uv run -q --project /src --frozen --no-install-project \
-  python /src/desktop/tests/push_check.py --engine /out/engine-build/engine/resink-catalog-engine \
+UV_PROJECT_ENVIRONMENT=/tmp/push-check-venv uv sync -q --project /src --frozen --no-install-project
+/tmp/push-check-venv/bin/python /src/desktop/tests/push_check.py --engine /out/engine-build/engine/resink-catalog-engine \
   --fixtures /out/fixtures --out /out/push-check.json
 v=$(sed -n 's/^version = "\(.*\)"/\1/p' /src/pyproject.toml | head -1)
 /src/desktop/build-app.sh /out/engine-build deb /out "$v"

@@ -163,7 +163,10 @@ jobs:
         run: |
           exe="$ENGINE_DIR/resink-catalog-engine"; [ "$RUNNER_OS" = Windows ] && exe="$exe.exe"
           mkdir -p "$OUT/results"
-          uv run --frozen --no-install-project python desktop/tests/push_check.py --engine "$exe" \
+          # the repository's dev dependencies (the fake cloud's), without the product itself: the engine under test is the installed one
+          UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/push-check-venv" uv sync -q --frozen --no-install-project
+          py="$RUNNER_TEMP/push-check-venv/bin/python"; [ "$RUNNER_OS" = Windows ] && py="$RUNNER_TEMP/push-check-venv/Scripts/python.exe"
+          "$py" desktop/tests/push_check.py --engine "$exe" \
             --fixtures "$OUT/fixtures" --out "$OUT/results/push-check.json"
       - name: Upload results and the unsigned installer (3 days)
         if: always()
