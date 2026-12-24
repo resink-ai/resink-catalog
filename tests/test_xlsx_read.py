@@ -402,6 +402,59 @@ def test_a_time_of_day_format_on_24_hours_or_more_is_a_duration_never_a_day_of_1
     assert str(t.schema.field("starts").type) == "time64[us]"  # all under 24 hours: times of day
 
 
+@pytest.mark.parametrize("date1904", [False, True])
+def test_a_date_and_time_shown_as_a_time_only_is_a_date_with_its_time(tmp_path, date1904):
+    # a till export: the cells hold the date and time, the format shows the time only
+    shift = 1462 if date1904 else 0  # the same days in a 1904 workbook
+    data = [["sale", "at"], ["a", F(46000.5 - shift, "h:mm")], ["b", F(46001.25 - shift, "h:mm")]]
+    path = tmp_path / "till.xlsx"
+    Book(date1904=date1904).sheet("S", rows(data)).write(path)
+    t, notes = read(path)
+    assert column(t, "at") == [datetime(2025, 12, 9, 12, 0), datetime(2025, 12, 10, 6, 0)]
+    assert "at (seconds)" not in t.schema.names
+    assert any(
+        "column at: Excel shows only the time (h:mm), but the cells hold the date as well (2025-12-09 12:00:00): "
+        "kept as dates with times" in n
+        for n in notes
+    )
+
+
+@pytest.mark.parametrize("date1904", [False, True])
+def test_under_a_time_format_small_values_are_durations_and_a_mix_with_dates_waits(tmp_path, date1904):
+    times = [["shift", "length"], ["a", F(0.5, "h:mm")], ["b", F(1.15, "h:mm")], ["c", F(999.5, "h:mm")]]
+    path = tmp_path / "shifts.xlsx"
+    Book(date1904=date1904).sheet("S", rows(times)).write(path)
+    t, _ = read(path)
+    assert column(t, "length") == ["12:00", "27:36", "23988:00"]  # under 1000 days: lengths of time
+    assert column(t, "length (seconds)") == [43200, 99360, 86356800]
+
+    for mixed in (
+        [["x", "at"], ["a", F(0.5, "h:mm")], ["b", F(46000.5, "h:mm")]],  # a time of day and a full date
+        [["x", "at"], ["a", F(5000.5, "h:mm")], ["b", F(6000.25, "h:mm")]],  # between the two limits
+        [["x", "at"], ["a", F(2.5, "h:mm")], ["b", F(46000.5, "h:mm")]],  # a duration and a full date
+    ):
+        Book(date1904=date1904).sheet("S", rows(mixed)).write(path)
+        with pytest.raises(NeedsAnswer) as e:
+            read(path)
+        q = e.value.question
+        assert (q["kind"], q["column"], q["recommended"]) == ("sheet_clock", "at", None)
+        assert {c["id"] for c in q["choices"]} == {"dates", "durations", "text"}
+        for choice in ("dates", "durations", "text"):  # every choice ends the waiting
+            t, notes = read(path, answers={("sheet_clock", "at"): choice})
+            assert any("as you answered" in n and "column at:" in n for n in notes)
+            kind = str(t.schema.field("at").type)
+            assert kind == {"dates": "timestamp[us]", "durations": "string", "text": "string"}[choice]
+    t, _ = read(path, answers={("sheet_clock", "at"): "text"})
+    assert column(t, "at") == ["12:00", "12:00"]
+
+
+def test_a_bracket_duration_format_stays_a_duration_whatever_its_size(tmp_path):
+    data = [["job", "spent"], ["a", F(46000.5, "[h]:mm")], ["b", F(0.25, "[h]:mm")]]
+    t, _ = read(sheet(tmp_path, data))
+    assert column(t, "spent") == ["1104012:00", "6:00"]
+    assert column(t, "spent (seconds)") == [46000.5 * 86400, 21600]
+
+
 def test_an_error_answer_holds_for_its_column_and_a_new_column_asks_again(tmp_path, catalog):
     root = tmp_path / "data"
     week1 = [["item", "amount", "cost"], ["a", E("#REF!"), 1.5], ["b", 2.25, 3.5]]

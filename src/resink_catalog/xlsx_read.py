@@ -52,7 +52,7 @@ LONG_DIGITS = re.compile(r"[-+]?\d{16,}")
 
 @dataclass(slots=True)
 class Cell:
-    kind: str  # number, date, time, duration, text, bool, error
+    kind: str  # number, date, time, duration, text, bool, error; clock: a value of a day or more under `h:mm`
     value: object
     fmt: str = "General"
     exact: decimal.Decimal | None = None  # a number's value, once computed
@@ -195,8 +195,9 @@ def _cells(ws, epoch: datetime) -> dict[tuple[int, int], Cell]:
             elif isinstance(v, timedelta):
                 kind = "duration"
             elif isinstance(v, datetime) and parse_format(fmt).time and not parse_format(fmt).date:
-                # a time-of-day format (`h:mm`) on 24 hours or more: openpyxl makes it a day of 1900
-                kind, v = "duration", timedelta(days=to_excel(v, epoch))
+                # a time-of-day format (`h:mm`) on a value of one day or more: a date and time Excel shows as a time
+                # only, or a duration (openpyxl makes that a day of 1900). The column decides (`_clock`)
+                kind, v = "clock", to_excel(v, epoch)
             elif isinstance(v, datetime):
                 kind, v = "date", _ms(v)
             elif isinstance(v, time):
@@ -228,7 +229,7 @@ def read_sheet_notes(path: Path, member: str, decisions: Decisions | None = None
     decisions = decisions or Decisions()
     for attempt in range(2):  # a workbook saved while it was read is read once more
         before = _identity(path)
-        book, s, cells = _read_once(path, member)
+        book, s, cells, epoch = _read_once(path, member)
         if _identity(path) == before:
             break
         if attempt:
@@ -244,7 +245,7 @@ def read_sheet_notes(path: Path, member: str, decisions: Decisions | None = None
         area = range_of(t.ref)
     notes: list[str] = []
     _book_notes(path, book, notes)
-    return _read_cells(path, s, cells, area, decisions, notes)
+    return _read_cells(path, s, cells, area, decisions, notes, epoch)
 
 
 def _identity(path: Path) -> tuple:
@@ -287,11 +288,12 @@ def _read_once(path: Path, member: str):
     try:
         ws = wb[sheet_name]
         ws.reset_dimensions()  # never trust the stored size: read every row there is
-        cells = _cells(ws, wb.epoch)
+        epoch = wb.epoch
+        cells = _cells(ws, epoch)
     finally:
         wb.close()
     _check_counts(s, cells)
-    return book, s, cells
+    return book, s, cells, epoch
 
 
 def _book_notes(path: Path, book: WorkbookScan, notes: list[str]) -> None:
@@ -306,7 +308,7 @@ def _book_notes(path: Path, book: WorkbookScan, notes: list[str]) -> None:
 
 
 def _read_cells(
-    path: Path, s: SheetScan, cells: dict, area, decisions: Decisions, notes: list[str]
+    path: Path, s: SheetScan, cells: dict, area, decisions: Decisions, notes: list[str], epoch: datetime
 ) -> tuple[pa.Table, list[str]]:
     if area is not None:
         r1, c1, r2, c2 = area
@@ -325,6 +327,8 @@ def _read_cells(
             return _text(value_of(cell))
         if cell.kind == "date":
             return _moment_text(cell.value, True)
+        if cell.kind == "clock":
+            return duration_text(timedelta(days=cell.value), "[h]:mm")
         return str(cell.value)
 
     # where the header is: the same rule as for a CSV file, on the cells as written (rows, never lines)
@@ -355,7 +359,7 @@ def _read_cells(
     extra: dict[int, tuple[str, dict[int, str]]] = {}  # column -> (added column name, {row: value})
     for c, items in by_col.items():
         name = header.get(c) or f"column {c}"
-        render[c], is_text, added = _column(name, items, errors, notes)
+        render[c], is_text, added = _column(name, items, errors, notes, decisions, epoch)
         if is_text:
             text_cols.add(c)
         if added:
@@ -428,7 +432,7 @@ def _merged(s: SheetScan, cells: dict, area, notes: list[str]) -> None:
                 cells[(r, c1)] = anchor
             filled.append(ref)
         else:  # a number, a time, a duration, true or false, an error: stored once, as Excel does
-            kept.append((ref, anchor.kind))
+            kept.append((ref, "time" if anchor.kind == "clock" else anchor.kind))
     if filled:
         notes.append(
             f"merged cells {_list(filled)}: their label fills each row of the merge, in its own column, as Excel "
@@ -508,9 +512,13 @@ def _errors(by_col: dict, header: dict, decisions: Decisions, notes: list[str]) 
     return out
 
 
-def _column(name: str, items: list[tuple[int, Cell]], errors: dict, notes: list[str]):
+def _column(name: str, items: list[tuple[int, Cell]], errors: dict, notes: list[str], decisions, epoch: datetime):
     """How the column's cells are written: (render, read as text, an added column or None)."""
     kinds = {cell.kind for r, cell in items if cell.kind != "error"}
+    if "clock" in kinds and kinds <= {"time", "clock"}:
+        kinds = _clock(name, items, notes, decisions, epoch)
+        if kinds == {"text"}:  # as Excel shows it, as you answered: text, never read again as times
+            return (lambda cell: plain_text(cell)), True, None
 
     def base(cell: Cell) -> str:
         return cell.value if cell.kind == "error" else str(cell.value)
@@ -581,6 +589,93 @@ def _column(name: str, items: list[tuple[int, Cell]], errors: dict, notes: list[
             "kept as text"
         )
     return (lambda cell: plain_text(cell)), bool(long), None
+
+
+PLAUSIBLE_DATE = 20000  # a serial of 20000 or more is a day in 1954 or later (1958 in a 1904 workbook)
+LONGEST_DURATION = 1000  # days: a duration under a time-of-day format is shorter than this
+
+
+def _clock(name: str, items: list[tuple[int, Cell]], notes: list[str], decisions, epoch: datetime) -> set[str]:
+    """A time-of-day format (`h:mm`) on values of one day or more. Values that are all plausible dates are dates
+    with times Excel shows as times only (a till or booking export); values all under 1000 days, with times of day,
+    are durations; any other mix waits. Changes the cells' kinds; returns the column's kinds."""
+    from openpyxl.utils.datetime import from_excel
+
+    clocks = [cell for _, cell in items if cell.kind == "clock"]
+    times = [cell for _, cell in items if cell.kind == "time"]
+    if not times and all(cell.value >= PLAUSIBLE_DATE for cell in clocks):
+        answer = "dates"
+    elif all(cell.value < LONGEST_DURATION for cell in clocks):
+        answer = "durations"
+    else:
+        answer = decisions.answers.get(("sheet_clock", name))
+        if answer not in ("dates", "durations", "text"):
+            if not decisions.ask:
+                answer = "text"
+            else:
+                big = next(c for c in clocks if c.value >= LONGEST_DURATION)
+                small = next((c for c in clocks if c.value < LONGEST_DURATION), None)
+                shown = [_wrapped_time(c) for c in times[:1]] + ([_days(small)] if small else []) + [_days(big)]
+                raise NeedsAnswer(
+                    {
+                        "kind": "sheet_clock",
+                        "column": name,
+                        "text": f"Column {name}: the format shows times of day ({big.fmt}), but the cells hold "
+                        f"values of different sizes ({'; '.join(shown)}). Some look like dates with times, others "
+                        "like times or lengths of time, so nothing shows what the column holds. Which is it?",
+                        "examples": shown,
+                        "choices": [
+                            {
+                                "id": "dates",
+                                "label": "dates with times (a value under one day is a time on Excel's first day)",
+                            },
+                            {"id": "durations", "label": "lengths of time (a date becomes its hours since 1900)"},
+                            {"id": "text", "label": "text as Excel shows it (12:00; the dates are not kept)"},
+                        ],
+                        "recommended": None,
+                        "why": "the values hold dates and smaller values in one column",
+                    }
+                )
+        notes.append(
+            f"column {name}: the format shows times of day, and the values are of different sizes: "
+            f"read as {'text as Excel shows it' if answer == 'text' else answer}, as you answered"
+        )
+    if answer == "dates":
+        for _, cell in items:
+            if cell.kind == "clock":
+                cell.kind, cell.value = "date", _ms(from_excel(cell.value, epoch))
+            elif cell.kind == "time":
+                t = cell.value
+                cell.kind, cell.value = (
+                    "date",
+                    epoch.replace(hour=t.hour, minute=t.minute, second=t.second, microsecond=t.microsecond),
+                )
+        if not times:
+            notes.append(
+                f"column {name}: Excel shows only the time ({clocks[0].fmt}), but the cells hold the date as well "
+                f"({_moment_text(items[0][1].value, True)}): kept as dates with times"
+            )
+        return {"date"}
+    if answer == "text":
+        for _, cell in items:
+            if cell.kind == "clock":
+                cell.kind, cell.value = "text", _wrapped(Cell("duration", timedelta(days=cell.value)))
+            elif cell.kind == "time":
+                cell.kind, cell.value = "text", _wrapped_time(cell)
+        return {"text"}
+    for _, cell in items:
+        if cell.kind == "clock":
+            cell.kind, cell.value = "duration", timedelta(days=cell.value)
+    return {k for k in ("time", "duration") if any(c.kind == k for _, c in items)}
+
+
+def _days(cell: Cell) -> str:
+    return f"{cell.value:g} days"
+
+
+def _wrapped_time(cell: Cell) -> str:
+    t = cell.value
+    return f"{t.hour}:{t.minute:02d}"
 
 
 def plain_text(cell: Cell) -> str:
