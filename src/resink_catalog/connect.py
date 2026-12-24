@@ -13,6 +13,7 @@ never touched. Claude may rewrite its file at any time, so `status` reads it aga
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -115,20 +116,37 @@ def _read(path: Path) -> dict[str, Any] | None:
     return data
 
 
+def _private_copy(src: Path, dest: Path) -> None:
+    """A copy only the owner can read: the settings file may hold other tools' keys."""
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as out, open(src, "rb") as f:
+        shutil.copyfileobj(f, out)
+    with contextlib.suppress(OSError):
+        os.chmod(dest, 0o600)
+
+
 def _write(path: Path, data: dict[str, Any]) -> None:
-    """A new file swapped in, so Claude never reads half a file; the first backup is kept."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """A new file swapped in, so Claude never reads half a file. The new file has the old file's permissions from
+    the start (private when there was none). A settings file that is a link is written behind the link, which
+    stays. The first backup is kept, and private."""
+    target = Path(os.path.realpath(path)) if path.is_symlink() else path  # people keep the file elsewhere
+    target.parent.mkdir(parents=True, exist_ok=True)
     backup = path.with_name(BACKUP_FILE)
-    if path.exists() and not backup.exists():
-        shutil.copy2(path, backup)
-    tmp = path.with_name(f".{path.name}.resink-new")
-    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+    if target.exists() and not backup.exists():
+        _private_copy(target, backup)
+    mode = (target.stat().st_mode & 0o777) if target.exists() else 0o600
+    tmp = target.with_name(f".{target.name}.resink-new")
+    tmp.unlink(missing_ok=True)  # left over from a write that was cut off
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    with contextlib.suppress(OSError):
+        os.chmod(tmp, mode)  # os.open's mode is reduced by the umask; set it exactly, before any content
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
         f.flush()
         os.fsync(f.fileno())
     for attempt in range(5):  # Windows: Claude may have the file open for a moment
         try:
-            os.replace(tmp, path)
+            os.replace(tmp, target)
             return
         except PermissionError:
             if attempt == 4:

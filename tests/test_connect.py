@@ -1,6 +1,7 @@
 """Connecting the Claude desktop app: our own entry in Claude's settings file, and nothing else changes."""
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -179,4 +180,44 @@ def test_the_command_line(cfg, home, capsys):
     assert "Quit Claude completely" in capsys.readouterr().out
     assert connect.status(home)["state"] == "connected"
     assert main(["connect", "claude", "--disconnect", "--home", str(home)]) == 0
+    assert read(cfg) == OTHERS
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+@pytest.mark.parametrize("mode", [0o600, 0o644])
+def test_the_file_keeps_its_permissions_and_the_backup_is_private(cfg, home, mode):
+    write(cfg, OTHERS)
+    os.chmod(cfg, mode)
+    connect.connect(home)
+    assert cfg.stat().st_mode & 0o777 == mode
+    assert (cfg.parent / connect.BACKUP_FILE).stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_a_new_file_is_private(cfg, home):
+    connect.connect(home)
+    assert cfg.stat().st_mode & 0o777 == 0o600
+
+
+def test_a_settings_file_that_is_a_link_is_written_behind_the_link(cfg, home, tmp_path):
+    real = tmp_path / "dotfiles" / "claude.json"
+    write(real, OTHERS)
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        cfg.symlink_to(real)
+    except OSError:
+        pytest.skip("this Windows account may not create links")
+    connect.connect(home)
+    assert cfg.is_symlink() and Path(os.readlink(cfg)) == real
+    assert read(real)["mcpServers"]["resink-catalog"]["args"][-1] == str(home)
+    assert json.loads((cfg.parent / connect.BACKUP_FILE).read_text()) == OTHERS
+    connect.disconnect(home)
+    assert cfg.is_symlink() and read(real) == OTHERS
+
+
+def test_it_still_works_where_permissions_are_not_posix(cfg, home):
+    """On Windows the mode is only read-only or not: connecting and disconnecting still work."""
+    write(cfg, OTHERS)
+    connect.connect(home)
+    connect.disconnect(home)
     assert read(cfg) == OTHERS
