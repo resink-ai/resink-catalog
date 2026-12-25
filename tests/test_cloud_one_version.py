@@ -72,3 +72,18 @@ def test_sending_again_later_sends_the_new_current_version_and_only_its_new_file
     assert rep.files_uploaded == 3 and cloud.patch_bytes - first == rep.bytes_uploaded  # the first file is not resent
     cloud_versions = [s[0] for s in cloud.table_view("ws_main", "shop", "orders")["snapshots"]]
     assert cloud_versions[-1] == version(catalog).snapshot_id and len(cloud_versions) == 2
+
+
+def test_the_version_sent_is_the_one_the_versions_tab_shows_also_after_a_replacement(cloud, device, catalog):
+    """A replacement is two snapshots (old rows deleted, new rows added) and one version: the one sent is that
+    version, the last snapshot of the write, never the step between."""
+    from resink_catalog.versions import steps, versions
+
+    catalog.write_table(T, rows(300))
+    catalog.write_table(T, rows(120))  # replaced
+    t = catalog.iceberg.load_table(("shop", "orders"))
+    shown = versions(t)[-1]
+    assert len(t.metadata.snapshots) > len(versions(t))  # the replacement has a step inside it
+    rep = make_pusher(catalog, device, cloud).push(T)
+    assert rep.version_id == shown["snapshot_id"] and rep.version_ms == shown["timestamp_ms"]
+    assert rep.version_id not in steps(t) and rep.rows == 120 and cloud_rows(cloud) == 120
