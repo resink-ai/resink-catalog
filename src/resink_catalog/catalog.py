@@ -1434,6 +1434,11 @@ class Catalog:
             return self._finish(src, "error", error=f"cannot read file: {e}", status="missing")
         if not again and src["status"] == "imported" and src["content_hash"] == digest and self._exists(target):
             return ImportResult(source_id, src["path"], target, "unchanged", src["rows"], member=src["member"])
+        back = src["status"] in ("error", "missing") and src["content_hash"] == digest
+        if not again and back and self._exists(target):
+            # a file that failed (or went away) and is back to the content its data set holds: no new version, the
+            # earlier error is over ("Already up to date")
+            return self._finish(src, "unchanged", rows=src["rows"])
         table_digest = None
         decisions = self._decisions(src)
         try:

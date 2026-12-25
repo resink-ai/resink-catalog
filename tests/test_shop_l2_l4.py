@@ -68,6 +68,12 @@ def test_l2_preview_cancel_and_the_bad_files(shop, catalog):
     assert r.outcome == "error" and r.error.startswith("orders.csv could not be read as a CSV file.")
     assert rows(catalog, TOTAL) == [[3, "6.00"]]
 
+    write(root, A)  # back to the content the data set holds: "Already up to date", no new version, no error left
+    r = catalog.import_source(sid)
+    assert r.outcome == "unchanged"
+    assert catalog.source(sid)["status"] == "imported" and not catalog.source(sid)["error"]
+    assert len(catalog.table_info("shop.orders")["snapshots"]) == 1
+
 
 def test_l2_the_chain_missing_column_then_abc_then_the_good_file(shop, catalog):
     root, sid = shop
