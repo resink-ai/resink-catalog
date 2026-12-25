@@ -28,8 +28,8 @@ FREE_SPACE = "To free space, write to contact@resink.ai."
 TOO_LATE = "Too late to cancel: the cloud had already saved this version."
 SAME = "Already in the cloud: nothing to send."
 STAYS = (
-    "What you sent stays in the cloud. In the preview it cannot be deleted there one data set at a time, only with "
-    "its whole workspace. Deleting a data set here does not delete it in the cloud."
+    "What you sent stays in the cloud. To have it deleted, write to contact@resink.ai. Deleting a data set here does "
+    "not delete it in the cloud."
 )
 
 UNITS = ((10**12, "TB"), (10**9, "GB"), (10**6, "MB"), (10**3, "KB"))
