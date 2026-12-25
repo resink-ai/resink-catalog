@@ -74,6 +74,21 @@ test("the schema says in plain words what a column the import added holds", asyn
   expect(screen.getByRole("cell", { name: about })).toBeInTheDocument();
 });
 
+test("a column's unit shows where the column is listed", async () => {
+  routes({
+    "GET /api/v1/tables/shop.stock": {
+      ...info,
+      schema: [
+        { name: "sku", type: "string", required: false, about: null },
+        { name: "Unit cost", type: "decimal(18, 2)", required: false, about: null, unit: "$" },
+      ],
+    },
+  });
+  render(<TableDetail name="shop.stock" />);
+  await userEvent.click(await screen.findByRole("tab", { name: "Columns" }));
+  expect(await screen.findByRole("cell", { name: "Unit: $" })).toBeInTheDocument();
+});
+
 test("a data set that cannot be pushed says why under Cloud", async () => {
   routes({
     "GET /api/v1/tables/t": { ...info, push_ready: false, push_blockers: ["delete files"] },

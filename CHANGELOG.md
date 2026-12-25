@@ -19,6 +19,23 @@
 
 ### Added
 
+- **The AI can read earlier versions.** The MCP tool `query_sql` takes `as_of`
+  (`{"shop.orders": "<snapshot_id>"}`, ids as `describe_table` lists them), within the same time and memory limits.
+  An unknown id, or an id of another table, gets a sentence naming the table's versions; a query written with
+  `AT (VERSION ...)` gets a sentence that points to `as_of`. Each version in `describe_table` (and
+  `GET /api/v1/tables/{name}`) names the file or files whose import wrote it (`files`), for imports from now on.
+- **A column's unit is shown with the column.** When an import found one currency for a column (`$4.10`, or an
+  Excel currency format) or percentages, `list_tables` (`units`), `describe_table` and the table's Columns tab show it
+  (`unit`). Tables imported before get it too, from the notes their last import kept. The numbers do not change.
+  A table fed by several files shows the plain unit only when every file whose rows are in it gave that unit;
+  otherwise it says what is known ("$ in 2 of 3 files; not stated in the others", "$ in 2 files, € in 1").
+- **Columns filled only on the first line of each order.** An export with one line per item (a Shopify order
+  export) fills an order's own fields (`Created at`, `Total`) on its first line only. The import now says so in a note
+  ("... are filled only on the first line of each Name; ... Use Name to join the lines."), and `describe_table` names
+  such columns with `only_on_first_line_of`. Nothing is filled in or changed. A column is named only when the file
+  proves it: empty on every following line, and filled often enough on first lines that this is no accident.
+- The MCP server's instructions say where to find a table's files, a column's unit and earlier versions.
+
 - **Excel workbooks are imported, one table per sheet.** add-folder makes a namespace per `.xlsx` or `.xlsm`
   workbook and a table per sheet (or per Excel Table on a sheet with several), with the CSV checks and what only a
   sheet knows: Excel's 15-digit numbers, number formats, dates by their format, durations with an added

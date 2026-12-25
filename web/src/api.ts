@@ -36,7 +36,7 @@ export type TableInfo = {
   notes_next: number | null; // pass as notes_after for the next page
   push_ready: boolean;
   push_blockers: string[];
-  schema: { name: string; type: string; required: boolean; about?: string | null }[]; // about: what a column the import added holds
+  schema: { name: string; type: string; required: boolean; about?: string | null; unit?: string }[]; // about: what a column the import added holds; unit: its amounts' unit
   snapshots: Snapshot[];
   location: string;
   details: Details;
