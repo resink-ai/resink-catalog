@@ -1,6 +1,7 @@
 """The cloud preview is off until an invitation is added: no cloud words, routes or connections without one."""
 
 import socket
+import threading
 import time
 
 import httpx2
@@ -24,8 +25,18 @@ def no_network(monkeypatch):
     """Records every attempt to reach another machine: a socket connect, a name lookup, or a request on the
     transport the cloud client would use."""
     seen: list = []
+    real_connect, real_pair, inside = socket.socket.connect, socket.socketpair, threading.local()
+
+    def pair(*a, **kw):  # on Windows the event loop makes its wake-up pair over 127.0.0.1: that one is let through
+        inside.pair = True
+        try:
+            return real_pair(*a, **kw)
+        finally:
+            inside.pair = False
 
     def connect(self, address):
+        if getattr(inside, "pair", False) and isinstance(address, tuple) and address[0] in ("127.0.0.1", "::1"):
+            return real_connect(self, address)
         seen.append(("connect", address))
         raise OSError("no network in this test")
 
@@ -38,11 +49,28 @@ def no_network(monkeypatch):
         return httpx2.Response(599)
 
     monkeypatch.setattr(socket.socket, "connect", connect)
+    monkeypatch.setattr(socket, "socketpair", pair)
     monkeypatch.setattr(socket, "getaddrinfo", lookup)
     transport = httpx2.MockTransport(handler)
     monkeypatch.setattr(cloud_ui, "CLOUD_TRANSPORT", transport)
     monkeypatch.setattr("resink_catalog.cli.CLOUD_TRANSPORT", transport)
     return seen
+
+
+def windows_socketpair(family=socket.AF_INET, type=socket.SOCK_STREAM, proto=0):
+    """The socket pair as Python makes it on Windows (no AF_UNIX pairs): a listener on 127.0.0.1 and a connect."""
+    with socket.socket(family, type, proto) as lsock:
+        lsock.bind(("127.0.0.1", 0))
+        lsock.listen()
+        csock = socket.socket(family, type, proto)
+        csock.connect(lsock.getsockname())
+        ssock, _ = lsock.accept()
+    return ssock, csock
+
+
+@pytest.fixture
+def windows_pair(monkeypatch):
+    monkeypatch.setattr(socket, "socketpair", windows_socketpair)
 
 
 @pytest.fixture
@@ -136,3 +164,18 @@ def test_the_invitation_command(cred_dir, capsys):
     assert main(["invitation", INVITED]) == 0
     assert main(["invitation"]) == 0 and INVITED in capsys.readouterr().out
     assert main(["invitation", "--remove"]) == 0 and invited_address() is None
+
+
+def test_the_guard_lets_the_event_loop_make_its_loopback_pair_and_still_refuses_every_other_connection(
+    windows_pair, web, no_network
+):
+    a, b = socket.socketpair()  # what asyncio does on Windows when the app starts its event loop
+    a.close(), b.close()
+    assert no_network == []
+    assert web.get("/api/v1/cloud").json() == {"invited": False, "signed_in": False}
+    assert no_network == []
+    with socket.socket() as other, pytest.raises(OSError, match="no network in this test"):
+        other.connect(("127.0.0.1", 9))  # loopback, but not the event loop's pair: refused and written down
+    with socket.socket() as other, pytest.raises(OSError, match="no network in this test"):
+        other.connect(("192.0.2.1", 443))
+    assert [k for k, _ in no_network] == ["connect", "connect"]

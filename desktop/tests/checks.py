@@ -1068,6 +1068,11 @@ def check_outside_webdriver():
         data = str(Path(ARGS.fixtures) / "data")
         api(port, tok, "/api/v1/roots", {"path": data})
         api(port, tok, "/api/v1/sources/import", {"root": data})
+        try:  # the cloud is off until an invitation is added (an engine from before has no invitation to add)
+            api(port, tok, "/api/v1/cloud/invitation", {"url": "https://cloud.test"})
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
         t3 = time.time() * 1000
         # before the new look Sign in opens the page itself and offers it again; in the new look it offers the link
         old = old_look(d)
@@ -1077,7 +1082,14 @@ def check_outside_webdriver():
                 (By.XPATH, "//button[@role='tab'][normalize-space()='Push' or normalize-space()='Cloud']")
             )
         ).click()
-        w.until(EC.element_to_be_clickable((By.XPATH, "//button[normalize-space()='Sign in']"))).click()
+        # the Cloud tab offers Sign in, or (from the send page on) a link to Settings, where Sign in is
+        w.until(
+            EC.element_to_be_clickable(
+                (By.XPATH, "//button[normalize-space()='Sign in'] | //a[normalize-space()='Sign in under Settings']")
+            )
+        ).click()
+        if "/settings" in d.current_url:
+            w.until(EC.element_to_be_clickable((By.XPATH, "//button[normalize-space()='Sign in']"))).click()
         got = browser_got("/v1/device/authorize", 15) if old else None
         again = "Open the sign-in page again" if old else "Open the sign-in page"
         w.until(EC.element_to_be_clickable((By.XPATH, f"//a[normalize-space()='{again}']"))).click()
