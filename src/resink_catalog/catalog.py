@@ -1402,6 +1402,21 @@ class Catalog:
                         )
         return notes
 
+    def _clash_words(self, src) -> str:
+        """Why a source whose data set name another file has is not imported, and the way out."""
+        with closing(self._conn()) as conn:
+            other = conn.execute(
+                "SELECT path, member FROM data_sources WHERE target_table = ? AND id != ? "
+                "ORDER BY status = 'imported' DESC, id LIMIT 1",
+                (src["target_table"], src["id"]),
+            ).fetchone()
+        name = Path(src["path"]).name + (f" (sheet {src['member']})" if src["member"] else "")
+        holder = f"the rows of {other['path']}" if other else "the rows of another file"
+        return (
+            f"{name} is not imported: its data set would be {src['target_table']}, which holds {holder}. "
+            "Add its folder in Folders and choose another name for it there."
+        )
+
     def import_source(self, source_id: int, again: str | None = None) -> ImportResult:
         """Import one source. `again` reads it again although its content did not change, and says why in a note
         (an order its dates were read in turned out wrong)."""
@@ -1412,6 +1427,17 @@ class Catalog:
         if src["status"] == "skipped":
             return ImportResult(
                 source_id, src["path"], src["target_table"], "skipped", None, src["error"], [], member=src["member"]
+            )
+        if src["status"] == "clash":  # another file has the name: never imported over its rows (a workbook chosen)
+            return ImportResult(
+                source_id,
+                src["path"],
+                src["target_table"],
+                "error",
+                None,
+                self._clash_words(src),
+                [],
+                member=src["member"],
             )
         question = json.loads(src["question"]) if src["question"] else None
         if src["status"] == "waiting" and question and question.get("kind") == "join":  # its table stays as it is

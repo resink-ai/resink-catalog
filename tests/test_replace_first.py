@@ -99,3 +99,65 @@ def test_a_database_file_says_which_of_its_tables_it_would_replace(tmp_path, cat
     assert [(r["table"], r["rows"], r["member"]) for r in catalog.file_replacements(db)] == [
         ("shop.orders", 2, "orders")
     ]
+
+
+def _book(path: Path, rows: list[list], sheet: str = "Sheet1") -> None:
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = sheet
+    for r in rows:
+        ws.append(r)
+    wb.save(path)
+
+
+HEAD = ["order_id", "customer_id", "amount_usd"]
+
+
+def test_a_new_workbook_whose_name_leads_to_another_files_data_set_is_refused_not_imported_over_it(tmp_path, catalog):
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    _book(a / "orders.xlsx", [HEAD, [101, 1, 1.0], [102, 1, 2.0], [103, 2, 3.0]])
+    catalog.import_workbook(a / "orders.xlsx")  # orders.orders, 3 rows
+    _book(b / "orders.xlsx", [HEAD, [201, 1, 9.0]])  # another workbook, chosen or dropped: it wants orders.orders too
+    assert catalog.file_replacements(b / "orders.xlsx") == []  # nothing to replace: it is refused, not asked
+    [r] = catalog.import_workbook(b / "orders.xlsx")
+    assert r.outcome == "error"
+    assert r.error == (
+        f"orders.xlsx (sheet Sheet1) is not imported: its data set would be orders.orders, which holds the rows of "
+        f"{a / 'orders.xlsx'}. Add its folder in Folders and choose another name for it there."
+    )
+    assert catalog.query_json("select count(*) from orders.orders")["rows"] == [[3]]  # the other file's rows stay
+    catalog.add_folder(b)  # the way out: in its folder it waits for a name
+    [s] = [s for s in catalog.sources() if s["path"] == str(b / "orders.xlsx")]
+    assert s["status"] == "clash"
+    catalog.set_table(s["id"], "orders.orders_b")
+    assert catalog.import_source(s["id"]).outcome == "created"
+    assert catalog.query_json("select count(*) from orders.orders")["rows"] == [[3]]
+
+
+def test_a_new_workbook_beside_a_csv_of_the_same_name_gets_its_own_data_set(tmp_path, catalog):
+    root, _ = shop(tmp_path, catalog)
+    catalog.import_folder(root)
+    _book(root / "orders.xlsx", [HEAD, [201, 1, 9.0]], sheet="orders")
+    assert catalog.file_replacements(root / "orders.xlsx") == []
+    assert [(r.table, r.outcome) for r in catalog.import_workbook(root / "orders.xlsx")] == [
+        ("orders.orders", "created")
+    ]
+    assert catalog.query_json("select count(*) from shop.orders")["rows"] == [[3]]
+
+
+def test_the_next_month_of_a_workbook_export_asks_before_it_joins(tmp_path, catalog):
+    root = tmp_path / "shop"
+    root.mkdir()
+    _book(root / "orders_2026-09.xlsx", [HEAD, [101, 1, 1.0], [102, 1, 2.0], [103, 2, 3.0]])
+    catalog.add_folder(root)
+    catalog.import_folder(root)
+    _book(root / "orders_2026-10.xlsx", [HEAD, [103, 2, 3.0], [104, 2, 4.0]])
+    assert catalog.file_replacements(root / "orders_2026-10.xlsx") == []
+    results = catalog.import_workbook(root / "orders_2026-10.xlsx")
+    assert [r.outcome for r in results] == ["created", "waiting"]  # its own data set, and a question: join them?
+    assert results[1].question["text"].endswith("Put them together in one data set (orders.orders)?")
+    assert catalog.query_json("select count(*) from orders_2026_09.orders_2026_09")["rows"] == [[3]]

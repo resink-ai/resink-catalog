@@ -105,6 +105,10 @@
 
 ### Fixed
 
+- **A workbook chosen or dropped never goes into another file's data set.** A new workbook whose sheet would take
+  the name of a data set another file imported (`orders.xlsx` in a second folder) replaced that data set's rows
+  without a word. It is not imported now: the result says which file holds that data set, and in its folder in
+  Folders it waits for another name, as files that want the same name always did.
 - **A file put back after a failed import is "Already up to date".** When a file that could not be imported (or had
   gone away) is back to the content its data set holds, importing it again makes no new version and its error is
   over.
