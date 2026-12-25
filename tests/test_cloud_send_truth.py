@@ -3,13 +3,16 @@ asked for and no clear answer came. Not sent, with the reason, before the commit
 Check again settles a commit that never arrived. Cancel ends a wait between retries before the commit, never after.
 No Python exception name or local path is shown."""
 
+import gc
 import re
 import time
+from pathlib import Path
 
 import httpx2
+import pytest
 import test_cloud_send
 from fake_cloud import problem
-from push_helpers import Sleeps
+from push_helpers import Sleeps, rows
 from test_cloud_send import T, done, no_table_byte, send, wait
 
 from resink_catalog.cloud import push as push_mod
@@ -206,3 +209,53 @@ def test_cancel_does_not_end_the_wait_after_the_commit_was_asked_for(web, cloud,
     send(web)
     (item,) = done(web)["items"]
     assert sleeps and item["state"] == "sent" and item["too_late"] is True
+
+
+def open_files(path):
+    """The descriptors this process has open on `path` (Linux: /proc/self/fd)."""
+    import os
+
+    fds = Path("/proc/self/fd")
+    out = []
+    for fd in fds.iterdir():
+        try:
+            if os.readlink(fd) == str(path):
+                out.append(fd.name)
+        except OSError:
+            pass
+    return out
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="needs /proc to list open files")
+def test_a_review_a_finished_send_and_check_again_keep_no_catalog_open(web, cloud, monkeypatch, home):
+    """Windows cannot move catalog.db while anything has it open: a restore closes the app's catalog, and nothing the
+    cloud screens keep (reviews for an hour, the last send with its plans) may hold it open after that."""
+    send(web)
+    assert done(web)["items"][0]["state"] == "sent"
+    down = lost_after(cloud, monkeypatch, reach=True)
+    web.cat.write_table(T, rows(5, 1000), mode="append")
+    send(web)
+    assert done(web)["items"][0]["state"] == "unknown"
+    down[0] = False
+    assert web.post("/api/v1/cloud/send/check").json()["items"][0]["state"] == "sent"
+    assert web.post("/api/v1/cloud/review", json={"tables": [T, "shop.items"]}).json()["review_id"]
+    web.cat.close()  # the test's own catalog
+    web.app.state.restore._close_handles()  # what a restore does first
+    gc.collect()  # what the restore does before the swap
+    assert open_files(home / "catalog.db") == []
+
+
+def test_a_restore_after_a_review_works_and_that_review_is_not_sent(web, cloud, tmp_path):
+    rev = web.post("/api/v1/cloud/review", json={"tables": [T]}).json()
+    dest = tmp_path / "backups"
+    dest.mkdir()
+    folder = web.post("/api/v1/backup", json={"path": str(dest)}).json()["folder"]
+    web.cat.close()
+    r = web.post("/api/v1/restore", json={"path": folder})
+    assert r.status_code == 200, r.text
+    r = web.post("/api/v1/cloud/send", json={"review_id": rev["review_id"]})  # made before the restore
+    assert r.status_code == 400 and "Review again" in r.text
+    assert cloud.calls("POST", r"/pushes$") == []
+    again = web.post("/api/v1/cloud/review", json={"tables": [T]}).json()
+    assert web.post("/api/v1/cloud/send", json={"review_id": again["review_id"]}).status_code == 200
+    assert done(web)["items"][0]["state"] == "sent"

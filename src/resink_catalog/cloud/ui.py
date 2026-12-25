@@ -52,7 +52,7 @@ class CloudUi:
         self._stop: threading.Event | None = None
         self.jobs: dict[str, SendJob] = {}  # for the live restore: it waits while one runs
         self.job: SendJob | None = None
-        self.reviews: dict[str, tuple[float, object]] = {}
+        self.reviews: dict[str, tuple[float, object, object]] = {}  # id -> (made at, review, the catalog it read)
         self._reviews = 0
         self._lock = threading.Lock()
 
@@ -219,7 +219,8 @@ class CloudUi:
             device = Device.load(store=STORE, transport=CLOUD_TRANSPORT)
         except CloudError as e:
             raise CloudError(refused(e, where="app")) from None
-        pusher = Pusher(self.catalog(), device, transport=CLOUD_TRANSPORT, out=lambda s: None)
+        cat = self.catalog()
+        pusher = Pusher(cat, device, transport=CLOUD_TRANSPORT, out=lambda s: None)
         try:
             rev = review(pusher, tables, workspace=workspace, targets=targets, where="app")
         except CloudError as e:
@@ -227,18 +228,24 @@ class CloudUi:
             raise CloudError(refused(e, where="app")) from None
         pusher.close()
         with self._lock:
-            now = time.monotonic()
-            self.reviews = {k: v for k, v in self.reviews.items() if now - v[0] < REVIEW_SECONDS}
+            self._keep_current(cat)
             self._reviews += 1
             rid = f"r{self._reviews}"
-            self.reviews[rid] = (now, rev)
+            self.reviews[rid] = (time.monotonic(), rev, cat)
         return {"review_id": rid, **rev.as_dict()}
+
+    def _keep_current(self, cat) -> None:
+        """Reviews younger than an hour, made on the catalog open now. A restore replaces the catalog: a review
+        made before it pins versions and files of the data that was replaced, so it is dropped (review again)."""
+        now = time.monotonic()
+        self.reviews = {k: v for k, v in self.reviews.items() if now - v[0] < REVIEW_SECONDS and v[2] is cat}
 
     def send(self, review_id: str) -> dict:
         require_invitation()
         with self._lock:
             if self.job is not None and self.job.state == "running":
                 raise CloudError("Data sets are being sent now. Wait until that has finished.")
+            self._keep_current(self.catalog())
             entry = self.reviews.pop(review_id, None)
             if entry is None:
                 raise CloudError("This review is too old. Review again, then send.")
