@@ -543,3 +543,14 @@ def test_on_windows_a_move_waits_for_a_file_held_open_for_a_moment(tmp_path):
     threading.Thread(target=lambda: (time.sleep(0.5), f.close()), daemon=True).start()
     durable_rename(src, tmp_path / "warehouse")
     assert (tmp_path / "warehouse" / "x.avro").is_file()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows' Restart Manager")
+def test_on_windows_the_program_that_holds_a_file_is_named(tmp_path):
+    from resink_catalog.restore_journal import holders
+
+    f = tmp_path / "catalog.db"
+    f.write_bytes(b"x")
+    with open(f, "rb"):
+        assert os.getpid() in [pid for _name, pid in holders([f])]
+    assert holders([f]) == []

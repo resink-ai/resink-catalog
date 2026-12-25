@@ -34,7 +34,17 @@ from .catalog import Catalog
 from .home import SCHEMA_VERSION
 from .lock import OPEN_ELSEWHERE, CatalogInUse, CatalogLock
 from .relocate import Move, Moves, RelocateError, plan_move, recorded_forms, relocate, staged_counts, table_counts
-from .restore_journal import JOURNAL, cleanup, durable_rename, fsync_dir, fsync_tree, recover, rollback, write_journal
+from .restore_journal import (
+    JOURNAL,
+    cleanup,
+    durable_rename,
+    fsync_dir,
+    fsync_tree,
+    holders,
+    recover,
+    rollback,
+    write_journal,
+)
 
 BACKUP_FORMAT = 1
 MANIFEST = "manifest.json"
@@ -224,6 +234,16 @@ def verify_backup(src: Path | str) -> dict:
     return manifest
 
 
+def _held_by(path: Path) -> str:
+    """Who has `path` (or a file under it) open, as far as Windows says: this app itself, or the programs by name."""
+    files = [path] if path.is_file() else [p for p in path.rglob("*") if p.is_file()][:500]
+    found = holders(files)
+    if not found:
+        return "another program"
+    names = sorted({"this app itself" if pid == os.getpid() else name for name, pid in found})
+    return ", ".join(names)
+
+
 def _rename(a: Path, b: Path) -> None:
     """The one place the swap renames (durably: both parent directories are fsynced); tests make it fail part-way."""
     durable_rename(a, b)
@@ -366,8 +386,8 @@ def _swap_in(src: Path, home: Path, manifest: dict) -> dict:
                 _rename(Path(a), Path(b))
             except PermissionError as e:  # Windows: another program has a file in it open
                 raise BackupError(
-                    f"{Path(a).name} could not be moved into place because another program has a file in it open "
-                    f"({e.strerror or e}); the earlier state is back. Try again in a moment"
+                    f"{Path(a).name} could not be moved into place because {_held_by(Path(a))} has a file in it "
+                    f"open ({e.strerror or e}); the earlier state is back. Try again in a moment"
                 ) from e
         with closing(Catalog(home, lock=False)) as cat:  # we hold the exclusive lock ourselves
             missing = [str(f) for f in referenced_files(cat) if not f.is_file()]
