@@ -50,7 +50,7 @@ from pyiceberg.manifest import DataFileContent, FileFormat, ManifestContent
 from ..catalog import Catalog
 from ..schema_rules import last_refused, push_under_new_name
 from ..store import split_name
-from .http import GATEWAY_STATUSES, Api, CloudError, fail
+from .http import GATEWAY_STATUSES, Api, CloudError, fail, retry_after
 from .signin import Device
 
 PROTOCOL_VERSION = "0"
@@ -689,6 +689,9 @@ class Pusher:
                     r = self.api.request("POST", push_path(push_id, "commit"))
                     session = self._commit_answer(push_id, r, report)
             else:
+                if r.status_code == 503:  # the service's own refusal (maintenance, an outage): nothing was done,
+                    self.sleep(min(retry_after(r) or 1.0, 300.0))  # so it is asked again after the wait it gave
+                    r = self.api.request("POST", push_path(push_id, "commit"))
                 session = self._commit_answer(push_id, r, report)
         deadline = self.clock() + COMMIT_WAIT_SECONDS
         while session["state"] in ("open", "committing"):

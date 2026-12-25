@@ -265,3 +265,14 @@ def test_settings_reads_the_organisation_from_the_limits_call_and_says_nothing_w
     cloud.faults.append(("GET", r"/limits", problem(503, "unavailable", "Unavailable")))
     assert web.get("/api/v1/cloud/about").json() == {"organisation_name": None, "workspace_name": None}
     assert len(cloud.calls("GET", r"/limits")) == 3  # asked once each time, never retried
+
+
+def test_short_of_disk_space_in_the_app_is_not_sent_never_not_known(web, cloud):
+    before = local(web)
+    cloud.disk_full = True
+    send(web)
+    j = done(web)
+    (item,) = j["items"]
+    assert item["state"] == "not_sent" and j["summary"]["kind"] == "not_sent"
+    assert item["reason"].startswith("Not sent: the cloud is short of disk space right now")
+    assert cloud.patch_bytes == 0 and no_table_byte(cloud) and local(web) == before

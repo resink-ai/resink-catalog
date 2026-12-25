@@ -111,3 +111,25 @@ def test_a_page_that_is_not_the_service_is_could_not_be_reached_never_a_refusal(
             p.send(rev.items[0].plan)
         assert refused(e.value) == UNREACHABLE  # not "your role in this organisation may not send data"
     assert cloud.patch_bytes == 0
+
+
+def test_maintenance_at_the_commit_is_waited_out_and_the_data_set_is_saved(table, cloud, device, catalog):
+    """The service's own 503 (the nightly backup) means it did nothing: the commit is asked again after the wait."""
+    from fake_cloud import problem
+
+    from resink_catalog.cloud.push import Pusher
+
+    inner, refused_once = cloud.transport(), []
+
+    def handle(req):
+        if req.method == "POST" and req.url.path.endswith("/commit") and not refused_once:
+            refused_once.append(True)
+            return problem(503, "unavailable", "unavailable", "in maintenance", reason="maintenance", retry_after=60)
+        return inner.handle_request(req)
+
+    t = Sleeps()
+    p = Pusher(
+        catalog, device, transport=httpx2.MockTransport(handle), out=lambda s: None, sleep=t.append, clock=t.clock
+    )
+    rep = p.send(review(p, [T]).items[0].plan)
+    assert rep.snapshots == 1 and cloud.table("ws_main", ["shop"], "orders").live and 60 in t
