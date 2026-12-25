@@ -79,6 +79,7 @@ export function CloudSettings({ onChange }: { onChange?: (c: CloudStatus | null)
   return (
     <section className="card" aria-labelledby="cloud">
       <h3 id="cloud">Cloud preview</h3>
+      <p className="muted">{PREVIEW}</p>
       {cloud.signed_in ? (
         <>
           <p>
@@ -124,7 +125,6 @@ export function CloudSettings({ onChange }: { onChange?: (c: CloudStatus | null)
           )}
         </>
       )}
-      <p className="muted">{PREVIEW}</p>
       {error && <p role="alert" className="error">{error}</p>}
     </section>
   );
