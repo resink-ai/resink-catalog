@@ -4,7 +4,11 @@ import { Badge, ErrorNote, OutsideLink } from "./components";
 import { size, when } from "./cloudWords";
 
 const POLL_MS = 500;
-const RENAME = new Set(["table_exists", "name_taken", "history_diverged", "schema_conflict", "local_only"]);
+const RENAME = new Set(["table_exists", "name_taken", "history_diverged", "schema_conflict", "local_only", "bad_name"]);
+/** Before sending, these ask for another name: a question, not a failure (nothing was sent). */
+const ASK_NAME = new Set(["table_exists", "name_taken", "bad_name"]);
+/** A table name the cloud takes as it is (the engine checks the same). */
+const CLOUD_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
 /**
  * Send to cloud: choose data sets, check the review (nothing is sent before Send), follow the transfer (Cancel
@@ -109,6 +113,7 @@ export function SendPage({ search, go }: { search: string; go: (to: string) => v
           <p>
             <Badge tone="ok">{review.words.free}</Badge>
           </p>
+          <p className="muted">{review.words.preview}</p>
           <div className="row">
             <button onClick={() => go(chosen.length === 1 ? `/data/${chosen[0]}` : "/data")}>Cancel</button>
             <button className="primary" disabled={!review.can_send} onClick={() => void act(() => api.send(review.review_id))}>
@@ -122,37 +127,46 @@ export function SendPage({ search, go }: { search: string; go: (to: string) => v
 }
 
 function ItemRow({ item, rename }: { item: ReviewItem; rename: (to: string) => void }) {
-  const [to, setTo] = useState(item.target.includes(".") ? `${item.target}_2` : item.target);
+  const [to, setTo] = useState(item.suggest ?? `${item.cloud_name}_2`);
+  const valid = CLOUD_NAME.test(to.trim());
+  const ask = item.state === "refused" && !!item.code && ASK_NAME.has(item.code);
   return (
     <>
       <tr>
         <th scope="row">{item.table}</th>
         <td>{item.version_ms ? `version of ${when(item.version_ms)}` : ""}</td>
         <td className="num">{item.rows === null ? "" : item.rows.toLocaleString("en-GB")}</td>
-        <td className="num">{item.state === "send" ? size(item.size_bytes) : ""}</td>
+        <td className="num">{item.state === "send" || item.size_bytes > 0 ? size(item.size_bytes) : ""}</td>
         <td>
           <code>{item.cloud_name}</code>
         </td>
       </tr>
       {item.state !== "send" && (
-        <tr>
-          <td colSpan={5} className={item.state === "same" ? "muted" : "error"}>
-            {item.state === "same" ? "Already in the cloud: nothing to send." : item.reason}
-            {item.state === "refused" && item.code && RENAME.has(item.code) && (
-              <form
-                className="row"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  rename(to.trim());
-                }}
-              >
-                <label htmlFor={`to-${item.table}`}>Name in the cloud</label>
-                <input id={`to-${item.table}`} value={to} onChange={(e) => setTo(e.target.value)} />
-                <button type="submit" disabled={!to.trim()}>
-                  Send under this name
-                </button>
-              </form>
-            )}
+        <tr className="item-note">
+          <td colSpan={5}>
+            <div className={item.state === "same" ? "muted" : ask ? "warn-note" : "error"}>
+              {item.state === "same" ? "Already in the cloud: nothing to send." : item.reason}
+              {item.state === "refused" && item.code && RENAME.has(item.code) && (
+                <form
+                  className="row"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (valid) rename(to.trim());
+                  }}
+                >
+                  <label htmlFor={`to-${item.table}`}>Name in the cloud</label>
+                  <input
+                    id={`to-${item.table}`}
+                    value={to}
+                    aria-invalid={!valid}
+                    onChange={(e) => setTo(e.target.value)}
+                  />
+                  <button type="submit" disabled={!valid}>
+                    Use this name
+                  </button>
+                </form>
+              )}
+            </div>
           </td>
         </tr>
       )}
@@ -188,12 +202,23 @@ function Progress({ job, go, onCancel, onCheck }: { job: SendJob; go: (to: strin
         </section>
       ) : (
         <section aria-label="Result" className="card">
-          <p role="status">
-            <Badge tone={TONE[job.summary.kind]}>{job.summary.text}</Badge>
-          </p>
-          {job.items.map((i) => (
-            <Result key={i.table} item={i} />
-          ))}
+          {job.summary.kind === "cancelled" ? (
+            <>
+              <p role="status" className="plain-note">
+                {job.summary.text}
+              </p>
+              {n > 1 && <p className="muted">Data sets: {job.items.map((i) => i.table).join(", ")}.</p>}
+            </>
+          ) : (
+            <>
+              <p role="status">
+                <Badge tone={TONE[job.summary.kind]}>{job.summary.text}</Badge>
+              </p>
+              {job.items.map((i) => (
+                <Result key={i.table} item={i} />
+              ))}
+            </>
+          )}
           <div className="row">
             {job.items.some((i) => i.state === "unknown") && (
               <button className="primary" onClick={onCheck}>
@@ -213,7 +238,7 @@ function Result({ item }: { item: SendItem }) {
   return (
     <div className="result">
       <h3>{item.table}</h3>
-      <p className={item.state === "unknown" ? "warn-note" : item.state === "cancelled" ? "notice" : "error"}>{item.reason}</p>
+      <p className={item.state === "unknown" ? "warn-note" : item.state === "cancelled" ? "plain-note" : "error"}>{item.reason}</p>
     </div>
   );
 }
@@ -242,7 +267,7 @@ function ReceiptCard({ r, tooLate }: { r: Receipt; tooLate: boolean }) {
         </div>
         {r.cloud_committed_at && (
           <div>
-            <dt>Version in the cloud</dt>
+            <dt>Saved in the cloud</dt>
             <dd>{when(r.cloud_committed_at)}</dd>
           </div>
         )}

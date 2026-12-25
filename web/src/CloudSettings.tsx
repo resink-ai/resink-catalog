@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type CloudStatus } from "./api";
+import { api, type CloudAbout, type CloudStatus } from "./api";
 import { OutsideLink } from "./components";
 
 const POLL_MS = 700;
+export const PREVIEW = "This is a preview. It can be offline at times. Do not send confidential data.";
 
 /**
  * The cloud preview is by invitation. Without one, Settings shows only "I have an invitation", closed: the one place
@@ -25,6 +26,13 @@ export function CloudSettings({ onChange }: { onChange?: (c: CloudStatus | null)
   );
   const refresh = useCallback(() => api.cloud().then(show, () => show(null)), [show]);
   useEffect(() => void refresh(), [refresh]);
+
+  const [about, setAbout] = useState<CloudAbout | null>(null);
+  const signedIn = !!cloud?.signed_in;
+  useEffect(() => {
+    setAbout(null);
+    if (signedIn) api.cloudAbout().then((a) => alive.current && setAbout(a), () => undefined);
+  }, [signedIn]);
 
   const waiting = cloud?.login?.state === "waiting";
   useEffect(() => {
@@ -74,7 +82,9 @@ export function CloudSettings({ onChange }: { onChange?: (c: CloudStatus | null)
       {cloud.signed_in ? (
         <>
           <p>
-            Signed in. Organisation: {cloud.organisation_name ?? "not known"}. Workspace: {workspace?.name ?? "not known"}.
+            Signed in.
+            {about?.organisation_name && ` Organisation: ${about.organisation_name}.`}
+            {(about?.workspace_name ?? workspace?.name) && ` Workspace: ${about?.workspace_name ?? workspace?.name}.`}
           </p>
           <p className="muted">
             What you sent stays in the cloud until you delete it there. Deleting a data set here does not delete it in the cloud.
@@ -114,6 +124,7 @@ export function CloudSettings({ onChange }: { onChange?: (c: CloudStatus | null)
           )}
         </>
       )}
+      <p className="muted">{PREVIEW}</p>
       {error && <p role="alert" className="error">{error}</p>}
     </section>
   );

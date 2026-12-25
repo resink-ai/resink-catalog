@@ -50,20 +50,25 @@ test("an invited address that is not https is refused with the reason; an https 
   expect(within(card).getByRole("button", { name: "Remove invitation" })).toBeInTheDocument();
 });
 
+const about = { organisation_name: "North Tea", workspace_name: "Shop" };
+
 test("signed in: organisation, workspace, and that what was sent stays in the cloud", async () => {
-  routes({ ...base, "GET /api/v1/cloud": signedIn });
+  routes({ ...base, "GET /api/v1/cloud": signedIn, "GET /api/v1/cloud/about": about });
   render(<Settings theme="system" setTheme={() => {}} />);
   const card = (await screen.findByRole("heading", { name: "Cloud preview" })).closest("section")!;
-  expect(card).toHaveTextContent("Signed in. Organisation: North Tea. Workspace: Shop.");
+  await waitFor(() => expect(card).toHaveTextContent("Signed in. Organisation: North Tea. Workspace: Shop."));
+  expect(card).toHaveTextContent("This is a preview. It can be offline at times. Do not send confidential data.");
   expect(card).toHaveTextContent("What you sent stays in the cloud until you delete it there. Deleting a data set here does not delete it in the cloud.");
   expect(within(card).getByRole("button", { name: "Sign out" })).toBeInTheDocument();
   expect(within(card).queryByRole("button", { name: "Remove invitation" })).not.toBeInTheDocument();
 });
 
-test("an older service without the organisation's name says not known", async () => {
-  routes({ ...base, "GET /api/v1/cloud": { ...signedIn, organisation_name: undefined } });
+test("when the organisation's name cannot be read, the word is left out, never 'not known'", async () => {
+  routes({ ...base, "GET /api/v1/cloud": signedIn, "GET /api/v1/cloud/about": { organisation_name: null, workspace_name: null } });
   render(<Settings theme="system" setTheme={() => {}} />);
-  expect(await screen.findByText("Signed in. Organisation: not known. Workspace: Shop.")).toBeInTheDocument();
+  const card = (await screen.findByRole("heading", { name: "Cloud preview" })).closest("section")!;
+  await waitFor(() => expect(card).toHaveTextContent("Signed in. Workspace: Shop."));
+  expect(card).not.toHaveTextContent(/Organisation|not known/);
 });
 
 test("a sign-in that did not finish says so", async () => {

@@ -8,6 +8,7 @@ the cloud has for another data set, a limit it would cross) is said here, and Se
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 
 from ..store import split_name
@@ -20,7 +21,9 @@ from .words import (
     NOTHING_FIRST,
     PREVIEW,
     SAME,
+    bad_name,
     blocked,
+    choose_name,
     limits_line,
     part_saved,
     refused,
@@ -31,6 +34,10 @@ from .words import (
 )
 
 log = logging.getLogger(__name__)
+
+NAME_CODES = frozenset({"name_taken", "table_exists"})  # the data set needs another name before anything is sent
+PART = r"[A-Za-z_][A-Za-z0-9_]{0,127}"
+VALID_NAME = re.compile(rf"(?:{PART}\.)?{PART}")
 
 
 @dataclass
@@ -47,6 +54,7 @@ class Item:
     code: str | None = None
     cloud: dict | None = None  # the cloud's version: committed_at, rows, bytes
     not_complete: dict | None = None  # a file's rows are missing from this data set (the same line as Queries)
+    suggest: str | None = None  # a free name in the cloud, when this one needs another name
     plan: Plan | None = field(default=None, repr=False)
 
     def as_dict(self) -> dict:
@@ -63,6 +71,7 @@ class Item:
             "code": self.code,
             "cloud": self.cloud,
             "not_complete": self.not_complete,
+            "suggest": self.suggest,
         }
 
 
@@ -93,8 +102,13 @@ class Review:
         return [i.not_complete["sentence"] for i in self.to_send if i.not_complete]
 
     @property
+    def needs_name(self) -> bool:
+        return any(i.state == "refused" and i.code in NAME_CODES for i in self.items)
+
+    @property
     def can_send(self) -> bool:
-        return bool(self.to_send) and not self.blocked
+        """Off while a data set needs another name: every chosen data set has a free name before anything is sent."""
+        return bool(self.to_send) and not self.blocked and not self.needs_name
 
     def destination(self) -> str:
         return (
@@ -179,24 +193,26 @@ def review(
     for name in tables:
         target = targets.get(name)
         try:
+            local = ".".join(split_name(name))
+        except ValueError:
+            local = name
+        if target is not None and not VALID_NAME.fullmatch(target):
+            out.items.append(Item(local, target, target, state="refused", code="bad_name", reason=bad_name(target)))
+            continue
+        try:
             plan = pusher.plan(name, workspace=ws, target=target)
         except CloudError as e:
             try:
                 tns, tname = split_name(target or name)
-                local = ".".join(split_name(name))
             except ValueError:
-                tns, tname, local = "", name, name
+                tns, tname = "", name
             cloud = cloud_table_name(tns, tname) if tns else name
-            out.items.append(
-                Item(
-                    local,
-                    target or local,
-                    cloud,
-                    state="refused",
-                    code=e.code,
-                    reason=refused(e, where=where, workspace=out.workspace_name or ws, cloud=cloud, local=local),
-                )
-            )
+            item = Item(local, target or local, cloud, state="refused", code=e.code)
+            if e.code in NAME_CODES:
+                item.reason = choose_name(e, cloud=cloud, local=local, where=where)
+            else:
+                item.reason = refused(e, where=where, workspace=out.workspace_name or ws, cloud=cloud, local=local)
+            out.items.append(item)
             continue
         r, st = plan.report, plan.state
         item = Item(r.table, r.target, r.cloud_name, r.version_id, r.version_ms, r.rows, r.bytes_total, plan=plan)
@@ -215,10 +231,12 @@ def review(
                 note_push_state(pusher.cat, r.table, ws, r.target, plan.cloud_last, r.cloud_table_id, at=at)
         if plan.delta is None:
             item.state = "same"
-        elif r.cloud_name in taken:  # main.x and default.x both become x: the second is refused, before sending
+        elif r.cloud_name in taken:  # main.x and default.x both become x: the second needs a name, before sending
             item.state, item.code = "refused", "name_taken"
             taken_by = {"title": "Name taken", "code": "name_taken", "first": taken[r.cloud_name]}
-            item.reason = refused(CloudError("name taken", taken_by), where=where, cloud=r.cloud_name, local=r.table)
+            item.reason = choose_name(
+                CloudError("name taken", taken_by), cloud=r.cloud_name, local=r.table, where=where
+            )
         else:
             taken[r.cloud_name] = r.table
         out.items.append(item)
@@ -228,7 +246,21 @@ def review(
                 i.not_complete = pusher.cat.not_complete([i.table])
             except Exception:  # a review never fails on this line: it is information
                 i.not_complete = None
+    used = {i.cloud_name for i in out.items}
+    for i in out.items:
+        if i.state == "refused" and i.code in NAME_CODES:
+            i.suggest = free_name(i.cloud_name, used)
+            used.add(i.suggest)
     return out
+
+
+def free_name(cloud_name: str, used: set[str]) -> str:
+    """x -> x_2 (or x_3 if this review already uses x_2): a name the cloud accepts as a table name."""
+    base = re.sub(r"[^A-Za-z0-9_]", "_", cloud_name) or "table"
+    n = 2
+    while f"{base}_{n}" in used:
+        n += 1
+    return f"{base}_{n}"
 
 
 UNKNOWN = "We do not know yet whether the cloud saved {table}. Check again before you send."
@@ -302,7 +334,7 @@ def receipt_lines(rc: dict) -> list[str]:
         where += f", organisation {rc['organisation_name']}"
     version = f"Version here: {when(rc['version_ms'])}."
     if rc["cloud_committed_at"]:
-        version += f" Version in the cloud: {when(iso=rc['cloud_committed_at'])}."
+        version += f" Saved in the cloud: {when(iso=rc['cloud_committed_at'])}."
     facts = [f"Rows: {rc['rows']:,}." if rc["rows"] is not None else ""]
     if rc["size_bytes"] is not None:
         facts.append(f"Size: {size(rc['size_bytes'])}.")

@@ -248,6 +248,30 @@ class CloudUi:
         threading.Thread(target=job.run, args=(self.catalog(), device), daemon=True, name="ui-send").start()
         return job.view()
 
+    def about(self) -> dict:
+        """For Settings: the organisation and workspace by name, from the limits call, asked once without retries.
+        A name the cloud does not give, or a cloud that does not answer, is None: Settings then leaves it out."""
+        require_invitation()
+        out: dict = {"organisation_name": None, "workspace_name": None}
+        try:
+            device = Device.load(store=STORE, transport=CLOUD_TRANSPORT)
+        except CloudError:
+            return out
+        pusher = Pusher(self.catalog(), device, transport=CLOUD_TRANSPORT, out=lambda s: None)
+        try:
+            ws = device.default_workspace()
+            r = pusher.api.request("GET", "/push/v0/limits", params={"workspace_id": ws}, once=True)
+            body = r.json() if r.status_code == 200 else {}
+        except (CloudError, ValueError):
+            body = {}
+        finally:
+            pusher.close()
+        if isinstance(body, dict):
+            for k in out:
+                v = body.get(k)
+                out[k] = v if isinstance(v, str) and v else None
+        return out
+
     def sending(self) -> dict:
         require_invitation()
         return {"job": self.job.view() if self.job else None}

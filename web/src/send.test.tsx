@@ -10,9 +10,10 @@ const words = {
   first: "Check what will be sent. Nothing is sent before you press Send.",
   copy: "A copy goes to the cloud. Later changes are not sent unless you send again.",
   destination: "To: organisation North Tea, workspace Shop.",
-  limits: "Uses 12 MB. 5 GB storage, 1.2 GB used. 1 GB a day, nothing used today.",
+  limits: "This uses 12 MB. Storage: 1.2 of 5 GB used. Sent today: 0 of 1 GB.",
   blocked: [] as string[],
   free: "Free during the preview.",
+  preview: "This is a preview. It can be offline at times. Do not send confidential data.",
 };
 const item = (table: string, over = {}) => ({ table, target: table, cloud_name: table.replace(".", "__"), version_id: "5", version_ms: at, rows: 2500, size_bytes: 12_000_000, state: "send", reason: null, code: null, ...over });
 const review = (items = [item("shop.orders")], over = {}) => ({ review_id: "r1", workspace_name: "Shop", organisation_name: "North Tea", items, uses_bytes: 12_000_000, words, can_send: true, ...over });
@@ -46,23 +47,53 @@ test("what the review knows will be refused is shown there and Send is off", asy
   expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
 });
 
-test("a name the cloud has for another data set: Send under another name reviews again with it", async () => {
-  const taken = "Not sent: main.x already has the name x in the cloud. It was not overwritten. Send this one under another name.";
+test("a name another data set uses: a question with a free name, and Send stays off until every name is free", async () => {
+  const taken = "main.x already uses the name x in the cloud. Choose another name for default.x.";
   let n = 0;
   const f = routes({
     "GET /api/v1/tables": tables,
     "GET /api/v1/cloud/send": { job: null },
-    "POST /api/v1/cloud/review": () => (n++ === 0 ? review([item("default.x", { cloud_name: "x", state: "refused", reason: taken, code: "name_taken" })], { can_send: false }) : review([item("default.x", { cloud_name: "x2", target: "default.x2" })])),
+    "POST /api/v1/cloud/review": () =>
+      n++ === 0
+        ? review([item("main.x", { cloud_name: "x", size_bytes: 2300 }), item("default.x", { cloud_name: "x", size_bytes: 2300, state: "refused", reason: taken, code: "name_taken", suggest: "x_2" })], { can_send: false })
+        : review([item("main.x", { cloud_name: "x" }), item("default.x", { cloud_name: "x_2", target: "x_2" })]),
   });
-  render(<SendPage search="?tables=default.x" go={vi.fn()} />);
-  expect(await screen.findByText(taken)).toBeInTheDocument();
+  render(<SendPage search="?tables=main.x,default.x" go={vi.fn()} />);
+  const note = await screen.findByText(taken);
+  expect(note).toHaveClass("warn-note");
+  expect(note).not.toHaveTextContent("Not sent");
+  expect(screen.getAllByRole("row", { name: /^default\.x/ })[0]).toHaveTextContent("2.3 KB"); // its size too
+  expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
   const field = screen.getByLabelText("Name in the cloud");
+  expect(field).toHaveValue("x_2"); // a valid name in the cloud, not default.x_2
   await userEvent.clear(field);
-  await userEvent.type(field, "default.x2");
-  await userEvent.click(screen.getByRole("button", { name: "Send under this name" }));
+  await userEvent.type(field, "x-2");
+  expect(screen.getByRole("button", { name: "Use this name" })).toBeDisabled();
+  await userEvent.clear(field);
+  await userEvent.type(field, "x_2");
+  await userEvent.click(screen.getByRole("button", { name: "Use this name" }));
   await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
   const last = f.mock.calls.filter((c) => String(c[0]).endsWith("/cloud/review")).pop();
-  expect(body(last?.[1])).toEqual({ tables: ["default.x"], targets: { "default.x": "default.x2" } });
+  expect(body(last?.[1])).toEqual({ tables: ["main.x", "default.x"], targets: { "default.x": "x_2" } });
+});
+
+test("the review ends with the preview sentence", async () => {
+  routes({ "GET /api/v1/tables": tables, "GET /api/v1/cloud/send": { job: null }, "POST /api/v1/cloud/review": review() });
+  render(<SendPage search="?tables=shop.orders" go={vi.fn()} />);
+  expect(await screen.findByText(words.preview)).toBeInTheDocument();
+  expect(screen.getByText(words.limits)).toBeInTheDocument();
+});
+
+test("cancelled is said once, in the neutral style, not as success", async () => {
+  const cancelled = "Not sent. Nothing changed in the cloud.";
+  const done = job([{ table: "shop.orders", state: "cancelled", reason: cancelled, too_late: false, sent_bytes: 100, total_bytes: 1000, receipt: null }], { kind: "cancelled", text: cancelled });
+  routes({ "GET /api/v1/tables": tables, "GET /api/v1/cloud/send": { job: null }, "POST /api/v1/cloud/review": review(), "POST /api/v1/cloud/send": done });
+  render(<SendPage search="?tables=shop.orders" go={vi.fn()} />);
+  await userEvent.click(await screen.findByRole("button", { name: "Send" }));
+  const said = await screen.findAllByText(cancelled);
+  expect(said).toHaveLength(1);
+  expect(said[0]).toHaveClass("plain-note");
+  expect(document.querySelector(".notice, .badge.ok")).toBeNull();
 });
 
 test("while sending: progress with the bytes, and Cancel", async () => {
@@ -113,7 +144,7 @@ test("partly sent is a warning, never success, and lists every data set with its
   expect(rc).toHaveTextContent("Sent shop.orders to workspace Shop, organisation North Tea.");
   expect(rc).toHaveTextContent("Name in the cloudshop__orders");
   expect(rc).toHaveTextContent("Version here24 Dec 2026, 10:04");
-  expect(rc).toHaveTextContent(/Version in the cloud25 Dec 2026, \d\d:05/);
+  expect(rc).toHaveTextContent(/Saved in the cloud25 Dec 2026, \d\d:05/);
   expect(rc).toHaveTextContent("Rows: 2,500. Size: 12 MB.");
   expect(within(rc).getByLabelText("Query")).toHaveTextContent("SELECT * FROM shop__orders LIMIT 100");
   await userEvent.click(within(rc).getByRole("button", { name: "Copy" }));
@@ -130,7 +161,7 @@ test("a receipt leaves out what the service does not give", async () => {
   await userEvent.click(await screen.findByRole("button", { name: "Send" }));
   const rc = await screen.findByLabelText("Receipt for shop.orders");
   expect(rc).toHaveTextContent("Sent shop.orders to workspace Shop.");
-  expect(rc).not.toHaveTextContent(/Version in the cloud|Size|query page|not known|organisation/i);
+  expect(rc).not.toHaveTextContent(/Saved in the cloud|Size|query page|not known|organisation/i);
 });
 
 test("not known yet: Check again asks the service and then says Sent", async () => {

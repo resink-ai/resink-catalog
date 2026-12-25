@@ -185,6 +185,23 @@ def part_saved(why: str, local: str) -> str:
     return f"{why} The cloud saved part of {local}; send again to send the rest."
 
 
+def choose_name(e: CloudError, *, cloud: str, local: str, where: str = "app") -> str:
+    """Before sending: the name is taken. A question, not a failure, since nothing was sent."""
+    p = e.problem or {}
+    cloud = p.get("cloud_table") or cloud
+    how = f"Choose another name for {local}." if where == "app" else f"Choose another name for {local} with --to NAME."
+    if e.code == "name_taken":
+        return f"{p.get('first') or 'Another data set'} already uses the name {cloud} in the cloud. {how}"
+    return f"The cloud already has a different data set named {cloud}. {how}"
+
+
+def bad_name(name: str) -> str:
+    return (
+        f"{name} cannot be a name in the cloud. Use letters, digits and _, starting with a letter or _, "
+        "at most 128 characters."
+    )
+
+
 def refused(e: CloudError, *, where: str = "app", workspace: str = "", cloud: str = "", local: str = "") -> str:
     """The reason a data set was not sent, and what to do, in one or two sentences, without "Not sent" doubled."""
     p, code = e.problem or {}, e.code

@@ -142,10 +142,21 @@ def test_main_x_and_default_x_in_one_review_the_second_is_refused_there(cloud, d
     rev = review(make_pusher(catalog, device, cloud), ["main.x", "default.x"], where="app")
     a, b = rev.items
     assert a.state == "send" and b.state == "refused"
-    assert b.reason == (
-        "Not sent: main.x already has the name x in the cloud. It was not overwritten. Send this one under another name."
-    )
-    assert rev.can_send and nothing_sent(cloud)
+    assert b.reason == "main.x already uses the name x in the cloud. Choose another name for default.x."
+    assert b.suggest == "x_2" and b.size_bytes > 0  # a name the cloud takes as it is, and the size is known
+    assert not rev.can_send and nothing_sent(cloud)  # Send is off until every data set has a free name
+    rev = review(make_pusher(catalog, device, cloud), ["main.x", "default.x"], targets={"default.x": "x_2"})
+    a, b = rev.items
+    assert b.state == "send" and b.cloud_name == "x_2" and rev.can_send and nothing_sent(cloud)
+
+
+@pytest.mark.parametrize("name", ["x-2", "x 2", "2x", "a.b.c", ""])
+def test_a_name_the_cloud_does_not_take_is_said_before_sending(cloud, device, catalog, name):
+    catalog.write_table("main.x", rows(20))
+    rev = review(make_pusher(catalog, device, cloud), ["main.x"], targets={"main.x": name})
+    (item,) = rev.items
+    assert item.state == "refused" and item.code == "bad_name" and "cannot be a name in the cloud" in item.reason
+    assert not rev.can_send and nothing_sent(cloud)
 
 
 def test_without_a_terminal_and_without_yes_nothing_is_sent_and_it_ends_with_an_error(cloud, catalog, cli, capsys):
@@ -161,7 +172,7 @@ def test_sent_with_a_receipt(cloud, catalog, cli, capsys):
     out = capsys.readouterr().out
     assert "Sent shop.orders to workspace Main, organisation North Tea." in out
     assert "  Name in the cloud: shop__orders" in out
-    assert re.search(r"  Version here: .+\. Version in the cloud: 25 Dec 2026, \d\d:\d\d\.", out)
+    assert re.search(r"  Version here: .+\. Saved in the cloud: 25 Dec 2026, \d\d:\d\d\.", out)
     assert re.search(r"  Rows: 30\. Size: [\d.]+ KB\.", out)
     assert "  Query: SELECT * FROM shop__orders LIMIT 100" in out
     assert "  Query page: https://cloud.test/query" in out

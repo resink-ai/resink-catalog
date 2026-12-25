@@ -344,6 +344,11 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
         except (NoSuchTableError, NoSuchNamespaceError):
             raise HTTPException(404, f"no such table: {name}") from None
 
+    @app.get("/api/v1/cloud/about")
+    def cloud_about() -> dict:
+        """The organisation and workspace by name, for Settings; None where the cloud does not say."""
+        return cloud.about()
+
     @app.post("/api/v1/cloud/review")
     def cloud_review(body: ReviewBody) -> dict:
         """What Send would send, and the use of the limits. Nothing is sent."""

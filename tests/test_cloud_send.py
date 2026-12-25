@@ -76,7 +76,8 @@ def test_the_review_shows_everything_before_send_and_sends_nothing(web, cloud):
     assert w["first"] == "Check what will be sent. Nothing is sent before you press Send."
     assert w["copy"] == "A copy goes to the cloud. Later changes are not sent unless you send again."
     assert w["destination"] == "To: organisation North Tea, workspace Main."
-    assert re.fullmatch(r"Uses [\d.]+ KB\. 5 GB storage, nothing used\. 1 GB a day, nothing used today\.", w["limits"])
+    assert re.fullmatch(r"This uses [\d.]+ KB\. Storage: 0 of 5 GB used\. Sent today: 0 of 1 GB\.", w["limits"])
+    assert w["preview"] == "This is a preview. It can be offline at times. Do not send confidential data."
     assert w["free"] == "Free during the preview." and w["blocked"] == [] and rev["can_send"]
     assert cloud.calls("POST", r"/pushes$") == [] and cloud.patch_bytes == 0
 
@@ -192,9 +193,9 @@ def test_a_conflict_in_the_cloud_is_shown_in_the_review_and_never_overwritten(we
     rev = web.post("/api/v1/cloud/review", json={"tables": [T]}).json()
     (item,) = rev["items"]
     assert item["state"] == "refused" and item["reason"] == (
-        "Not sent: the cloud already has a different data set named shop__orders. It was not overwritten. "
-        "Send this one under another name."
+        "The cloud already has a different data set named shop__orders. Choose another name for shop.orders."
     )
+    assert item["suggest"] == "shop__orders_2"
     assert not rev["can_send"]
     assert web.post("/api/v1/cloud/send", json={"review_id": rev["review_id"]}).status_code == 400
     renamed = web.post("/api/v1/cloud/review", json={"tables": [T], "targets": {T: "shop.orders2"}}).json()
@@ -254,3 +255,13 @@ def test_the_data_set_page_says_where_its_copy_stands(web, cloud):
     web.cat.write_table(T, rows(5, 1000), mode="append")
     (t,) = web.get(f"/api/v1/tables/{T}/push").json()["targets"]
     assert t["earlier"] and not t["up_to_date"]
+
+
+def test_settings_reads_the_organisation_from_the_limits_call_and_says_nothing_when_it_cannot(web, cloud):
+    assert web.get("/api/v1/cloud/about").json() == {"organisation_name": "North Tea", "workspace_name": "Main"}
+    cloud.limits_path = False  # an older service
+    assert web.get("/api/v1/cloud/about").json() == {"organisation_name": None, "workspace_name": None}
+    cloud.limits_path = True
+    cloud.faults.append(("GET", r"/limits", problem(503, "unavailable", "Unavailable")))
+    assert web.get("/api/v1/cloud/about").json() == {"organisation_name": None, "workspace_name": None}
+    assert len(cloud.calls("GET", r"/limits")) == 3  # asked once each time, never retried

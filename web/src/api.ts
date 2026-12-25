@@ -107,7 +107,11 @@ export type ReviewItem = {
   state: "send" | "same" | "refused";
   reason: string | null;
   code: string | null;
+  /** A free name in the cloud, when this data set needs another one. */
+  suggest?: string | null;
 };
+/** The organisation and workspace by name, for Settings; null where the cloud does not say. */
+export type CloudAbout = { organisation_name: string | null; workspace_name: string | null };
 /** What Send would send, worked out by the engine; `words` are its sentences, the same as the command line's. */
 export type Review = {
   review_id: string;
@@ -115,7 +119,7 @@ export type Review = {
   organisation_name: string | null;
   items: ReviewItem[];
   uses_bytes: number;
-  words: { first: string; copy: string; destination: string; limits: string; blocked: string[]; free: string };
+  words: { first: string; copy: string; destination: string; limits: string; blocked: string[]; free: string; preview: string };
   can_send: boolean;
 };
 export type Receipt = {
@@ -339,6 +343,7 @@ export const api = {
   invite: (url: string) => call<CloudStatus>("POST", "/api/v1/cloud/invitation", { url }),
   uninvite: () => call<CloudStatus>("DELETE", "/api/v1/cloud/invitation"),
   cloudLogin: (workspace?: string) => call<CloudStatus["login"]>("POST", "/api/v1/cloud/login", workspace ? { workspace } : undefined),
+  cloudAbout: () => call<CloudAbout>("GET", "/api/v1/cloud/about"),
   cloudLogout: (local = false) => call<{ signed_out: boolean }>("POST", "/api/v1/cloud/logout", { local }),
   pushState: (name: string) => call<PushState>("GET", `/api/v1/tables/${enc(name)}/push`),
   review: (tables: string[], targets: Record<string, string> = {}) => call<Review>("POST", "/api/v1/cloud/review", { tables, targets }),
