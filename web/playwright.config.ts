@@ -7,6 +7,8 @@ const PORT = 8791;
 const DIR = "/tmp/resink-e2e";
 export const WELCOME_PORT = 8792;
 export const WELCOME_DIR = "/tmp/resink-e2e-welcome";
+export const SAMPLE_PORT = 8793;
+export const SAMPLE_DIR = "/tmp/resink-e2e-sample";
 
 export default defineConfig({
   testDir: "e2e",
@@ -32,6 +34,16 @@ export default defineConfig({
         `uv run resink-catalog serve --port ${WELCOME_PORT} --no-browser --home ${WELCOME_DIR}/home`,
       cwd: "..",
       url: `http://127.0.0.1:${WELCOME_PORT}/healthz`,
+      reuseExistingServer: false,
+      timeout: 60_000,
+    },
+    {
+      // another empty catalog, for the sample that comes with the app (e2e/sample.spec.ts)
+      command:
+        `rm -rf ${SAMPLE_DIR} && mkdir -p ${SAMPLE_DIR}/home && echo e2e-token > ${SAMPLE_DIR}/home/token && ` +
+        `uv run resink-catalog serve --port ${SAMPLE_PORT} --no-browser --home ${SAMPLE_DIR}/home`,
+      cwd: "..",
+      url: `http://127.0.0.1:${SAMPLE_PORT}/healthz`,
       reuseExistingServer: false,
       timeout: 60_000,
     },

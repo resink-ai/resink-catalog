@@ -62,6 +62,16 @@
   such columns with `only_on_first_line_of`. Nothing is filled in or changed. A column is named only when the file
   proves it: empty on every following line, and filled often enough on first lines that this is no accident.
 - The MCP server's instructions say where to find a table's files, a column's unit and earlier versions.
+- **Try with sample orders.** The first screen has a second choice: two small files that come with the app (2
+  customers, 3 orders) go into a data set folder of their own, `sample_orders` ("Sample orders"; another name when
+  the person has a `sample_orders`). A card on Home has three steps: see the total, load the next export (the same
+  3 orders and 1 new one, which replaces them), and look at the earlier version; every number on it comes from a
+  query that ran, shown with its SQL and "Open in Queries". "Remove the sample" removes what the sample made, and
+  only that. A person who has data finds the link in Folders. It works offline. Its tables say in `about` (table
+  list and table info, also for AI tools) that they are sample data. `GET`, `POST` and `DELETE /api/v1/sample`,
+  `POST /api/v1/sample/next`.
+- **The first screen says where the data is kept**: "Your data sets are kept in <folder> on this computer. Nothing
+  is uploaded.", and, when Claude is connected, "What Claude reads goes to Anthropic."
 
 - **Excel workbooks are imported, one table per sheet.** add-folder makes a namespace per `.xlsx` or `.xlsm`
   workbook and a table per sheet (or per Excel Table on a sheet with several), with the CSV checks and what only a

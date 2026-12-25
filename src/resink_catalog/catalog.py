@@ -51,6 +51,9 @@ from .readers import (
     type_name,
 )
 from .restore_journal import recover as recover_interrupted_restore
+from .sample import ABOUT as SAMPLE_ABOUT
+from .sample import folder_of
+from .sample import tables as sample_tables
 from .schema_rules import push_under_new_name
 from .sqlite_reader import list_objects, read_table
 from .store import DEFAULT_NAMESPACE, open_iceberg, slug, split_name
@@ -226,6 +229,7 @@ class Catalog:
     def list_tables(self) -> list[dict]:
         stale = self.superseded()
         unit_notes = self._unit_notes()
+        made_by_sample = sample_tables(self.home)  # they say so in `about`, also to an AI tool
         tags: dict[str, list[dict]] = defaultdict(list)
         for t in self.list_tags():
             tags[t["table"]].append({"id": t["id"], "tag": t["tag"], "source": t["source"]})
@@ -241,6 +245,7 @@ class Catalog:
                         # what the import found a column's amounts are in: {"Total": "$"} (the numbers are plain)
                         "units": self._column_units(t, unit_notes.get(".".join(ident).lower(), [])),
                         "snapshots": len(versions(t)),
+                        **({"about": SAMPLE_ABOUT} if ".".join(ident) in made_by_sample else {}),
                         "current_snapshot_id": snap.snapshot_id if snap else None,
                         "rows": int(snap.summary["total-records"]) if snap and snap.summary else 0,
                         "tags": tags.get(".".join(ident), []),
@@ -606,6 +611,7 @@ class Catalog:
             ],
             # one per write: the step inside a replacement is not listed; each with the file(s) it came from
             "snapshots": versions(t, _version_files),
+            **({"about": SAMPLE_ABOUT} if f"{ns}.{tbl}" in sample_tables(self.home) else {}),
             "location": t.location(),
             "details": self.details(f"{ns}.{tbl}"),
         }
@@ -875,7 +881,9 @@ class Catalog:
         root = Path(folder).expanduser().resolve()
         if not root.is_dir():
             raise ImportErrorForUser(f"not a folder: {root}")
-        units, ignored = _discover(root, self.home.resolve())
+        # the app's data folder is never read as data, except the sample's own files (sample.py)
+        inside = folder_of(self.home).resolve()
+        units, ignored = _discover(root, None if inside in root.parents else self.home.resolve())
         mine = {(str(u.path), u.member) for u in units}
         with closing(self._conn()) as conn:  # tables other files already import into: a new file may not take them
             taken = {

@@ -420,3 +420,14 @@ tbody.book th[scope="rowgroup"] { text-align: left; font-weight: 600; background
 tbody.book .part { display: inline-block; padding-left: 1.25rem; white-space: nowrap; }
 tbody.book .part::before { content: "› "; color: var(--muted); }
 .not-imported ul ul { margin: 2px 0 4px; padding-left: 1.25rem; }
+
+/* the sample that comes with the app: its steps, each result with the SQL that ran */
+.sample { max-width: 44rem; }
+.sample-steps { padding-left: 1.25rem; display: grid; gap: 0.9rem; }
+.sample-steps h4 { margin: 0 0 0.2rem; }
+.sample-steps p { margin: 0.2rem 0; }
+.sample-result { margin-top: 0.4rem; }
+.sample-sql code { white-space: pre-wrap; word-break: break-word; }
+.sample-try { margin-top: 0.75rem; }
+.sample-end { margin-top: 0.6rem; }
+.welcome .where { margin-top: 0.75rem; }

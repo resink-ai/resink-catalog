@@ -80,7 +80,7 @@ test("an empty catalog welcomes with one action; a folder is looked at first and
   expect(await screen.findByRole("heading", { name: "Add your files" })).toBeInTheDocument();
   expect(screen.queryByRole("heading", { name: "Home" })).not.toBeInTheDocument();
   expect(screen.getByText(/Your files stay on this computer/)).toBeInTheDocument();
-  expect(screen.queryByText(/sample/i)).not.toBeInTheDocument(); // the engine has no sample to offer
+  expect(screen.getByRole("button", { name: "Try with sample orders" })).toBeInTheDocument(); // the second choice
   await userEvent.type(screen.getByLabelText("Folder or file on this computer"), "/d");
   await userEvent.click(screen.getByRole("button", { name: "Add your files" }));
   expect(await screen.findByText(/1 file found\. 1 file left aside \(not data\)/)).toBeInTheDocument();

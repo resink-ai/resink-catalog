@@ -7,6 +7,7 @@ import { attentionText } from "./Health";
 import { Badge, ErrorNote } from "./components";
 import { bytes, fileName, partName, sourceName } from "./format";
 import { questionLink } from "./QuestionPanel";
+import { SampleCard } from "./SampleCard";
 import { Welcome } from "./Welcome";
 
 const PROBLEM_TONE: Record<string, "bad" | "warn"> = { error: "bad", missing: "bad" };
@@ -22,12 +23,19 @@ export function Home({ go }: { go: (to: string) => void }) {
   const [error, setError] = useState<string | null>(null);
   const [cloud, setCloud] = useState(false);
   const [unread, setUnread] = useState<Source[]>([]); // spreadsheets the app could not read: one calm line
+  const [loads, setLoads] = useState(0); // read again when the sample is added or removed
+  const reload = () => setLoads((n) => n + 1);
+  const [gone, setGone] = useState<string | null>(null); // "The sample is removed.", shown on the page that follows
+  const removed = (message: string) => {
+    setGone(message);
+    reload();
+  };
   useEffect(() => {
     api.sources().then((all) => setUnread(unreadSpreadsheets(all)), () => setUnread([]));
     api.overview().then(setOv).catch((e) => setError(e.message));
     api.questions().then(setWaiting).catch(() => setWaiting([]));
     api.cloud().then((c) => setCloud(c.signed_in), () => setCloud(false));
-  }, []);
+  }, [loads]);
   const link = (to: string, label: React.ReactNode, aria?: string) => (
     <a href={to} aria-label={aria} onClick={(e) => { e.preventDefault(); go(to); }}>
       {label}
@@ -54,11 +62,13 @@ export function Home({ go }: { go: (to: string) => void }) {
     return n ? n.notes.join(" · ") : null;
   };
   const anyNotes = ov.recent_imports.some((r) => importNotes(r.table)); // no column of empty cells
-  if (c.tables === 0 && c.sources === 0 && todo.count === 0) return <Welcome go={go} />; // nothing yet: one thing to do
+  if (c.tables === 0 && c.sources === 0 && todo.count === 0) return <Welcome go={go} onSample={reload} notice={gone} />; // nothing yet: one thing to do
   return (
     <div>
-      {c.tables === 0 && <Welcome go={go} />}
+      {c.tables === 0 && <Welcome go={go} onSample={reload} notice={gone} />}
       <h2>Home</h2>
+      {gone && c.tables > 0 && <p role="status" className="notice">{gone}</p>}
+      <SampleCard key={loads} go={go} onRemoved={removed} />
       {todo.count === 0 ? (
         <div className="health ok home-status" role="status">
           <Icon name="check" />

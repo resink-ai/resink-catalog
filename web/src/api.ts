@@ -209,6 +209,8 @@ export type ImportResult = {
 };
 export type LastBackup = { at: string; folder: string; files: number; size_bytes: number };
 export type SetAside = { name: string; replaced_at: string; size_bytes: number; data_sets: number | null };
+/** The sample that comes with the app (`present` false when there is none). */
+export type SampleState = { present: false } | { present: true; namespace: string; name: string; folder: string; tables: string[]; next_loaded: boolean };
 export type BackupState = { last: LastBackup | null; set_aside: SetAside[]; home: string };
 export type BackupCheck = { created_at: string; data_sets: number | null; files: number; size_bytes: number };
 export type Restored = { restored: BackupCheck; moved_aside: SetAside | null };
@@ -298,6 +300,10 @@ export const api = {
   sources: () => call<Source[]>("GET", "/api/v1/sources"),
   /** The files that wait for an answer before they import. */
   questions: () => call<Source[]>("GET", "/api/v1/questions"),
+  sampleState: () => call<SampleState>("GET", "/api/v1/sample"),
+  addSample: () => call<SampleState>("POST", "/api/v1/sample"),
+  sampleNext: () => call<ImportResult[]>("POST", "/api/v1/sample/next"),
+  removeSample: () => call<{ removed: string[]; kept: string[]; name?: string }>("DELETE", "/api/v1/sample"),
   addFolder: (path: string) => call<Source[]>("POST", "/api/v1/roots", { path }),
   /** With `column_types`, the file read with those types; they are not saved (only an import saves them). */
   preview: (id: number, column_types?: Record<string, string>) =>

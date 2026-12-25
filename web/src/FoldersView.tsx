@@ -6,6 +6,7 @@ import { addPlace, useDroppedPaths } from "./desktop";
 import { dataChanged } from "./Health";
 import { spreadsheetText, unreadSpreadsheets } from "./attention";
 import { PathChooser } from "./PathChooser";
+import { TrySample } from "./SampleCard";
 
 /** `?source=ID` (from a link on Home) marks that file and scrolls to it. */
 /**
@@ -43,14 +44,16 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const [sampleHere, setSampleHere] = useState(true); // the plain link below the list shows only without a sample
   // imports that replace rows of a data set wait here for Replace or Cancel; new data sets and added months do not
   const [confirm, setConfirm] = useState<{ replaces: Replacement[]; run: () => Promise<ImportResult[]> } | null>(null);
 
   const refresh = useCallback(async () => {
     try {
-      const [r, s] = await Promise.all([api.roots(), api.sources()]);
+      const [r, s, sample] = await Promise.all([api.roots(), api.sources(), api.sampleState().catch(() => ({ present: true }) as const)]);
       setRoots(r);
       setSources(s);
+      setSampleHere(sample.present);
       setLoaded(true);
       dataChanged();
     } catch (e) {
@@ -355,6 +358,7 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
           </section>
         );
       })}
+      {loaded && !sampleHere && <TrySample plain onAdded={() => go("/")} />}
     </div>
   );
 }

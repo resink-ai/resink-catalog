@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
 
-from . import __version__, connect, insight
+from . import __version__, connect, insight, sample
 from .catalog import Catalog, ImportErrorForUser
 from .cloud.http import CloudError
 from .cloud.ui import CloudUi
@@ -373,6 +373,29 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
     def source_preview_with(source_id: int, body: TypesBody, limit: int = 20) -> dict:
         """The preview with other column types than the saved ones, without saving them (only an import does)."""
         return catalog().preview(source_id, max(1, min(limit, 200)), body.column_types)
+
+    @app.get("/api/v1/sample")
+    def sample_state() -> dict:
+        """The sample that comes with the app: `present`, its data set folder (`namespace`, `name`), its `tables`."""
+        return sample.state(catalog())
+
+    @app.post("/api/v1/sample")
+    def sample_add() -> dict:
+        """Try with sample orders: its 2 files, imported into a data set folder of their own. Works offline."""
+        return sample.add(catalog())
+
+    @app.post("/api/v1/sample/next")
+    def sample_next() -> list[dict]:
+        """Load the next export of the sample shop: it replaces the 3 orders with 4."""
+        try:
+            return [sample.load_next(catalog()).as_dict()]
+        except LookupError as e:
+            raise HTTPException(409, str(e)) from None
+
+    @app.delete("/api/v1/sample")
+    def sample_remove() -> dict:
+        """Remove what the sample made, and only that."""
+        return sample.remove(catalog())
 
     @app.post("/api/v1/sources/replacements")
     def replacements(body: ReplacementsBody) -> list[dict]:
