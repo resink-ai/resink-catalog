@@ -17,6 +17,7 @@ renames everything back.
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import os
@@ -381,6 +382,10 @@ def _swap_in(src: Path, home: Path, manifest: dict) -> dict:
         moves += [[str(stage / name), str(home / name)] for name in ("warehouse", "catalog.db")]
         journal = {"format": 1, "state": "swapping", "stage": str(stage), "replaced": str(replaced), "moves": moves}
         write_journal(home, journal)  # durable BEFORE the first rename
+        # Catalogs closed earlier can still sit in reference cycles, their SQLAlchemy engines with a pooled SQLite
+        # connection to catalog.db. POSIX renames an open file; Windows refuses until the garbage is collected (the
+        # installed app had five such engines before a restore). Collect it now, not when Python gets round to it.
+        gc.collect()
         for a, b in moves:
             try:
                 _rename(Path(a), Path(b))

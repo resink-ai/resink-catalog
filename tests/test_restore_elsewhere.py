@@ -554,3 +554,35 @@ def test_on_windows_the_program_that_holds_a_file_is_named(tmp_path):
     with open(f, "rb"):
         assert os.getpid() in [pid for _name, pid in holders([f])]
     assert holders([f]) == []
+
+
+def test_a_closed_catalog_left_in_a_reference_cycle_does_not_block_the_swap(shop_at_a, tmp_path):
+    """The installed app on Windows had engines of earlier, closed catalogs alive in reference cycles, each with a
+    pooled connection to catalog.db: Windows does not move an open file. The restore collects them first."""
+    import gc
+    import weakref
+
+    bk = tmp_path / "bk"
+    backup(shop_at_a, bk)
+    b = tmp_path / "b"
+    Catalog(b).close()
+
+    class Holder:
+        pass
+
+    h = Holder()
+    h.me, h.con = h, sqlite3.connect(b / "catalog.db")  # a cycle: only the garbage collector frees it
+    h.con.execute("SELECT count(*) FROM sqlite_master").fetchone()
+    gone = weakref.ref(h)
+    del h
+    was = gc.isenabled()
+    gc.disable()
+    try:
+        restore(bk, b, replace=True)
+    finally:
+        if was:
+            gc.enable()
+    assert gone() is None
+    cat = Catalog(b)
+    assert cat.query_json("select sum(price) from shop.dishes")["rows"] == [[13.75]]
+    cat.close()
