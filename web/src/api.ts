@@ -99,6 +99,8 @@ export type Overview = {
   recent_imports: { table: string; path: string; member: string; rows: number | null; at: string }[];
   recent_pushes: { table: string; workspace_id: string; target: string; snapshot_id: number | null; at: string }[];
   problems: Problem[];
+  /** Added folders this computer does not have (a restore from another computer): one calm line, not a warning. */
+  folders_not_here?: number;
 };
 export type ColumnProfile = {
   name: string;
@@ -212,7 +214,9 @@ export type SetAside = { name: string; replaced_at: string; size_bytes: number; 
 /** The sample that comes with the app (`present` false when there is none). */
 export type SampleState = { present: false } | { present: true; namespace: string; name: string; folder: string; tables: string[]; next_loaded: boolean };
 export type BackupState = { last: LastBackup | null; set_aside: SetAside[]; home: string };
-export type BackupCheck = { created_at: string; data_sets: number | null; files: number; size_bytes: number };
+/** `elsewhere`: made on another computer or for another data folder (the cloud sign-in and the Claude connection are
+ * not in a backup, so the person signs in and connects again). */
+export type BackupCheck = { created_at: string; data_sets: number | null; files: number; size_bytes: number; elsewhere?: boolean };
 export type Restored = { restored: BackupCheck; moved_aside: SetAside | null };
 /** `types` names each column's type (`long`, `double`, `decimal(18,2)`, `string`, ...). An exact amount (a decimal)
  * comes as text, such as "19.99", so it stays exact; its type says it is a number. */
@@ -264,7 +268,8 @@ const imported = (p: Promise<ImportResult[]>) =>
 export const api = {
   info: () => call<{ name: string; version: string }>("GET", "/api/v1/info"),
   backupState: () => call<BackupState>("GET", "/api/v1/backup"),
-  backup: (path: string) => call<LastBackup>("POST", "/api/v1/backup", { path }),
+  /** 404 when the folder does not exist yet: ask, then call again with `make`. */
+  backup: (path: string, make = false) => call<LastBackup>("POST", "/api/v1/backup", { path, ...(make ? { make } : {}) }),
   checkBackup: (path: string) => call<BackupCheck>("POST", "/api/v1/restore/check", { path }),
   restore: (path: string) => call<Restored>("POST", "/api/v1/restore", { path }),
   goBack: (name: string) => call<Restored>("POST", `/api/v1/restore/set-aside/${enc(name)}`),

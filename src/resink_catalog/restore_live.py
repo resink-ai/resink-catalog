@@ -327,11 +327,19 @@ class LiveRestore:
 
     # ------------------------------------------------------------------------------------------- backup
 
-    def backup(self, dest: Path | str) -> dict:
-        """A new folder inside the chosen one, named by the date, so a chosen folder is never required empty."""
+    def backup(self, dest: Path | str, make: bool = False) -> dict:
+        """A new folder inside the chosen one, named by the date, so a chosen folder is never required empty. A chosen
+        folder that does not exist yet is made only with `make` (the screen says so first: FolderMissing)."""
         base = Path(dest)
-        if not base.is_dir():
-            raise Refused("Choose a folder that exists.")
+        if base.exists() and not base.is_dir():
+            raise Refused("This is a file, not a folder. Choose a folder.")
+        if not base.exists():
+            if not make:
+                raise FolderMissing(f"The folder {base} does not exist yet.")
+            try:
+                base.mkdir(parents=True)
+            except OSError as e:
+                raise Refused(f"The folder {base} could not be made: {e.strerror or e}.") from e
         target = base / f"Resink Catalog backup {datetime.now():%Y-%m-%d %H.%M.%S}"
         try:
             manifest = backup(self.home, target)
@@ -399,6 +407,14 @@ class PathBody(BaseModel):
     path: str
 
 
+class BackupBody(PathBody):
+    make: bool = False  # make the folder when it does not exist yet (after the screen said so)
+
+
+class FolderMissing(Exception):
+    """The chosen backup folder does not exist yet: the screen asks before it is made (404)."""
+
+
 def build_router(live: LiveRestore) -> APIRouter:
     r = APIRouter()
 
@@ -407,14 +423,16 @@ def build_router(live: LiveRestore) -> APIRouter:
             return fn()
         except Refused as e:
             raise HTTPException(409, str(e)) from e
+        except FolderMissing as e:
+            raise HTTPException(404, str(e)) from e
 
     @r.get("/api/v1/backup")
     def backup_state() -> dict:
         return {"last": live.last_backup(), "set_aside": live.asides(), "home": str(live.home)}
 
     @r.post("/api/v1/backup")
-    def make_backup(body: PathBody) -> dict:
-        return run(lambda: live.backup(body.path))
+    def make_backup(body: BackupBody) -> dict:
+        return run(lambda: live.backup(body.path, body.make))
 
     @r.get("/api/v1/restore/state")
     def restore_state() -> dict:

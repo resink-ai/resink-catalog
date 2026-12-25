@@ -5,7 +5,7 @@ import { importNotes } from "./importNotes";
 import { attention, spreadsheetText, unreadSpreadsheets } from "./attention";
 import { attentionText } from "./Health";
 import { Badge, ErrorNote } from "./components";
-import { bytes, fileName, partName, sourceName } from "./format";
+import { bytes, fileName, partName, plural, sourceName } from "./format";
 import { questionLink } from "./QuestionPanel";
 import { SampleCard } from "./SampleCard";
 import { Welcome } from "./Welcome";
@@ -89,6 +89,13 @@ export function Home({ go }: { go: (to: string) => void }) {
       {unread.length > 0 && (
         <p className="home-aside" aria-label="Spreadsheets not imported">
           <span className="muted">{spreadsheetText(unread)}</span> {link(`/data/folders?source=${unread[0].id}`, "See why in Folders")}
+        </p>
+      )}
+      {(ov.folders_not_here ?? 0) > 0 && (
+        <p className="home-aside" aria-label="Folders not on this computer">
+          <span className="muted">
+            The files of {plural(ov.folders_not_here!, "folder")} are not on this computer. Your data sets are complete.
+          </span>
         </p>
       )}
       <div className="stats" aria-label="Counts">

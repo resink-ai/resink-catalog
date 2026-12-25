@@ -125,7 +125,11 @@ def overview(cat: Catalog) -> dict:
         [src(s) for s in sources if s["status"] == "dropped"],
         "/folders",
     )
-    add("missing", "Files that are gone", [src(s) for s in sources if s["status"] == "missing"], "/folders")
+    # Folders this computer does not have (a backup restored from another computer, an unplugged drive): one calm
+    # line on Home, not a warning per file. The data sets of their files are complete.
+    away = {r["id"] for r in cat.roots() if not Path(r["path"]).is_dir()}
+    gone = [s for s in sources if s["status"] == "missing" and s.get("root_id") not in away]
+    add("missing", "Files that are gone", [src(s) for s in gone], "/folders")
     stale = []
     for s in sources:
         if s["status"] == "changed":
@@ -156,6 +160,7 @@ def overview(cat: Catalog) -> dict:
             for r in pushes
         ],
         "problems": problems,
+        "folders_not_here": len(away),
     }
 
 

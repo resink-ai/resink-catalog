@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -479,3 +480,27 @@ def test_a_put_back_cut_off_between_its_renames_is_finished_at_the_next_start(cl
     assert totals(client) == without  # the state before, not a new empty catalog
     assert not (home / ".restore-journal.json").exists()
     assert list(home.glob(".restore-failed-*"))  # the restored copy is kept, not deleted
+
+
+def test_back_up_now_into_a_folder_that_does_not_exist_yet_asks_first_and_then_makes_it(client, tmp_path):
+    new = tmp_path / "a new place" / "backups"
+    r = client.post("/api/v1/backup", json={"path": str(new)})
+    assert r.status_code == 404 and "does not exist yet" in r.json()["detail"]
+    assert not new.exists()  # nothing made before the person confirms
+    r = client.post("/api/v1/backup", json={"path": str(new), "make": True})
+    assert r.status_code == 200, r.text
+    assert Path(r.json()["folder"]).parent == new and (Path(r.json()["folder"]) / "manifest.json").is_file()
+    a_file = tmp_path / "a file"
+    a_file.write_text("x")
+    r = client.post("/api/v1/backup", json={"path": str(a_file), "make": True})
+    assert r.status_code == 409 and "not a folder" in r.json()["detail"]
+
+
+def test_folders_not_on_this_computer_are_one_count_on_home_not_a_warning_per_file(client, shop, tmp_path):
+    before = totals(client)
+    shutil.rmtree(shop)  # as after a restore on another computer
+    client.post("/api/v1/sources/scan", json={"apply": False})
+    ov = client.get("/api/v1/overview").json()
+    assert ov["folders_not_here"] == 1
+    assert not [p for p in ov["problems"] if p["kind"] == "missing"]
+    assert totals(client) == before  # the data sets are complete
