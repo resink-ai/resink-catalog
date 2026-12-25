@@ -16,6 +16,10 @@ A_COPY = "A copy goes to the cloud. Later changes are not sent unless you send a
 NOTHING_FIRST = "Check what will be sent. Nothing is sent before you press Send."
 NOTHING_CHANGED = "Nothing changed in the cloud."
 CANCELLED = "Not sent. Nothing changed in the cloud."
+DISK_SPACE = (
+    "Not sent: the cloud is short of disk space right now, so a new upload cannot start. Nothing changed in the "
+    "cloud, and the data set is safe here. Send again in an hour."
+)
 TOO_LATE = "Too late to cancel: the cloud had already saved this version."
 SAME = "Already in the cloud: nothing to send."
 STAYS = (
@@ -237,6 +241,8 @@ def refused(e: CloudError, *, where: str = "app", workspace: str = "", cloud: st
         )
     if code == "unsupported_table_feature":
         return f"Not sent: the cloud cannot take this data set yet ({p.get('feature', '')})."
+    if code == "unavailable" and p.get("reason") == "disk_space":
+        return DISK_SPACE
     if code in ("rate_limited", "staging_full", "unavailable") or str(e).startswith(("cannot reach", "gave up")):
         return "Not sent: the cloud could not be reached. Check the connection and send again."
     if isinstance(e, RequestMaybeSent):

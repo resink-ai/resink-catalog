@@ -218,3 +218,30 @@ def test_no_price_payment_or_engine_words_in_the_command_line(cli, capsys):
     text = capsys.readouterr().out
     text = re.sub(r"resink-catalog push|\bpush\b(?= \{|,| *\n)|\{[^}]*\}", "", text)  # the command's own name
     assert not re.search(r"price|cost|pay|credit|billing|snapshot", text, re.I), text
+
+
+def test_short_of_disk_space_is_not_sent_at_once_and_never_retried(cloud, device, catalog):
+    catalog.write_table(T, rows(30))
+    cloud.disk_full = True
+    sleeps = Sleeps()
+    pusher = make_pusher(catalog, device, cloud, sleeps=sleeps)
+    rev = review(pusher, [T])
+    from resink_catalog.cloud.http import CloudError
+    from resink_catalog.cloud.words import refused
+
+    with pytest.raises(CloudError) as e:
+        pusher.send(rev.items[0].plan)
+    assert len(cloud.calls("POST", r"/pushes$")) == 1 and sleeps == []  # no outage retry
+    assert refused(e.value) == (
+        "Not sent: the cloud is short of disk space right now, so a new upload cannot start. Nothing changed in the "
+        "cloud, and the data set is safe here. Send again in an hour."
+    )
+    assert cloud.patch_bytes == 0 and not cloud.tables  # no table byte arrived
+
+
+def test_maintenance_is_waited_out_and_the_data_set_is_sent(cloud, device, catalog):
+    catalog.write_table(T, rows(30))
+    cloud.maintenance = 2  # the first two writes meet the nightly backup
+    sleeps = Sleeps()
+    rep = make_pusher(catalog, device, cloud, sleeps=sleeps).push(T)
+    assert rep.snapshots == 1 and sleeps[:2] == [60, 60]

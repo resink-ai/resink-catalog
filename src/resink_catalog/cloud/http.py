@@ -20,6 +20,7 @@ import httpx2
 
 RETRY_STATUSES = (429, 503)
 FINAL_CODES = ("daily_limit",)  # a 429 that waiting a few minutes does not change: decided by code, never retried
+FINAL_REASONS = ("disk_space",)  # a 503 that is no outage: the service is short of disk space; said, never retried
 RETRY_BUDGET_SECONDS = 300.0
 MAX_DELAY_SECONDS = 60.0
 TIMEOUT = httpx2.Timeout(60.0, connect=15.0)
@@ -86,7 +87,7 @@ def is_final(r: httpx2.Response) -> bool:
         body = r.json()
     except ValueError:
         return False
-    return isinstance(body, dict) and body.get("code") in FINAL_CODES
+    return isinstance(body, dict) and (body.get("code") in FINAL_CODES or body.get("reason") in FINAL_REASONS)
 
 
 def retry_after(r: httpx2.Response) -> float | None:

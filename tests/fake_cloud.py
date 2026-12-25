@@ -151,6 +151,8 @@ class FakeCloud:
         self.storage_limit: int | None = 5 * 10**9
         self.storage_used_before = 0  # bytes the workspace held before this test's pushes
         self.daily_limit: int | None = 10**9
+        self.disk_full = False  # createPush with new bytes: 503 unavailable, reason disk_space
+        self.maintenance = 0  # this many writes get 503 unavailable, reason maintenance
         self.received_today = 0
         self.role = "member"  # "viewer": the role may not push (403 forbidden, reason role)
         self.file_rows: dict[str, dict[str, int]] = {}  # workspace -> file_id -> rows, from the declared files
@@ -202,6 +204,16 @@ class FakeCloud:
             return self.table_state(device, req)
         if path == "/push/v0/limits":
             return self.limits(req)
+        if self.maintenance and m in ("POST", "PATCH", "DELETE"):  # the nightly backup: every write, reads go on
+            self.maintenance -= 1
+            return problem(
+                503,
+                "unavailable",
+                "unavailable",
+                "the service is in maintenance; try again shortly",
+                reason="maintenance",
+                retry_after=60,
+            )
         if path == "/push/v0/pushes" and m == "POST":
             return self.create(device, req)
         parts = path.split("/")
@@ -443,6 +455,15 @@ class FakeCloud:
                     "buf": bytearray(),
                 }
         incoming = sum(f["size"] for f in files.values() if f["state"] == "needed")
+        if self.disk_full and incoming:  # only a push that brings bytes the cloud does not have
+            return problem(
+                503,
+                "unavailable",
+                "unavailable",
+                "We are short of disk space on our side, so a new upload cannot start right now.",
+                reason="disk_space",
+                retry_after=3600,
+            )
         day = self.daily_limit
         if day is not None and incoming > day:  # push_core admission.take_received
             return problem(

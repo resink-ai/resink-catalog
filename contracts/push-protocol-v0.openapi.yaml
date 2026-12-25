@@ -250,7 +250,8 @@ paths:
         '413':
           description: >-
             `storage_ceiling` (org or workspace; see `StorageCeilingProblem`), `file_too_large`, or `push_too_large`
-            (larger than the whole daily limit: it can never be accepted).
+            (larger than the whole daily limit: it can never be accepted; no Retry-After; carries `limit_bytes`,
+            `incoming_bytes` and `counted`).
           content:
             application/problem+json:
               schema:
@@ -380,6 +381,14 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/PushSession'}
+        '400':
+          description: >-
+            `invalid_request`: a file of the session is not fully uploaded ("N file(s) are not fully uploaded", with
+            `missing_files`, at most 20 file ids) or not stored ("<file_id> is not stored; upload it before
+            committing"). Upload the missing parts, then commit again.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
         '401': {$ref: '#/components/responses/Problem'}
         '403': {$ref: '#/components/responses/Problem'}
         '404': {$ref: '#/components/responses/Problem'}
@@ -461,7 +470,8 @@ components:
       description: >-
         `rate_limited`, or `staging_full` when the org's staged bytes are at their limit: both retried. Or, on
         createPush, `daily_limit`: the push would fit in an empty day but not in what is left of today (UTC); it is
-        final and never retried, and Retry-After is the time to the reset.
+        final and never retried, and Retry-After is the seconds until 00:00 UTC. It carries `limit_bytes`,
+        `received_today_bytes` and `incoming_bytes`.
       headers:
         Retry-After: {$ref: '#/components/headers/RetryAfter'}
       content:
@@ -471,6 +481,12 @@ components:
       description: >-
         `unavailable`: Gravitino, storage or a dependency is down, or a pulled feed (workspaces, revoked devices,
         holds) is stale or has not completed its first sync. The receiver fails closed. Safe to retry.
+        `reason` tells two cases apart. `maintenance`: the nightly backup, a few minutes around 02:30 node time;
+        every write (createPush, uploadFileChunk, commitPush, abortPush) gets it with Retry-After 60, reads go on;
+        safe to retry. `disk_space`: not enough disk space on the service's side; createPush only, and only when the
+        push brings bytes the cloud does not already have (a push with nothing new, the parts of an open push and
+        its commit are never refused for it); Retry-After 3600; the client does not retry it as an outage but says
+        that nothing was sent.
       headers:
         Retry-After: {$ref: '#/components/headers/RetryAfter'}
       content:
@@ -531,12 +547,25 @@ components:
         pause_reason: {type: string, enum: [billing, admin], description: 'Set on workspace_paused.'}
         reason:
           type: string
-          enum: [role, device_revoked, workspace]
-          description: 'Set on forbidden (agreed 2026-12-25): the role may not push, the device is revoked, or the workspace is not one the device may push to.'
+          enum: [role, device_revoked, workspace, disk_space, maintenance]
+          description: >-
+            Set on forbidden: role, device_revoked, workspace. Set on unavailable: disk_space (not enough disk space
+            on our side; createPush only; Retry-After 3600) or maintenance (the nightly backup; every write; Retry-After
+            60; safe to retry).
         limit_bytes: {type: integer, format: int64, description: 'Set on daily_limit and push_too_large.'}
         first: {type: string, description: 'Set on name_taken: the data set that has the cloud name, for example main.x.'}
         cloud_table: {type: string, description: 'Set on name_taken: the cloud name both would get, for example x.'}
         received_today_bytes: {type: integer, format: int64, description: 'Set on daily_limit.'}
+        incoming_bytes:
+          type: integer
+          format: int64
+          description: 'Set on daily_limit and push_too_large: the bytes of files this push would send, counted as sent.'
+        counted: {type: string, enum: [files as sent], description: 'Set on push_too_large: how the bytes are counted.'}
+        missing_files:
+          type: array
+          maxItems: 20
+          items: {$ref: '#/components/schemas/FileId'}
+          description: 'Set on invalid_request at commitPush: files not fully uploaded (at most 20).'
         resolution:
           type: array
           items: {$ref: '#/components/schemas/Resolution'}
