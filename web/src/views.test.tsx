@@ -89,15 +89,15 @@ test("a column's unit shows where the column is listed", async () => {
   expect(await screen.findByRole("cell", { name: "Unit: $" })).toBeInTheDocument();
 });
 
-test("a data set that cannot be pushed says why under Cloud", async () => {
+test("a data set that cannot be sent says why under Cloud", async () => {
   routes({
     "GET /api/v1/tables/t": { ...info, push_ready: false, push_blockers: ["delete files"] },
     "GET /api/v1/cloud": { invited: true, invitation: "https://cloud.test", signed_in: false, login: { state: "idle" } },
-    "GET /api/v1/tables/shop.orders/push": { table: "shop.orders", current_snapshot_id: "5", targets: [], job: null },
+    "GET /api/v1/tables/shop.orders/push": { table: "shop.orders", current_snapshot_id: "5", targets: [], sending: false },
   });
   render(<TableDetail name="t" />);
   await userEvent.click(await screen.findByRole("tab", { name: "Cloud" }));
-  expect(await screen.findByText(/cannot be pushed yet: delete files/)).toBeInTheDocument();
+  expect(await screen.findByText("This data set cannot be sent yet: delete files.")).toBeInTheDocument();
 });
 
 test("changing a column type refreshes the preview; only the import saves it", async () => {

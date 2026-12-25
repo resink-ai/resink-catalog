@@ -197,7 +197,7 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
             <ForDevelopers info={info} />
           </>
         )}
-        {tab === "cloud" && invited && <PushPanel name={info.name} blockers={info.push_blockers} />}
+        {tab === "cloud" && invited && <PushPanel name={info.name} blockers={info.push_blockers} go={go} />}
         {tab === "profile" && <ProfilePanel name={info.name} />}
         {tab === "versions" && <Versions name={info.name} snapshots={info.snapshots} go={go} />}
         {tab === "notes" && <Annotations info={info} onChange={() => void reload()} />}

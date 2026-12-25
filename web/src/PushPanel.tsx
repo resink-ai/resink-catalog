@@ -1,142 +1,63 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { api, type CloudStatus, type PushState } from "./api";
-import { Badge, ErrorNote, OutsideLink } from "./components";
-import { bytes } from "./format";
+import { ErrorNote } from "./components";
+import { rows, when } from "./cloudWords";
 
-const POLL_MS = 700;
-
-/** Sign in, send the data set's current version, show progress and what the cloud has. */
-export function PushPanel({ name, blockers }: { name: string; blockers: string[] }) {
+/** The data set's Cloud tab (only with an invitation): where its copy stands, and "Send to cloud…". */
+export function PushPanel({ name, blockers, go }: { name: string; blockers: string[]; go?: (to: string) => void }) {
   const [cloud, setCloud] = useState<CloudStatus | null>(null);
   const [state, setState] = useState<PushState | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const alive = useRef(true);
-  useEffect(() => () => void (alive.current = false), []);
-
-  const refresh = useCallback(async () => {
-    try {
-      const [c, s] = await Promise.all([api.cloud(), api.pushState(name)]);
-      if (!alive.current) return;
-      setCloud(c);
-      setState(s);
-    } catch (e) {
-      if (alive.current) setError((e as Error).message);
-    }
-  }, [name]);
-  useEffect(() => void refresh(), [refresh]);
-
-  const busy = cloud?.login.state === "waiting" || state?.job?.state === "running";
   useEffect(() => {
-    if (!busy) return;
-    const t = setInterval(() => void refresh(), POLL_MS);
-    return () => clearInterval(t);
-  }, [busy, refresh]);
+    Promise.all([api.cloud(), api.pushState(name)]).then(
+      ([c, s]) => {
+        setCloud(c);
+        setState(s);
+      },
+      (e) => setError((e as Error).message),
+    );
+  }, [name]);
 
-  const run = async (fn: () => Promise<unknown>) => {
-    setError(null);
-    try {
-      await fn();
-      await refresh();
-    } catch (e) {
-      setError((e as Error).message);
-    }
+  if (error) return <ErrorNote error={error} />;
+  if (!cloud || !state) return <p className="muted">Loading…</p>;
+  const copy = state.targets[0];
+  const open = (to: string) => (e: React.MouseEvent) => {
+    e.preventDefault();
+    go?.(to);
   };
-
-  if (!cloud || !state) return error ? <ErrorNote error={error} /> : <p className="muted">Loading…</p>;
-  const job = state.job;
-  const login = cloud.login;
-  const target = state.targets[0];
   return (
-    <div aria-label="Push to Resink cloud" className="push">
-      <ErrorNote error={error} />
+    <div aria-label="Cloud" className="push">
+      {!copy ? (
+        <p>Not in the cloud yet.</p>
+      ) : copy.up_to_date ? (
+        <p>
+          In the cloud: the version of {when(copy.version_ms)} ({rows(copy.rows)}), as <code>{copy.cloud_name}</code> in workspace{" "}
+          {copy.workspace_name ?? "not known"}.
+        </p>
+      ) : (
+        <p>
+          The cloud has an earlier version{copy.version_ms ? `: the version of ${when(copy.version_ms)}` : ""}. This data set has changed since; the
+          cloud keeps the earlier version until you send again.
+        </p>
+      )}
       {blockers.length > 0 && (
         <p role="note" className="muted">
-          This data set cannot be pushed yet: {blockers.join(", ")}.
+          This data set cannot be sent yet: {blockers.join("; ")}.
         </p>
       )}
-
-      <h3>Account</h3>
       {cloud.signed_in ? (
-        <div className="row">
-          <span>
-            Signed in as device <code>{cloud.device_id}</code>
-            {cloud.target_workspace_id && (
-              <>
-                , pushes go to workspace <strong>{cloud.workspaces?.find((w) => w.id === cloud.target_workspace_id)?.name ?? cloud.target_workspace_id}</strong>
-              </>
-            )}
-            .
-          </span>
-          <button onClick={() => void run(() => api.cloudLogout())}>Sign out</button>
-        </div>
+        <button className="primary" disabled={blockers.length > 0 || state.sending} onClick={() => go?.(`/send?tables=${encodeURIComponent(name)}`)}>
+          Send to cloud…
+        </button>
       ) : (
-        <div>
-          <p className="muted">Not signed in. {cloud.problem ?? ""}</p>
-          {login.state === "waiting" ? (
-            <div role="status">
-              {login.url ? (
-                <>
-                  <OutsideLink href={login.url} className="button primary">
-                    Open the sign-in page
-                  </OutsideLink>{" "}
-                  <span className="muted">It opens in your browser; this page waits until you have signed in there.</span>
-                </>
-              ) : (
-                "Waiting for you to finish signing in."
-              )}
-            </div>
-          ) : (
-            <button className="primary" onClick={() => void run(() => api.cloudLogin())}>
-              Sign in
-            </button>
-          )}
-          {login.state === "error" && login.error && (
-            <p role="alert" className="error">
-              {login.error.join(" ")}
-            </p>
-          )}
-        </div>
-      )}
-
-      <h3>Push</h3>
-      {target ? (
-        <p>
-          {target.up_to_date ? <Badge tone="ok">Up to date</Badge> : <Badge tone="warn">{target.earlier ? "Earlier version" : "Different version"}</Badge>}{" "}
-          Last pushed to <code>{target.target}</code> in workspace{" "}
-          <code>{target.workspace_id}</code>
-          {target.pushed_at ? `, ${new Date(target.pushed_at).toLocaleString()}` : ""}.
-        </p>
-      ) : (
-        <p className="muted">Never pushed.</p>
-      )}
-
-      {job?.state === "running" && (
-        <p role="status">
-          Pushing… {job.progress ? `${job.progress.snapshots} of ${job.progress.planned_snapshots} versions, ${job.progress.files_uploaded} files, ${bytes(job.progress.bytes_uploaded)} uploaded` : "starting"}
-          <progress max={Math.max(1, job.progress?.planned_snapshots ?? 1)} value={job.progress?.snapshots ?? 0} />
+        <p className="muted">
+          <a href="/settings" onClick={open("/settings")}>
+            Sign in under Settings
+          </a>{" "}
+          to send this data set.
         </p>
       )}
-      {job?.state === "done" && job.progress && (
-        <p role="status">
-          {job.progress.snapshots === 0
-            ? "Already up to date: nothing was sent."
-            : `Pushed ${job.progress.snapshots} version${job.progress.snapshots === 1 ? "" : "s"}: ${job.progress.files_uploaded} files, ${bytes(job.progress.bytes_uploaded)} uploaded.`}
-        </p>
-      )}
-      {job?.state === "error" && job.error && (
-        <div role="alert" className="error">
-          {job.error.map((l, i) => (
-            <p key={i}>{l}</p>
-          ))}
-        </div>
-      )}
-      <button
-        className="primary"
-        disabled={!cloud.signed_in || blockers.length > 0 || job?.state === "running"}
-        onClick={() => void run(() => api.push(name))}
-      >
-        Push this data set
-      </button>
+      {state.sending && <p role="status">This data set is being sent now.</p>}
     </div>
   );
 }
