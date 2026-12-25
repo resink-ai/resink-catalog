@@ -53,6 +53,7 @@ from .readers import (
 from .restore_journal import recover as recover_interrupted_restore
 from .sample import ABOUT as SAMPLE_ABOUT
 from .sample import folder_of
+from .sample import settle as settle_sample
 from .sample import tables as sample_tables
 from .schema_rules import push_under_new_name
 from .sqlite_reader import list_objects, read_table
@@ -161,6 +162,7 @@ class Catalog:
             self.db_path = init_db(self.home)
             self._iceberg = open_iceberg(self.home)
             self.migrated = self._migrate_default_namespace()
+            settle_sample(self)  # after a restore into another place: the sample's rows point here from the start
         except BaseException:
             self.close()  # never leave a pooled connection or the lock behind
             raise

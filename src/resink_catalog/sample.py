@@ -104,6 +104,17 @@ def _settle(cat: Catalog, st: dict) -> None:
             conn.execute("UPDATE data_sources SET path = ? WHERE id = ?", (str(folder / name), r["id"]))
 
 
+def settle(cat: Catalog) -> None:
+    """`_settle` when there is a sample; run when the catalog opens. A file that cannot be written now is written
+    the next time (opening the catalog never fails for the sample)."""
+    st = _read(cat)
+    if st is not None:
+        try:
+            _settle(cat, st)
+        except OSError:
+            pass
+
+
 def state(cat: Catalog) -> dict:
     """`present` false, or the sample's data set folder (`namespace`, its `name` as shown), the `tables` it made,
     `next_loaded` and the source ids of its files."""

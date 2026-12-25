@@ -134,6 +134,7 @@ def test_the_sample_survives_a_restore_into_another_folder(catalog: Catalog, hom
     other = tmp_path / "elsewhere" / "home"
     restore(tmp_path / "backup", other)
     there = Catalog(other)
+    assert all(Path(r["path"]).is_relative_to(other) for r in there.roots())  # from the start: not the old home
     st = sample.state(there)
     assert Path(st["folder"]).is_relative_to(other)
     assert rows(there, TOTAL, {"sample_orders.orders": first}) == [[3, "6.00"]]
