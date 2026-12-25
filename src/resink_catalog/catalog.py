@@ -76,6 +76,7 @@ DATE_PARTS = re.compile(r"(\d{4}[-_]?\d{2}[-_]?\d{2}|\d{8}|\d{4}[-_]\d{2}|\d+)")
 
 # Sources `import` takes up. A waiting source is tried again: another file of its export may now settle its question.
 PENDING = ("proposed", "changed", "error", "waiting")
+NOT_COMPLETE_FILES = 3  # files named in `not_complete`; the others are counted in `more` (a small AI tool result)
 
 SOURCES_OF_TEXT = ("user", "ai")  # who wrote a tag or note
 MAX_TAG, MAX_TAGS_PER_CALL, MAX_NOTE = 64, 20, 5000
@@ -232,6 +233,9 @@ class Catalog:
         stale = self.superseded()
         unit_notes = self._unit_notes()
         made_by_sample = sample_tables(self)  # they say so in `about`, also to an AI tool
+        missing: dict[str, list[dict]] = defaultdict(list)  # files whose rows are not in the data set
+        for f in self._missing_files():
+            missing[f["table"].lower()].append(f)
         tags: dict[str, list[dict]] = defaultdict(list)
         for t in self.list_tags():
             tags[t["table"]].append({"id": t["id"], "tag": t["tag"], "source": t["source"]})
@@ -254,6 +258,8 @@ class Catalog:
                         "superseded": stale.get(".".join(ident)),
                     }
                 )
+                if gap := _not_complete(missing.get(".".join(ident).lower(), [])):
+                    out[-1]["not_complete"] = gap
         return sorted(out, key=lambda d: d["name"])
 
     def explore(self) -> dict:
@@ -614,6 +620,8 @@ class Catalog:
             # one per write: the step inside a replacement is not listed; each with the file(s) it came from
             "snapshots": versions(t, _version_files),
             **({"about": SAMPLE_ABOUT} if f"{ns}.{tbl}" in sample_tables(self) else {}),
+            # files whose rows are not in it (they wait, failed, changed or are new): above its rows and profile
+            **({"not_complete": gap} if (gap := self.not_complete([f"{ns}.{tbl}"])) else {}),
             "location": t.location(),
             "details": self.details(f"{ns}.{tbl}"),
         }
@@ -677,7 +685,7 @@ class Catalog:
         """`as_of` maps 'namespace.table' to a snapshot id: the query then reads that table as it was then.
         `timeout` and `memory_limit` bound a query from an AI tool (see query.py). `with_empty` adds
         `empty_tables`, the data sets read that have no rows at all."""
-        return run_query(
+        out = run_query(
             self.iceberg,
             sql,
             limit=limit,
@@ -687,7 +695,42 @@ class Catalog:
             timeout=timeout,
             memory_limit=memory_limit,
             with_empty=with_empty,
+            with_read=True,
         )
+        missing = self.not_complete(out.pop("read_tables"))
+        return {**out, "not_complete": missing} if missing else out
+
+    def not_complete(self, tables: list[str]) -> dict | None:
+        """The files whose rows are missing from these data sets as they are now: a file waits for an answer, could
+        not be imported, has changed since its import, or is not imported yet. A file left aside on purpose, one
+        answered "keep the data set as it is", one that is gone, or one that wants another file's name, does not
+        count. None when nothing is missing; otherwise a sentence for the page and for an AI tool, and at most
+        `NOT_COMPLETE_FILES` of the files (`more`: how many others)."""
+        read = {t.lower() for t in tables}
+        return _not_complete([f for f in self._missing_files() if f["table"].lower() in read]) if read else None
+
+    def _missing_files(self) -> list[dict]:
+        """Each file whose current content is not in its data set, with the reason (see `not_complete`)."""
+        from .insight import content_digest, modified_since_import
+
+        found = []
+        for s in self.sources():
+            if not s["target_table"]:
+                continue
+            reason = None
+            if s["status"] == "waiting":
+                reason = "waits for your answer"
+            elif s["status"] == "error":
+                back = s["content_hash"] and content_digest(s["path"]) == s["content_hash"]
+                reason = None if back else "could not be imported"
+            elif s["status"] == "changed" or modified_since_import(s):
+                reason = "has changed since it was imported"
+            elif s["status"] == "proposed":
+                reason = "is not imported yet"
+            if reason:
+                name = Path(s["path"]).name + (f" (sheet {s['member']})" if s["member"] else "")
+                found.append({"source_id": s["id"], "file": name, "table": s["target_table"], "reason": reason})
+        return found
 
     def query_csv(
         self,
@@ -3332,6 +3375,17 @@ def _version_files(snapshot) -> dict:
     except (KeyError, ValueError):
         return {}
     return {"files": files} if isinstance(files, list) else {}
+
+
+def _not_complete(found: list[dict]) -> dict | None:
+    """`not_complete` of these missing files: one sentence, the first files, how many more."""
+    if not found:
+        return None
+    first, more = found[0], len(found) - 1
+    sentence = f"Not complete: {first['file']} {first['reason']}, so its rows are not in {first['table']}"
+    sentence += f", and {more} more." if more else "."
+    shown = found[:NOT_COMPLETE_FILES]
+    return {"sentence": sentence, "files": shown, "more": len(found) - len(shown)}
 
 
 def _source_dict(row) -> dict:

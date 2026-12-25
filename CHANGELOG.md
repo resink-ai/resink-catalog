@@ -46,6 +46,14 @@
 
 ### Added
 
+- **A result says when a file is missing from it.** Above a query result, and above a data set's rows and its
+  profile, one amber line names a file whose rows are not in a data set the result read, with a link to it:
+  "Not complete: bank_statement_2026-11.csv waits for your answer, so its rows are not in bank.bank_statement."
+  (or "could not be imported", "has changed since it was imported", "is not imported yet"; with several files, the
+  first and "and 2 more"). A file left aside on purpose, or answered "keep the data set as it is", does not count;
+  a query of an earlier version shows no line; the CSV download is as it was. An AI tool gets the same as
+  `not_complete` (the sentence, at most 3 files, and how many more) from `query_sql`, `describe_table` and
+  `list_tables`, and is told to name the missing file before it gives a total.
 - **The AI can read earlier versions.** The MCP tool `query_sql` takes `as_of`
   (`{"shop.orders": "<snapshot_id>"}`, ids as `describe_table` lists them), within the same time and memory limits.
   An unknown id, or an id of another table, gets a sentence naming the table's versions; a query written with

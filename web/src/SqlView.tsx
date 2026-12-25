@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, type Explore, type QueryResult, type SavedQuery } from "./api";
 import { Chart } from "./Chart";
 import { plural } from "./format";
-import { DataTable, EMPTY_TABLE, ErrorNote } from "./components";
+import { DataTable, EMPTY_TABLE, ErrorNote, NotCompleteLine } from "./components";
 import { Editor, type EditorHandle } from "./Editor";
 import { addHistory, clearHistory, ident, loadHistory, loadTabs, newTab, qualified, saveTabs, type HistoryItem, type Tab } from "./sqlStore";
 import { groupSaved, starters } from "./starters";
@@ -418,6 +418,7 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
           </button>
         )}
         {result && showChart && result.rows.length > 0 && <Chart result={result} />}
+        {result && <NotCompleteLine nc={result.not_complete} go={go} />}
         {result && (
           <DataTable
             caption="Query result"

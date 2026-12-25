@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type Author, type Details, type Explore, type Note, type Sample, type TableInfo } from "./api";
-import { Badge, DataTable, EMPTY_TABLE, ErrorNote, statusTone, statusWords, typeWords } from "./components";
+import { Badge, DataTable, EMPTY_TABLE, ErrorNote, NotCompleteLine, statusTone, statusWords, typeWords } from "./components";
 import { bytes, fileName, partName, plural } from "./format";
 import { Icon } from "./icons";
 import { importNotes } from "./importNotes";
@@ -172,6 +172,7 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
         ))}
       </div>
       <div role="tabpanel">
+        {(tab === "rows" || tab === "profile") && <NotCompleteLine nc={info.not_complete} go={go ?? (() => {})} />}
         {tab === "rows" &&
           (sample ? (
             <>

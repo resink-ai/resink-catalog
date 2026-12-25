@@ -481,6 +481,7 @@ def query_arrow(
         needed, unqualified = _resolve(catalog, refs, ctes, namespace)
         stop_if_cancelled()
         empty: list[str] = []  # the tables the query read that have no rows: "no rows at all", not "no row matches"
+        current: list[str] = []  # the tables read as they are now (not an earlier version): files may be missing
         for i, ident in enumerate(needed):  # only the tables the query names are read
             stop_if_cancelled()
             ns, name = ident
@@ -493,6 +494,8 @@ def query_arrow(
             rows = (tbl.scan(snapshot_id=int(snapshot)) if snapshot is not None else tbl.scan()).to_arrow()
             if rows.num_rows == 0:
                 empty.append(f"{ns}.{name}")
+            if snapshot is None:
+                current.append(f"{ns}.{name}")
             con.register(f"_src{i}", rows)
             con.execute(f'CREATE SCHEMA IF NOT EXISTS "{ns}"')
             con.execute(f'CREATE VIEW "{ns}"."{name}" AS SELECT * FROM _src{i}')
@@ -506,7 +509,8 @@ def query_arrow(
             stop_if_cancelled()
             result = con.sql(text).to_arrow_table()
             stop_if_cancelled()  # a cancel that landed between the last check and the start is still reported
-            return result.replace_schema_metadata({**(result.schema.metadata or {}), EMPTY_KEY: json.dumps(empty)})
+            meta = {EMPTY_KEY: json.dumps(empty), READ_KEY: json.dumps(current)}
+            return result.replace_schema_metadata({**(result.schema.metadata or {}), **meta})
         except duckdb.InterruptException as e:
             raise QueryError(timeout_text(timeout) if timed_out.is_set() else "query cancelled") from e
         except duckdb.OutOfMemoryException as e:
@@ -577,6 +581,12 @@ def column_types(schema: pa.Schema) -> list[str]:
 
 
 EMPTY_KEY = b"resink.empty_tables"
+READ_KEY = b"resink.read_tables"  # the data sets a query read as they are now
+
+
+def read_tables(table) -> list[str]:
+    """The data sets a result of `query_arrow` read as they are now (not as an earlier version)."""
+    return json.loads((table.schema.metadata or {}).get(READ_KEY, b"[]"))
 
 
 def run_query(
@@ -589,9 +599,10 @@ def run_query(
     timeout: float | None = None,
     memory_limit: str | None = None,
     with_empty: bool = False,
+    with_read: bool = False,
 ) -> dict[str, Any]:
     """JSON-friendly result for the HTTP API: at most `limit` rows, `truncated` says if there were more;
-    `with_empty` adds `empty_tables`."""
+    `with_empty` adds `empty_tables`, `with_read` adds `read_tables` (`read_tables`)."""
     as_of = {k.lower(): v for k, v in (as_of or {}).items()}
     table = query_arrow(catalog, sql, limit + 1, namespace, query_id, as_of, timeout, memory_limit)
     rows = table.to_pylist()
@@ -603,4 +614,5 @@ def run_query(
         "truncated": len(rows) > limit,
         # for the page: the data sets the query read that have no rows at all (no row is then not "no row matches")
         **({"empty_tables": json.loads((table.schema.metadata or {}).get(EMPTY_KEY, b"[]"))} if with_empty else {}),
+        **({"read_tables": read_tables(table)} if with_read else {}),
     }

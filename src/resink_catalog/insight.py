@@ -57,17 +57,27 @@ def modified_since_import(s: dict) -> bool:
     modified = datetime.fromtimestamp(st.st_mtime, timezone.utc).replace(microsecond=0)
     if modified < datetime.fromisoformat(s["last_import"]):
         return False
-    key = (s["path"], st.st_size, st.st_mtime_ns)
+    digest = content_digest(s["path"], st)
+    return digest is not None and digest != s["content_hash"]
+
+
+def content_digest(path: str, st: os.stat_result | None = None) -> str | None:
+    """The file's content hash, kept for its size and time: a file is read once (None: it cannot be read)."""
+    try:
+        st = st or os.stat(path)
+    except OSError:
+        return None
+    key = (path, st.st_size, st.st_mtime_ns)
     with _hash_lock:
         digest = _hashes.get(key)
     if digest is None:
         try:
-            digest = file_hash(Path(s["path"]))
+            digest = file_hash(Path(path))
         except OSError:
-            return False
+            return None
         with _hash_lock:
             _hashes[key] = digest
-    return digest != s["content_hash"]
+    return digest
 
 
 _hashes: dict[tuple[str, int, int], str] = {}

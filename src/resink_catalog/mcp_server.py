@@ -49,6 +49,7 @@ INSTRUCTIONS = (
     "division is a double, so round it for display. "
     "SOURCES: the same records can be in more than one table; check which files a table came from (describe_table) "
     "before you answer from it. "
+    "If a result says not_complete, tell the person which file is missing before you give a total. "
     "UNITS: a column's currency or unit is its `unit` (list_tables `units`); do not guess one. "
     "HISTORY: each import is a version (describe_table `snapshots`, with its files); to compare with an earlier one, "
     "pass its snapshot_id to query_sql as as_of. "

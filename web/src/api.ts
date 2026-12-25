@@ -40,6 +40,13 @@ export type TableInfo = {
   snapshots: Snapshot[];
   location: string;
   details: Details;
+  not_complete?: NotComplete; // files whose rows are not in it as it is now
+};
+/** Files whose rows are missing from the data sets a result read: they wait, failed, changed, or are new. */
+export type NotComplete = {
+  sentence: string;
+  files: { source_id: number; file: string; table: string; reason: string }[];
+  more: number;
 };
 export type ExploreColumn = { name: string; type: string; about?: string | null };
 export type ExploreTable = { name: string; table: string; rows: number; columns: ExploreColumn[]; tags: string[]; notes: string[] };
@@ -221,7 +228,7 @@ export type Restored = { restored: BackupCheck; moved_aside: SetAside | null };
 /** `types` names each column's type (`long`, `double`, `decimal(18,2)`, `string`, ...). An exact amount (a decimal)
  * comes as text, such as "19.99", so it stays exact; its type says it is a number. */
 /** `empty_tables`: the data sets the query read that have no rows at all (so no row is not a filter without a hit). */
-export type QueryResult = { columns: string[]; types?: string[]; rows: unknown[][]; truncated: boolean; empty_tables?: string[] };
+export type QueryResult = { columns: string[]; types?: string[]; rows: unknown[][]; truncated: boolean; empty_tables?: string[]; not_complete?: NotComplete };
 
 export const TYPE_NAMES = ["string", "long", "double", "boolean", "date", "timestamp"] as const;
 

@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { formatCell, isNumberType } from "./api";
+import { formatCell, isNumberType, type NotComplete } from "./api";
 import { Icon, type IconName } from "./icons";
 
 const DATE_TIME = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
@@ -159,5 +159,20 @@ export function OutsideLink({ href, children, className }: { href: string; child
     <a href={href} target="_blank" rel="noopener" className={className}>
       {children}
     </a>
+  );
+}
+
+/** One amber line above a result or a data set's rows: the files whose rows are not in it, with a way to them. */
+export function NotCompleteLine({ nc, go }: { nc?: NotComplete; go: (to: string) => void }) {
+  if (!nc || nc.files.length === 0) return null;
+  const first = nc.files[0];
+  const to = `/data/folders?source=${first.source_id}`;
+  return (
+    <p role="note" className="warn-note" aria-label="Not complete">
+      {nc.sentence}{" "}
+      <a href={to} onClick={(e) => { e.preventDefault(); go(to); }}>
+        {first.reason === "waits for your answer" ? "Answer the question" : "Open in Folders"}
+      </a>
+    </p>
   );
 }
