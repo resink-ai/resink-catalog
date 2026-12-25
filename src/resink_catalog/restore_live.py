@@ -35,6 +35,7 @@ from .ai_activity import in_use_message
 from .backup import MANIFEST, BackupError, _sha256, backup, restore, verify_backup
 from .catalog import Catalog
 from .lock import CatalogInUse, CatalogLock
+from .relocate import same_place
 from .restore_journal import read_journal, rollback, write_journal
 
 WAIT_SECONDS = 30
@@ -165,17 +166,15 @@ class LiveRestore:
                     "This was made by a newer version of the app. Update the app first, then try again."
                 ) from e
             raise Refused(f"This folder is not a complete backup, or it is damaged: {e}") from e
-        if Path(manifest["home"]).resolve() != self.home.resolve():
-            raise Refused(
-                "This backup was made for a data folder in another place. Today a backup can be restored only where "
-                "the app's data folder has the same location."
-            )
         size = (src / "catalog.db").stat().st_size + sum(e["size"] for e in manifest["files"])
         return {
             "created_at": manifest["created_at"],
             "data_sets": _tables_in(src / "catalog.db"),
             "files": len(manifest["files"]),
             "size_bytes": size,
+            # made on another computer or for another folder: the cloud sign-in and the Claude connection are not in a
+            # backup, so the person signs in and connects again (the screen says so after the restore)
+            "elsewhere": not same_place(manifest["home"], self.home.resolve()),
         }
 
     def _space(self, size: int) -> None:

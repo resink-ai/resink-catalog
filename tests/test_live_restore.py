@@ -164,16 +164,28 @@ def test_a_damaged_backup_is_refused_and_nothing_changes(client, tmp_path, home)
     assert totals(client) == before and not list(home.glob(".restore-replaced-*"))
 
 
-def test_a_backup_for_another_data_folder_is_refused_in_plain_words(client, tmp_path):
+def test_a_backup_from_another_data_folder_is_restored_and_says_so(client, tmp_path):
+    """Ticket E07: the app at another place (another computer) restores the backup with the same totals; the check
+    says it comes from elsewhere, so the screen can say to sign in and connect Claude again."""
     folder = make_backup(client, tmp_path)
-    moved = tmp_path / "copy"
-    shutil.copytree(folder, moved)
-    manifest = moved / "manifest.json"
-    data = json.loads(manifest.read_text())  # JSON, so a Windows path's backslashes are escaped in the text
-    data["home"] = str(tmp_path / "elsewhere")
-    manifest.write_text(json.dumps(data))
-    r = client.post("/api/v1/restore/check", json={"path": str(moved)})
-    assert r.status_code == 409 and "same location" in r.json()["detail"]
+    before = totals(client)
+    assert client.post("/api/v1/restore/check", json={"path": folder}).json()["elsewhere"] is False
+    other_home = tmp_path / "another computer" / "data"
+    Catalog(other_home).close()  # the app there has started once
+    app = create_app(TOKEN, other_home)
+    app.state.hold = CatalogLock(other_home)
+    try:
+        with TestClient(app, base_url="http://127.0.0.1:8765", headers=H) as other:
+            check = other.post("/api/v1/restore/check", json={"path": folder})
+            assert check.status_code == 200 and check.json()["elsewhere"] is True
+            r = other.post("/api/v1/restore", json={"path": folder})
+            assert r.status_code == 200, r.text
+            assert totals(other) == before
+    finally:
+        if app.state.hold is not None:
+            app.state.hold.release()
+        if app.state.catalog is not None:
+            app.state.catalog.close()
 
 
 def test_too_little_free_space_is_refused_before_anything_changes(client, tmp_path, monkeypatch, home):

@@ -2660,11 +2660,15 @@ class Catalog:
             "imported": [],
             "forgotten": [],
             "waiting": [],  # files that wait for an answer: {"source", "id", "question"}
+            "folders_not_here": [],  # added folders this computer does not have (a restore from another computer)
         }
         with closing(self._conn()) as conn:
             roots = [r["path"] for r in conn.execute("SELECT path FROM data_roots")]
         known = {(s["path"], s["member"]) for s in self.sources()}
         for root in roots:
+            if not Path(root).is_dir():  # its files are marked missing below; the data sets stay as they are
+                report["folders_not_here"].append(root)
+                continue
             for s in self.add_folder(root):
                 if (s["path"], s["member"]) not in known:
                     report["new"].append(_label(s))
