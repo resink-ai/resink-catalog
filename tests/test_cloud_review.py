@@ -113,7 +113,7 @@ def test_the_same_version_says_so_and_there_is_nothing_to_send(cloud, device, ca
         (
             dict(storage_limit=5 * 10**9, storage_used_before=5 * 10**9 - 100),
             r"Not sent: this would go over the storage limit \(5 GB, 5 GB used; this adds [\d.]+ KB\)\. "
-            r"Delete data in the cloud to make room\.",
+            r"To free space, write to contact@resink\.ai\.",
         ),
         (
             dict(daily_limit=10**9, received_today=10**9 - 100),
@@ -245,3 +245,18 @@ def test_maintenance_is_waited_out_and_the_data_set_is_sent(cloud, device, catal
     sleeps = Sleeps()
     rep = make_pusher(catalog, device, cloud, sleeps=sleeps).push(T)
     assert rep.snapshots == 1 and sleeps[:2] == [60, 60]
+
+
+def test_the_storage_refusal_at_send_shows_the_services_sentence_and_offers_no_action(cloud, device, catalog):
+    catalog.write_table(T, rows(30))
+    pusher = make_pusher(catalog, device, cloud)
+    rev = review(pusher, [T])
+    cloud.storage_limit = 5 * 10**9
+    cloud.storage_used_before = 5 * 10**9 - 10  # full by the time Send is pressed
+    from resink_catalog.cloud.http import CloudError
+    from resink_catalog.cloud.words import refused
+
+    with pytest.raises(CloudError) as e:
+        pusher.send(rev.items[0].plan)
+    assert refused(e.value) == "Not sent. Your workspace is full (5 GB). To free space, write to contact@resink.ai."
+    assert cloud.patch_bytes == 0 and not cloud.tables

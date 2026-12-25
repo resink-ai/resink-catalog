@@ -65,6 +65,13 @@ def schema_refused(old: dict, new: dict) -> str | None:
     return None
 
 
+def _decimal_size(n: int) -> str:  # the receiver writes the ceiling as text: 5 GB
+    for unit, name in ((10**12, "TB"), (10**9, "GB"), (10**6, "MB"), (10**3, "KB")):
+        if n >= unit:
+            return f"{n / unit:g} {name}"
+    return f"{n} bytes"
+
+
 def problem(status: int, code: str, title: str, detail: str = "", **extra) -> httpx2.Response:
     body = {"type": "about:blank", "title": title, "status": status, "code": code, "detail": detail, **extra}
     headers = {"Content-Type": "application/problem+json"}
@@ -491,7 +498,7 @@ class FakeCloud:
                 413,
                 "storage_ceiling",
                 "Storage ceiling",
-                "the workspace is full",
+                f"Your workspace is full ({_decimal_size(self.storage_limit)}). To free space, write to contact@resink.ai.",
                 limit_scope="workspace",
                 ceiling_bytes=self.storage_limit,
                 used_bytes=used,

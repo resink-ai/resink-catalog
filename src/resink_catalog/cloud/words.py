@@ -20,6 +20,7 @@ DISK_SPACE = (
     "Not sent: the cloud is short of disk space right now, so a new upload cannot start. Nothing changed in the "
     "cloud, and the data set is safe here. Send again in an hour."
 )
+FREE_SPACE = "To free space, write to contact@resink.ai."
 TOO_LATE = "Too late to cancel: the cloud had already saved this version."
 SAME = "Already in the cloud: nothing to send."
 STAYS = (
@@ -136,8 +137,7 @@ def over_today(day_limit: int, today: int | None, resets_at: str | None) -> str:
 def over_storage(limit: int, used: int | None, adds: int) -> str:
     use = "use not known" if used is None else "nothing used" if used == 0 else f"{size_like(used, limit)} used"
     return (
-        f"Not sent: this would go over the storage limit ({size(limit)}, {use}; this adds {size(adds)}). "
-        "Delete data in the cloud to make room."
+        f"Not sent: this would go over the storage limit ({size(limit)}, {use}; this adds {size(adds)}). {FREE_SPACE}"
     )
 
 
@@ -198,6 +198,8 @@ def refused(e: CloudError, *, where: str = "app", workspace: str = "", cloud: st
             "Not sent: the cloud stopped waiting for this transfer. Send again; parts already sent are not sent twice."
         )
     if code == "storage_ceiling":
+        if isinstance(p.get("detail"), str) and p["detail"].strip():  # the service's own sentence, as it is
+            return f"Not sent. {p['detail'].strip()}"
         return over_storage(p.get("ceiling_bytes") or 0, p.get("used_bytes"), p.get("incoming_bytes") or 0)
     if code == "daily_limit":
         return over_today(p.get("limit_bytes") or 0, p.get("received_today_bytes"), p.get("resets_at"))
