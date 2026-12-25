@@ -151,6 +151,9 @@ class FakeCloud:
         self.patched: list[tuple[str, int, int]] = []  # (file_id, start, length) of accepted chunks
         self.faults: list[tuple[str, str, httpx2.Response]] = []  # (method, path regex, response), each used once
         self.kill_after_chunks: int | None = None
+        self.expire_after_chunks: int | None = None  # the session expires after this many chunks
+        self.on_patch = None  # called after a chunk is stored (a test presses Cancel here)
+        self.on_commit = None  # called when a commit is asked for
         self.over_included = False
         self.commit_fails: dict | None = None  # the commit ends the session failed with this error (a Problem)
         self.end_new_sessions = 0
@@ -555,6 +558,8 @@ class FakeCloud:
 
     def patch(self, s: Session, fid: str, req) -> httpx2.Response:
         f = s.files.get(fid)
+        if s.state == "expired":
+            return problem(410, "session_expired", "Session expired", "the session expired; push again")
         if f is None or s.state != "open":
             return problem(404, "not_found", "Not found")
         start, end, total = map(int, re.match(r"bytes (\d+)-(\d+)/(\d+)", req.headers["Content-Range"]).groups())
@@ -578,6 +583,13 @@ class FakeCloud:
                 return problem(422, "checksum_mismatch", "Checksum mismatch", "the file restarts from 0")
             self.blobs.setdefault(s.workspace_id, {})[fid] = bytes(f["buf"])
             f["state"] = "complete"
+        if self.on_patch is not None:
+            self.on_patch()
+        if self.expire_after_chunks is not None:
+            self.expire_after_chunks -= 1
+            if self.expire_after_chunks <= 0:
+                self.expire_after_chunks = None
+                s.state = "expired"  # the receiver stops waiting: what was staged is dropped
         if self.kill_after_chunks is not None:
             self.kill_after_chunks -= 1
             if self.kill_after_chunks <= 0:
@@ -588,6 +600,8 @@ class FakeCloud:
         )
 
     def commit(self, s: Session, req) -> httpx2.Response:
+        if self.on_commit is not None:
+            self.on_commit()
         if s.state in ("committing", "committed"):
             return _json(200 if s.state == "committed" else 202, self._view(s))
         body = json.loads(req.content) if req.content else {}

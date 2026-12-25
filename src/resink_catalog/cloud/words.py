@@ -194,6 +194,8 @@ def refused(e: CloudError, *, where: str = "app", workspace: str = "", cloud: st
         else "Run resink-catalog logout, then resink-catalog login"
     )
     neutral = f"Not sent: the cloud refused this. {again}; if it happens again, ask an owner of the organisation."
+    if code == "cancelled":
+        return CANCELLED
     if str(e).startswith("no such table:"):
         return f"Not sent: there is no data set {local} here."
     if code == "forbidden":
@@ -207,7 +209,10 @@ def refused(e: CloudError, *, where: str = "app", workspace: str = "", cloud: st
         if p.get("reason") == "blocked":
             return f"Not sent. {BLOCKED}"
         return neutral
-    if code in ("unauthenticated", "invalid_grant") or "not signed in" in str(e):
+    if "not signed in" in str(e):
+        where_ = "under Settings" if where == "app" else "with: resink-catalog login"
+        return f"Not sent: this computer is not signed in. Sign in {where_}, then send again."
+    if code in ("unauthenticated", "invalid_grant"):
         return f"Not sent: your sign-in has expired. {sign_in_again(where)}, then send again."
     if code == "session_expired" or p.get("title") == "push expired":
         return (
@@ -226,6 +231,11 @@ def refused(e: CloudError, *, where: str = "app", workspace: str = "", cloud: st
     if code == "workspace_paused":
         return f"Not sent: the workspace {workspace or ''} is paused. Ask an owner of the organisation.".replace(
             "  ", " "
+        )
+    if code == "not_found" and workspace:
+        return (
+            f"Not sent: the cloud has no workspace {workspace} for this computer. {sign_in_again(where)} and choose "
+            "another one."
         )
     if code == "workspace_deleted":
         return f"Not sent: the workspace {workspace} was deleted. {sign_in_again(where)} and choose another one."
@@ -263,7 +273,9 @@ def refused(e: CloudError, *, where: str = "app", workspace: str = "", cloud: st
         return f"Not sent: the cloud cannot take this data set yet ({p.get('feature', '')})."
     if code == "unavailable" and p.get("reason") == "disk_space":
         return DISK_SPACE
-    if code in ("rate_limited", "staging_full", "unavailable") or str(e).startswith(("cannot reach", "gave up")):
+    if code in ("rate_limited", "staging_full", "unavailable", "unreachable") or str(e).startswith(
+        ("cannot reach", "gave up")
+    ):
         return "Not sent: the cloud could not be reached. Check the connection and send again."
     if isinstance(e, RequestMaybeSent):
         return "Not sent: the connection broke. Check the connection and send again."

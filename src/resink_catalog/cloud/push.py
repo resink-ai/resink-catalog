@@ -36,6 +36,7 @@ import json
 import logging
 import re
 import sqlite3
+import threading
 import time
 from collections.abc import Callable
 from contextlib import closing
@@ -49,7 +50,7 @@ from pyiceberg.manifest import DataFileContent, FileFormat, ManifestContent
 from ..catalog import Catalog
 from ..schema_rules import last_refused, push_under_new_name
 from ..store import split_name
-from .http import Api, CloudError, fail
+from .http import GATEWAY_STATUSES, Api, CloudError, fail
 from .signin import Device
 
 PROTOCOL_VERSION = "0"
@@ -64,6 +65,13 @@ PUSH_ID = re.compile(r"^[A-Za-z0-9._~-]{1,128}$")
 FILE_ID = re.compile(r"^[0-9a-f]{64}$")  # the contract's FileId
 ENDED = ("expired", "aborted", "failed")
 log = logging.getLogger(__name__)
+
+
+class Cancelled(CloudError):
+    """The person pressed Cancel before the cloud started saving: the session is aborted, nothing changed there."""
+
+    def __init__(self) -> None:
+        super().__init__("cancelled", {"title": "Cancelled", "code": "cancelled"})
 
 
 @dataclass
@@ -444,11 +452,13 @@ class Pusher:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         chunk_bytes: int = DEFAULT_CHUNK_BYTES,
+        cancel: threading.Event | None = None,
     ):
         self.cat, self.device, self.out, self.sleep = cat, device, out, sleep
         self.clock = clock
         self.on_report = on_report  # told of the report as soon as it exists, so a UI can show progress
         self.chunk_bytes = chunk_bytes
+        self.cancel = cancel or threading.Event()  # set by Cancel: checked before each chunk and before the commit
         self.api = Api(
             push_url or device.push_url,
             transport=transport,
@@ -649,21 +659,37 @@ class Pusher:
                     },
                 )
             chunk = max(caps["chunk_bytes_min"], min(self.chunk_bytes, caps["chunk_bytes_max"]))
-            for status in session["files"]:
-                f = files.get(status.get("file_id"))
-                if f is None:
-                    raise CloudError(f"the receiver listed a file this push did not declare: {status.get('file_id')!r}")
-                offset = _check_status(status, f)
-                if status["state"] in ("needed", "partial"):
-                    self._upload(push_id, f, offset, chunk, report)
+            try:
+                for status in session["files"]:
+                    f = files.get(status.get("file_id"))
+                    if f is None:
+                        raise CloudError(
+                            f"the receiver listed a file this push did not declare: {status.get('file_id')!r}"
+                        )
+                    offset = _check_status(status, f)
+                    if status["state"] in ("needed", "partial"):
+                        self._upload(push_id, f, offset, chunk, report)
+                self._check_cancel()
+            except Cancelled:
+                self._abort(push_id)
+                raise
             report.commit_sent = True  # from here a broken connection leaves the outcome unknown until asked
             try:
-                r = self.api.request("POST", push_path(push_id, "commit"))
+                r = self.api.request("POST", push_path(push_id, "commit"), once=True)
             except CloudError as e:
                 if e.code in ("unauthenticated", "invalid_grant"):  # the sign-in ended: the cloud saved nothing
                     report.refused = True
-                raise
-            session = self._commit_answer(push_id, r, report)
+                    raise
+                r = None  # the connection broke, or a page that is not the service's: ask for the status
+            if r is None or r.status_code in GATEWAY_STATUSES:
+                # whether the cloud saved is not known: ask for the status; a session still open never got the
+                # commit, so it is asked for once more (a commit is idempotent)
+                session = self._get(push_path(push_id))
+                if session["state"] == "open":
+                    r = self.api.request("POST", push_path(push_id, "commit"))
+                    session = self._commit_answer(push_id, r, report)
+            else:
+                session = self._commit_answer(push_id, r, report)
         deadline = self.clock() + COMMIT_WAIT_SECONDS
         while session["state"] in ("open", "committing"):
             if self.clock() > deadline:
@@ -696,6 +722,10 @@ class Pusher:
             self._abort(push_id)
         raise err
 
+    def _check_cancel(self) -> None:
+        if self.cancel.is_set():
+            raise Cancelled()
+
     def _abort(self, push_id: str) -> None:
         """End the session so the cloud keeps nothing of it (the contract's abort: staged files are dropped)."""
         try:
@@ -713,6 +743,7 @@ class Pusher:
         restarted, stalls, high = False, 0, offset
         with f.io.new_input(f.path).open() as stream:
             while offset < f.size:
+                self._check_cancel()
                 stream.seek(offset)
                 data = stream.read(min(chunk, f.size - offset))
                 headers = {

@@ -11,52 +11,33 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from ..catalog import Catalog
 from ..store import split_name
 from .http import CloudError
 from .invitation import invited_address, remove_invitation, require_invitation, save_invitation
-from .push import Pusher, earlier_versions, push_state
+from .push import (
+    Cancelled,
+    Pusher,
+    cloud_table_name,
+    earlier_versions,
+    live_files,
+    push_path,
+    push_state,
+    record_push_state,
+)
+from .review import UNKNOWN, receipt, review
 from .signin import Device, cloud_urls, login, logout
-from .words import refused
+from .words import CANCELLED, NOTHING_CHANGED, refused
 
 CLOUD_TRANSPORT = None  # tests put a fake cloud (an httpx transport) here; None is the network
 STORE = None  # tests put a file-based token store here; None is the OS credential store
+REVIEW_SECONDS = 3600  # a review older than this is refused at Send: review again
 
 
 def _problem_lines(e: CloudError) -> list[str]:
     return [line.removeprefix("error: ") for line in e.lines()]
-
-
-@dataclass
-class PushJob:
-    table: str
-    state: str = "running"  # running | done | error
-    started: float = field(default_factory=time.time)
-    error: list[str] | None = None
-    report: object | None = None
-    lines: list[str] = field(default_factory=list)
-
-    def view(self) -> dict:
-        r = self.report
-        return {
-            "table": self.table,
-            "state": self.state,
-            "error": self.error,
-            "lines": self.lines[-20:],
-            "progress": None
-            if r is None
-            else {
-                "planned_snapshots": r.planned_snapshots,
-                "snapshots": r.snapshots,
-                "files_uploaded": r.files_uploaded,
-                "bytes_uploaded": r.bytes_uploaded,
-                "workspace_id": r.workspace_id,
-                "cloud_name": r.cloud_name,
-                "last_pushed_snapshot_id": r.last_pushed_snapshot_id,
-            },
-        }
 
 
 class CloudUi:
@@ -65,7 +46,10 @@ class CloudUi:
         self.login_state: dict = {"state": "idle"}
         self._generation = 0
         self._stop: threading.Event | None = None
-        self.jobs: dict[str, PushJob] = {}
+        self.jobs: dict[str, SendJob] = {}  # for the live restore: it waits while one runs
+        self.job: SendJob | None = None
+        self.reviews: dict[str, tuple[float, object]] = {}
+        self._reviews = 0
         self._lock = threading.Lock()
 
     # ------------------------------------------------------------------ sign-in
@@ -178,72 +162,245 @@ class CloudUi:
     # ------------------------------------------------------------------ push
 
     def state(self, table: str) -> dict:
-        """Where a table stands in the cloud, from the push state the CLI keeps, and the job the UI started."""
+        """Where a data set stands in the cloud, from what this computer last sent (the cloud is the truth; Send
+        reviews against it)."""
         require_invitation()
         cat: Catalog = self.catalog()
         ns, tbl = split_name(table)
         t = cat.iceberg.load_table((ns, tbl))
         current = t.current_snapshot()
-        rows = push_state(cat, f"{ns}.{tbl}")
+        names = self._workspace_names()
         out = []
-        for r in rows:
+        for r in push_state(cat, f"{ns}.{tbl}"):
             last = r["last_pushed_snapshot_id"]
-            # the cloud has an earlier version of this one: a send would replace it with the current one
-            earlier = current is not None and last != current.snapshot_id and last in earlier_versions(current, t)
+            snap = t.snapshot_by_id(last) if last is not None else None
+            tns, tname = split_name(r["target"])
             out.append(
                 {
                     "workspace_id": r["workspace_id"],
+                    "workspace_name": names.get(r["workspace_id"]),
                     "target": r["target"],
+                    "cloud_name": cloud_table_name(tns, tname),
                     "last_pushed_snapshot_id": last,
+                    "version_ms": snap.timestamp_ms if snap else None,
+                    "rows": sum(live_files(t, snap).values()) if snap else None,
                     "pushed_at": r["pushed_at"],
-                    "earlier": earlier,
+                    # the cloud has an earlier version of this one: a send would replace it with the current one
+                    "earlier": current is not None
+                    and last != current.snapshot_id
+                    and last in earlier_versions(current, t),
                     "up_to_date": current is not None and last == current.snapshot_id,
                 }
             )
-        job = self.jobs.get(f"{ns}.{tbl}")
         return {
             "table": f"{ns}.{tbl}",
             "current_snapshot_id": current.snapshot_id if current else None,
             "targets": out,
-            "job": job.view() if job else None,
+            "sending": self.job is not None and self.job.state == "running" and f"{ns}.{tbl}" in self.job.tables(),
         }
 
-    def start_push(self, table: str, workspace: str | None = None, target: str | None = None) -> dict:
+    def _workspace_names(self) -> dict:
+        try:
+            info = Device.load(store=STORE, transport=CLOUD_TRANSPORT).info
+        except CloudError:
+            return {}
+        return {w.get("id"): w.get("name") for w in info.get("workspaces", [])}
+
+    # ------------------------------------------------------------------ review, send, cancel, check again
+
+    def review(self, tables: list[str], targets: dict[str, str] | None = None, workspace: str | None = None) -> dict:
+        """What Send would send, pinned: the answer's review_id is what Send sends. Nothing is stored in the cloud."""
         require_invitation()
-        cat: Catalog = self.catalog()
-        ns, tbl = split_name(table)
-        name = f"{ns}.{tbl}"
+        try:
+            device = Device.load(store=STORE, transport=CLOUD_TRANSPORT)
+        except CloudError as e:
+            raise CloudError(refused(e, where="app")) from None
+        pusher = Pusher(self.catalog(), device, transport=CLOUD_TRANSPORT, out=lambda s: None)
+        try:
+            rev = review(pusher, tables, workspace=workspace, targets=targets, where="app")
+        except CloudError as e:
+            pusher.close()
+            raise CloudError(refused(e, where="app")) from None
+        pusher.close()
         with self._lock:
-            old = self.jobs.get(name)
-            if old and old.state == "running":
-                raise CloudError(f"a push of {name} is already running")
-            device = Device.load(
-                store=STORE, transport=CLOUD_TRANSPORT
-            )  # not signed in: refused before a thread starts
-            job = PushJob(name)
-            self.jobs[name] = job
+            now = time.monotonic()
+            self.reviews = {k: v for k, v in self.reviews.items() if now - v[0] < REVIEW_SECONDS}
+            self._reviews += 1
+            rid = f"r{self._reviews}"
+            self.reviews[rid] = (now, rev)
+        return {"review_id": rid, **rev.as_dict()}
 
-        def run() -> None:
-            pusher = None
-            try:
-                pusher = Pusher(
-                    cat,
-                    device,
-                    transport=CLOUD_TRANSPORT,
-                    out=job.lines.append,
-                    on_report=lambda r: setattr(job, "report", r),
-                )
-                job.report = pusher.push(name, workspace=workspace, target=target)
-                job.state = "done"
-            except CloudError as e:
-                job.error = [refused(e, where="app", workspace=workspace or "", cloud=name, local=name)]
-                job.state = "error"
-            except Exception as e:
-                job.error = [f"{type(e).__name__}: {e}"]
-                job.state = "error"
-            finally:
-                if pusher is not None:
-                    pusher.close()
-
-        threading.Thread(target=run, daemon=True, name=f"ui-push-{name}").start()
+    def send(self, review_id: str) -> dict:
+        require_invitation()
+        with self._lock:
+            if self.job is not None and self.job.state == "running":
+                raise CloudError("Data sets are being sent now. Wait until that has finished.")
+            entry = self.reviews.pop(review_id, None)
+            if entry is None:
+                raise CloudError("This review is too old. Review again, then send.")
+            rev = entry[1]
+            if not rev.can_send:
+                raise CloudError(" ".join(rev.blocked) or "Nothing to send.")
+            device = Device.load(store=STORE, transport=CLOUD_TRANSPORT)
+            job = SendJob(rev)
+            self.job = job
+            self.jobs["send"] = job
+        threading.Thread(target=job.run, args=(self.catalog(), device), daemon=True, name="ui-send").start()
         return job.view()
+
+    def sending(self) -> dict:
+        require_invitation()
+        return {"job": self.job.view() if self.job else None}
+
+    def cancel(self) -> dict:
+        require_invitation()
+        if self.job is None or self.job.state != "running":
+            raise CloudError("Nothing is being sent.")
+        self.job.cancel.set()
+        return self.job.view()
+
+    def check_again(self) -> dict:
+        """Ask the cloud about every data set whose outcome is not known yet, and say Sent or Not sent."""
+        require_invitation()
+        job = self.job
+        if job is None or job.state == "running":
+            raise CloudError("Nothing to check.")
+        device = Device.load(store=STORE, transport=CLOUD_TRANSPORT)
+        job.check_again(self.catalog(), device)
+        return job.view()
+
+
+@dataclass
+class Sent:
+    item: object  # review.Item
+    state: str = "waiting"  # waiting | sending | sent | not_sent | unknown | cancelled
+    reason: str | None = None
+    too_late: bool = False  # Cancel came after the cloud had started saving: it saved this version
+    receipt: dict | None = None
+    push_id: str | None = None
+
+    def view(self) -> dict:
+        i = self.item
+        r = i.plan.report if i.plan else None
+        return {
+            "table": i.table,
+            "state": self.state,
+            "reason": self.reason,
+            "too_late": self.too_late,
+            "sent_bytes": r.bytes_uploaded if r else 0,
+            "total_bytes": i.size_bytes,
+            "receipt": self.receipt,
+        }
+
+
+class SendJob:
+    """One Send: the reviewed data sets, one after another. Cancel ends the transfer of the one being sent (its
+    session is aborted, so the cloud keeps nothing of it) and the ones after it are not sent."""
+
+    def __init__(self, rev) -> None:
+        self.review = rev
+        self.items = [Sent(i) for i in rev.to_send]
+        self.cancel = threading.Event()
+        self.state = "running"  # running | done
+
+    def tables(self) -> list[str]:
+        return [s.item.table for s in self.items]
+
+    def run(self, cat_factory, device) -> None:
+        cat = cat_factory
+        pusher = Pusher(cat, device, transport=CLOUD_TRANSPORT, out=lambda s: None, cancel=self.cancel)
+        try:
+            for s in self.items:
+                if self.cancel.is_set():
+                    s.state, s.reason = "cancelled", CANCELLED
+                    continue
+                s.state = "sending"
+                self._send_one(pusher, s)
+        finally:
+            pusher.close()
+            self.state = "done"
+
+    def _send_one(self, pusher: Pusher, s: Sent) -> None:
+        rev, item = self.review, s.item
+        report = item.plan.report
+        try:
+            pusher.send(item.plan)
+        except Cancelled:
+            s.state, s.reason = "cancelled", CANCELLED
+            return
+        except CloudError as e:
+            s.push_id = report.sessions[-1] if report.sessions else None
+            if report.commit_sent:
+                s.state, s.reason = "unknown", UNKNOWN.format(table=item.table)
+            else:
+                why = refused(
+                    e, where="app", workspace=rev.workspace_name or "", cloud=item.cloud_name, local=item.table
+                )
+                s.state, s.reason = "not_sent", f"{why} {NOTHING_CHANGED}"
+            return
+        except Exception as e:  # never leave the page waiting for a thread that died
+            s.state, s.reason = "not_sent", f"Not sent: {type(e).__name__}: {e}"
+            return
+        s.state, s.too_late = "sent", self.cancel.is_set()
+        s.receipt = receipt(pusher, item, rev)
+
+    def check_again(self, cat, device) -> None:
+        pusher = Pusher(cat, device, transport=CLOUD_TRANSPORT, out=lambda s: None)
+        try:
+            for s in self.items:
+                if s.state != "unknown":
+                    continue
+                state = None
+                if s.push_id:
+                    try:
+                        state = pusher._get(push_path(s.push_id)).get("state")
+                    except CloudError:
+                        state = None
+                if state == "committed":
+                    s.state, s.reason = "sent", None
+                    s.receipt = receipt(pusher, s.item, self.review)
+                    record_push_state(
+                        cat, s.item.table, self.review.workspace_id, s.item.target, s.item.version_id, None
+                    )
+                elif state in ("failed", "aborted", "expired"):
+                    s.state, s.reason = (
+                        "not_sent",
+                        f"Not sent: the cloud did not save {s.item.table}. {NOTHING_CHANGED}",
+                    )
+        finally:
+            pusher.close()
+
+    def summary(self) -> dict:
+        n = len(self.items)
+        sent = [s.item.table for s in self.items if s.state == "sent"]
+        unknown = [s.item.table for s in self.items if s.state == "unknown"]
+        failed = [s.item.table for s in self.items if s.state in ("not_sent", "cancelled")]
+        if self.state == "running":
+            return {"kind": "running", "text": ""}
+        if len(sent) == n:
+            return {"kind": "sent", "text": "Sent." if n == 1 else f"Sent: {n} data sets."}
+        if not sent and not unknown and all(s.state == "cancelled" for s in self.items):
+            return {"kind": "cancelled", "text": CANCELLED}
+        if not sent and not unknown:
+            return {"kind": "not_sent", "text": "Not sent." if n == 1 else f"Not sent: none of {n} data sets."}
+        if not sent and len(unknown) == n:
+            return {"kind": "unknown", "text": "Not known yet."}
+        parts = [f"Partly sent: {len(sent)} of {n} data sets."]
+        if sent:
+            parts.append(f"Sent: {', '.join(sent)}.")
+        if failed:
+            parts.append(f"Not sent: {', '.join(failed)}.")
+        if unknown:
+            parts.append(f"Not known yet: {', '.join(unknown)}.")
+        return {"kind": "partly", "text": " ".join(parts)}
+
+    def view(self) -> dict:
+        current = next((s for s in self.items if s.state == "sending"), None)
+        return {
+            "state": self.state,
+            "cancelling": self.cancel.is_set() and self.state == "running",
+            "current": current.item.table if current else None,
+            "items": [s.view() for s in self.items],
+            "summary": self.summary(),
+            "destination": self.review.destination(),
+        }

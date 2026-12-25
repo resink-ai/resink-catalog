@@ -88,11 +88,16 @@ def test_without_an_invitation_the_app_says_nothing_of_the_cloud_and_connects_no
     assert web.get("/api/v1/overview").json()["recent_pushes"] == []
     for method, path in [
         ("GET", f"/api/v1/tables/{T}/push"),
-        ("POST", f"/api/v1/tables/{T}/push"),
+        ("POST", "/api/v1/cloud/review"),
+        ("POST", "/api/v1/cloud/send"),
+        ("GET", "/api/v1/cloud/send"),
+        ("POST", "/api/v1/cloud/send/cancel"),
+        ("POST", "/api/v1/cloud/send/check"),
         ("POST", "/api/v1/cloud/login"),
         ("POST", "/api/v1/cloud/logout"),
     ]:
-        r = web.request(method, path)
+        body = {"tables": [T]} if path.endswith("review") else {"review_id": "r1"} if path.endswith("send") else None
+        r = web.request(method, path, json=body if method == "POST" else None)
         assert r.status_code == 404, (path, r.text)
         assert r.json()["detail"] == NO_INVITATION
     for path in ("/api/v1/tables", f"/api/v1/tables/{T}", "/api/v1/sources", "/api/v1/questions", "/api/v1/meta"):
@@ -110,7 +115,7 @@ def test_an_earlier_sign_in_without_an_invitation_stays_off(web, cloud, store, c
     seen = request.getfixturevalue("no_network")
     assert web.get("/api/v1/cloud").json() == {"invited": False, "signed_in": False}
     assert web.get(f"/api/v1/tables/{T}/push").status_code == 404
-    assert web.post(f"/api/v1/tables/{T}/push").status_code == 404
+    assert web.post("/api/v1/cloud/review", json={"tables": [T]}).status_code == 404
     assert seen == []
 
 

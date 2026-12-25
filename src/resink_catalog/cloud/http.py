@@ -18,7 +18,9 @@ from urllib.parse import urlsplit
 import httpcore2
 import httpx2
 
-RETRY_STATUSES = (429, 503)
+# 503 and 429 from the service; 502 and 520-524 from Cloudflare in front of it (the preview): retried alike
+RETRY_STATUSES = (429, 502, 503, 520, 521, 522, 523, 524)
+GATEWAY_STATUSES = (502, 520, 521, 522, 523, 524)  # at the commit: the cloud may have saved; ask, never "Not sent"
 FINAL_CODES = ("daily_limit",)  # a 429 that waiting a few minutes does not change: decided by code, never retried
 FINAL_REASONS = ("disk_space",)  # a 503 that is no outage: the service is short of disk space; said, never retried
 RETRY_BUDGET_SECONDS = 300.0
@@ -46,6 +48,21 @@ class RequestMaybeSent(CloudError):
     """The request may have reached the server, but no complete answer came back: its outcome is unknown."""
 
 
+class Unreachable(CloudError):
+    """An answer that is not the service's: an HTML page (Cloudflare, a captive portal, a proxy) or a redirect,
+    whatever its status. Its body is never shown, and a 403 page is not a refusal of the role."""
+
+    def __init__(self, status: int):
+        super().__init__(
+            "the cloud could not be reached", {"title": "Cloud not reached", "code": "unreachable"}, status
+        )
+
+
+def not_the_service(r: httpx2.Response) -> bool:
+    ctype = r.headers.get("Content-Type", "").split(";")[0].strip().lower()
+    return 300 <= r.status_code < 400 or ctype in ("text/html", "application/xhtml+xml")
+
+
 def problem_lines(problem: dict) -> list[str]:
     """`title`, `detail` and the first `resolution`, verbatim."""
     lines = [f"error: {problem.get('title', 'error')}" + (f" ({problem['code']})" if problem.get("code") else "")]
@@ -61,6 +78,8 @@ def problem_lines(problem: dict) -> list[str]:
 def problem_of(r: httpx2.Response) -> dict:
     """The problem document of an error response. Accounts' token endpoint answers OAuth errors
     (`{"error", "error_description"}`, RFC 6749 section 5.2); they are mapped onto the same fields."""
+    if not_the_service(r):
+        return {"title": "Cloud not reached", "code": "unreachable", "status": r.status_code}  # never the page
     try:
         body = r.json()
     except ValueError:
@@ -370,6 +389,8 @@ class Api:
                 raise RequestMaybeSent(f"lost the connection to {self.base_url}: {e}") from e
             if not once and r.status_code in RETRY_STATUSES and not is_final(r) and backoff.wait(retry_after(r)):
                 continue
+            if not_the_service(r):
+                raise Unreachable(r.status_code)
             if r.status_code == 401 and self.refresh is not None and not refreshed:
                 refreshed = True
                 self.refresh(sent_token)
