@@ -202,6 +202,11 @@ def bad_name(name: str) -> str:
     )
 
 
+def and_nothing_changed(why: str) -> str:
+    """A refusal before anything was saved, with "Nothing changed in the cloud." said once."""
+    return why if NOTHING_CHANGED in why else f"{why} {NOTHING_CHANGED}"
+
+
 def refused(e: CloudError, *, where: str = "app", workspace: str = "", cloud: str = "", local: str = "") -> str:
     """The reason a data set was not sent, and what to do, in one or two sentences, without "Not sent" doubled."""
     p, code = e.problem or {}, e.code

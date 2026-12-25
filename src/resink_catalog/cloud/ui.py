@@ -29,7 +29,7 @@ from .push import (
 )
 from .review import UNKNOWN, receipt, review
 from .signin import Device, cloud_urls, login, logout
-from .words import CANCELLED, NOTHING_CHANGED, refused
+from .words import CANCELLED, NOTHING_CHANGED, and_nothing_changed, refused
 
 CLOUD_TRANSPORT = None  # tests put a fake cloud (an httpx transport) here; None is the network
 STORE = None  # tests put a file-based token store here; None is the OS credential store
@@ -360,7 +360,7 @@ class SendJob:
                 why = refused(
                     e, where="app", workspace=rev.workspace_name or "", cloud=item.cloud_name, local=item.table
                 )
-                s.state, s.reason = "not_sent", f"{why} {NOTHING_CHANGED}"
+                s.state, s.reason = "not_sent", and_nothing_changed(why)
             return
         except Exception as e:  # never leave the page waiting for a thread that died
             s.state, s.reason = "not_sent", f"Not sent: {type(e).__name__}: {e}"

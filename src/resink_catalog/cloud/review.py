@@ -21,6 +21,7 @@ from .words import (
     NOTHING_FIRST,
     PREVIEW,
     SAME,
+    and_nothing_changed,
     bad_name,
     blocked,
     choose_name,
@@ -285,7 +286,7 @@ def send_outcome(
     why = refused(e, where=where, workspace=workspace, cloud=cloud or report.cloud_name, local=local)
     if report.committed_through is not None:
         return "not_sent", part_saved(why, local)
-    return "not_sent", why if NOTHING_CHANGED in why else f"{why} {NOTHING_CHANGED}"
+    return "not_sent", and_nothing_changed(why)
 
 
 def query_for(cloud_table: str) -> str:

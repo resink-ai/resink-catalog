@@ -275,4 +275,5 @@ def test_short_of_disk_space_in_the_app_is_not_sent_never_not_known(web, cloud):
     (item,) = j["items"]
     assert item["state"] == "not_sent" and j["summary"]["kind"] == "not_sent"
     assert item["reason"].startswith("Not sent: the cloud is short of disk space right now")
+    assert item["reason"].count("Nothing changed in the cloud.") == 1  # said once
     assert cloud.patch_bytes == 0 and no_table_byte(cloud) and local(web) == before
