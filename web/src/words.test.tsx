@@ -63,6 +63,7 @@ test("the same file again says Already up to date, not that it was imported", as
   routes({
     "GET /api/v1/roots": [root],
     "GET /api/v1/sources": [source({ changed_since_import: true })],
+    "POST /api/v1/sources/replacements": [],
     "POST /api/v1/sources/import": [{ source_id: 5, path: "/d/orders.csv", table: "shop.orders", outcome: "unchanged", rows: 3, error: null, notes: [], question: null }],
   });
   render(<FoldersView go={() => {}} />);

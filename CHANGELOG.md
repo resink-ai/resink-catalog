@@ -15,6 +15,12 @@
   the value: `orders.csv, line 3: "abc" is not an amount (amount_usd). shop.orders is kept as it was. Correct the
   file and import again.` An unreadable file: `orders.csv could not be read as a CSV file.` (also Parquet and
   SQLite). The engine's own words follow after `\nDetails: `. No error advises dropping a data set any more.
+- **What an import replaces is known first.** `POST /api/v1/sources/replacements` (`{"root": ...}` or
+  `{"source_ids": [...]}`) lists the imports that would replace rows of a data set, each with the rows it replaces;
+  the page shows them with Replace and Cancel. A file preview has `into` (`exists`, `mode`, `rows`): a new data set,
+  or the rows it replaces or adds to.
+- **A preview with other column types saves nothing**: `POST /api/v1/sources/{id}/preview` with `column_types`
+  shows the file read with them; only an import saves them. Close and Cancel in the Review panel throw them away.
 - **Query results name the data sets that have no rows at all**: `empty_tables` in `POST /api/v1/query` (not in
   the MCP tool `query_sql`).
 - **A file is "changed" only when its content is**: a file saved again with the same content is no longer marked

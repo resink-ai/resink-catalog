@@ -100,7 +100,7 @@ test("a data set that cannot be pushed says why under Cloud", async () => {
   expect(await screen.findByText(/cannot be pushed yet: delete files/)).toBeInTheDocument();
 });
 
-test("changing a column type saves it, refreshes the preview and imports with the change", async () => {
+test("changing a column type refreshes the preview; only the import saves it", async () => {
   const source = { id: 7, path: "/d/s.csv", format: "csv", target_table: "d.s", mode: "overwrite", status: "proposed", error: null, rows: null, column_types: {} };
   const preview = (type: string) => ({
     source,
@@ -115,10 +115,7 @@ test("changing a column type saves it, refreshes the preview and imports with th
   let current = "long";
   const f = routes({
     "GET /api/v1/sources/7/preview": () => preview(current),
-    "POST /api/v1/sources/7/types": (_u: string, init?: RequestInit) => {
-      current = JSON.parse(String(init?.body)).column_types.id ?? "long";
-      return source;
-    },
+    "POST /api/v1/sources/7/preview": (_u: string, init?: RequestInit) => preview(JSON.parse(String(init?.body)).column_types.id ?? current),
     "POST /api/v1/sources/import": [{ source_id: 7, path: "/d/s.csv", table: "d.s", outcome: "created", rows: 1, error: null }],
   });
   const done = vi.fn();
@@ -134,6 +131,7 @@ test("changing a column type saves it, refreshes the preview and imports with th
   await waitFor(() => expect(done).toHaveBeenCalled());
   const importCall = f.mock.calls.find((c) => String(c[0]).endsWith("/sources/import"))!;
   expect(JSON.parse(String((importCall[1] as RequestInit).body))).toEqual({ source_id: 7, column_types: { id: "string" } });
+  expect(f.mock.calls.some((c) => String(c[0]).endsWith("/types"))).toBe(false); // only the import saves them
 });
 
 test("the theme button cycles and sets the attribute on the page", async () => {
@@ -455,6 +453,7 @@ test("the folders view lists the notes of an import under the count", async () =
   routes({
     "GET /api/v1/roots": [{ id: 1, path: "/d", name: "d", last_scan: null, counts: { proposed: 1 } }],
     "GET /api/v1/sources": [src],
+    "POST /api/v1/sources/replacements": [],
     "POST /api/v1/sources/import": [{ source_id: 1, path: src.path, table: "d.film", outcome: "created", rows: 1, error: null, notes: [note] }],
   });
   render(<FoldersView go={() => {}} />);
@@ -596,6 +595,7 @@ test("Folders marks a file that changed after it was imported, and the Home link
   const f = routes({
     "GET /api/v1/roots": [{ id: 1, path: "/d", name: "d", last_scan: null, counts: { imported: 2 } }],
     "GET /api/v1/sources": [mk(1, "a.csv", false), mk(2, "b.csv", true)],
+    "POST /api/v1/sources/replacements": [],
     "POST /api/v1/sources/import": [{ source_id: 2, path: "/d/b.csv", table: "d.b", outcome: "updated", rows: 3, error: null }],
   });
   render(<FoldersView go={() => {}} search="?source=2" />);

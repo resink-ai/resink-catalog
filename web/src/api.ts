@@ -191,7 +191,11 @@ export type Preview = {
   error: string | null;
   notes?: string[];
   question?: Question | null; // the file waits for this answer; the columns and rows are read without it
+  /** What the import does to its data set: new (`exists` false), replaces its `rows` (overwrite) or adds to them. */
+  into?: { table: string; mode: string; exists: boolean; rows: number };
 };
+/** An import that would replace the rows of a data set: shown first, with Replace and Cancel. */
+export type Replacement = { source_id: number; path: string; member: string; table: string; rows: number };
 export type ImportResult = {
   source_id: number;
   path: string;
@@ -295,7 +299,11 @@ export const api = {
   /** The files that wait for an answer before they import. */
   questions: () => call<Source[]>("GET", "/api/v1/questions"),
   addFolder: (path: string) => call<Source[]>("POST", "/api/v1/roots", { path }),
-  preview: (id: number) => call<Preview>("GET", `/api/v1/sources/${id}/preview`),
+  /** With `column_types`, the file read with those types; they are not saved (only an import saves them). */
+  preview: (id: number, column_types?: Record<string, string>) =>
+    column_types ? call<Preview>("POST", `/api/v1/sources/${id}/preview`, { column_types }) : call<Preview>("GET", `/api/v1/sources/${id}/preview`),
+  /** The imports of these sources, or of a folder's proposal, that would replace rows of a data set. */
+  replacements: (of: { source_ids: number[] } | { root: string }) => call<Replacement[]>("POST", "/api/v1/sources/replacements", of),
   setTypes: (id: number, column_types: Record<string, string>) =>
     call<Source>("POST", `/api/v1/sources/${id}/types`, { column_types }),
   importSource: (id: number, column_types?: Record<string, string>) =>

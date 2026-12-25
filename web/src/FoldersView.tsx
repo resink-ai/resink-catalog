@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, changedTypes, TYPE_NAMES, type ImportResult, type Preview, type Question, type Root, type Source } from "./api";
+import { api, changedTypes, TYPE_NAMES, type ImportResult, type Preview, type Question, type Replacement, type Root, type Source } from "./api";
 import { Badge, DataTable, ErrorNote, ErrorText, statusTone, statusWords, typeWords } from "./components";
 import { bookLines, fileName, isWorkbook, memberWords, partsWords, plural, sourceName } from "./format";
 import { addPlace, useDroppedPaths } from "./desktop";
@@ -43,6 +43,8 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  // imports that replace rows of a data set wait here for Replace or Cancel; new data sets and added months do not
+  const [confirm, setConfirm] = useState<{ replaces: Replacement[]; run: () => Promise<ImportResult[]> } | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -100,6 +102,19 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
     }
   };
 
+  const importChecked = (of: Parameters<typeof api.replacements>[0], run: () => Promise<ImportResult[]>) =>
+    void guard(async () => {
+      setConfirm(null);
+      const replaces = await api.replacements(of);
+      if (replaces.length) setConfirm({ replaces, run });
+      else summarize(await run());
+    });
+  const replace = (run: () => Promise<ImportResult[]>) =>
+    void guard(async () => {
+      setConfirm(null);
+      summarize(await run());
+    });
+
   // a folder is looked at (nothing imported until confirmed); a file is imported at once
   const addPaths = (paths: string[], kind?: "folder" | "file") =>
     void guard(async () => {
@@ -128,6 +143,23 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
       <PathChooser onPath={(p, kind) => addPaths([p], kind)} busy={busy} label="Folder on this computer" placeholder="/home/me/exports" submit="Find files" />
       {notice && <p role="status" className="notice" style={{ whiteSpace: "pre-line" }}>{notice}</p>}
       <ErrorNote error={error} />
+      {confirm && (
+        <section role="alertdialog" aria-label="Replace data" className="card warn-note">
+          {confirm.replaces.map((r) => (
+            <p key={r.source_id}>
+              {sourceName(r.path, r.member)} replaces the {plural(r.rows, "row")} of {r.table}. The earlier version is kept.
+            </p>
+          ))}
+          <div className="row">
+            <button className="primary" disabled={busy} onClick={() => replace(confirm.run)}>
+              Replace
+            </button>
+            <button disabled={busy} onClick={() => setConfirm(null)}>
+              Cancel
+            </button>
+          </div>
+        </section>
+      )}
       {!loaded && !error && <p className="muted">Loading…</p>}
       {loaded && roots.length === 0 && <p className="muted">No folders added yet. Add a folder of Excel, CSV, Parquet or SQLite files.</p>}
       {roots.map((root) => {
@@ -198,7 +230,7 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
               {s.status === "imported" && s.changed_since_import && (
                 <button
                   disabled={busy}
-                  onClick={() => void guard(async () => summarize(await api.importSource(s.id)))}
+                  onClick={() => importChecked({ source_ids: [s.id] }, () => api.importSource(s.id))}
                   aria-label={`Import ${fileName(s.path)} again`}
                 >
                   Import again
@@ -249,7 +281,7 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
                 )}
               </div>
               {pending.length > 0 && (
-                <button className="primary" disabled={busy} onClick={() => void guard(async () => summarize(await api.importFolder(root.path)))}>
+                <button className="primary" disabled={busy} onClick={() => importChecked({ root: root.path }, () => api.importFolder(root.path))}>
                   Import {partsWords(pending)}
                 </button>
               )}
@@ -318,7 +350,7 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
               </details>
             )}
             {mine.filter((s) => s.id === open).map((s) => (
-              <SourceReview key={s.id} source={s} onDone={(r) => { setOpen(null); summarize(r); void refresh(); }} />
+              <SourceReview key={s.id} source={s} onDone={(r) => { setOpen(null); summarize(r); void refresh(); }} onCancel={() => setOpen(null)} />
             ))}
           </section>
         );
@@ -371,7 +403,17 @@ export function ChooseName({ source, onDone }: { source: Source; onDone: () => v
   );
 }
 
-export function SourceReview({ source, onDone }: { source: Source; onDone: (r: ImportResult[]) => void }) {
+/** What importing the file does to its data set, said before the import: new, replaced (the earlier version kept) or added to. */
+export function intoWords(into: NonNullable<Preview["into"]>, rows: number | undefined): string {
+  const n = rows === undefined ? "the file's rows" : rows.toLocaleString();
+  if (!into.exists) return `New data set ${into.table}`;
+  if (into.mode === "append") return `Adds ${rows === undefined ? n : plural(rows, "row")} to ${into.table}, which has ${into.rows.toLocaleString()}.`;
+  if (into.rows === 0) return `Fills ${into.table}, which has no rows, with ${n}.`;
+  return `Replaces the ${plural(into.rows, "row")} of ${into.table} with ${n}. The earlier version is kept.`;
+}
+
+/** Type changes stay in the panel until Import: Cancel (or Close) throws them away. */
+export function SourceReview({ source, onDone, onCancel }: { source: Source; onDone: (r: ImportResult[]) => void; onCancel?: () => void }) {
   const [preview, setPreview] = useState<Preview | null>(null);
   const [types, setTypes] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
@@ -401,8 +443,7 @@ export function SourceReview({ source, onDone }: { source: Source; onDone: (r: I
     setTypes(next);
     setBusy(true);
     try {
-      await api.setTypes(source.id, changedTypes(preview.columns.map((c) => ({ ...c, type: next[c.name] ?? c.type }))));
-      setPreview(await api.preview(source.id));
+      setPreview(await api.preview(source.id, changedTypes(preview.columns.map((c) => ({ ...c, type: next[c.name] ?? c.type })))));
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -412,6 +453,7 @@ export function SourceReview({ source, onDone }: { source: Source; onDone: (r: I
 
   return (
     <div className="review" role="region" aria-label={`Review ${fileName(source.path)}${source.member ? ` ${source.member}` : ""}`}>
+      {preview.into && <p className="into"><strong>{intoWords(preview.into, preview.total_rows)}</strong></p>}
       <h3>What each column holds</h3>
       <p className="muted">{preview.total_rows ?? "?"} rows. The app guessed what each column holds; change any that are wrong.</p>
       <ErrorNote error={preview.error} />
@@ -443,6 +485,11 @@ export function SourceReview({ source, onDone }: { source: Source; onDone: (r: I
         <button className="primary" onClick={() => void doImport()} disabled={busy}>
           Import this file
         </button>
+        {onCancel && (
+          <button onClick={onCancel} disabled={busy}>
+            Cancel
+          </button>
+        )}
         {Object.keys(changes).length > 0 && <span className="muted">with {plural(Object.keys(changes).length, "column")} changed</span>}
       </div>
     </div>

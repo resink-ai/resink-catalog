@@ -775,11 +775,14 @@ class Catalog:
             raise ImportErrorForUser(f"unknown source {source_id}")
         return _source_dict(row)
 
-    def preview(self, source_id: int, limit: int = 20) -> dict:
-        """What importing this source would produce: inferred types, the user's overrides and sample rows."""
+    def preview(self, source_id: int, limit: int = 20, column_types: dict[str, str] | None = None) -> dict:
+        """What importing this source would produce: inferred types, the user's overrides and sample rows, and
+        `into`: whether it makes a new data set, replaces its rows or adds to them. `column_types` (not saved)
+        shows the file with other types than the saved ones: only an import saves them."""
         src = self.source(source_id)
         out: dict[str, Any] = {"source": src, "columns": [], "rows": [], "error": None, "notes": []}
         out["question"] = None
+        out["into"] = self.into(src)
         try:
             try:
                 inferred, out["notes"] = self._read_source(src)
@@ -789,7 +792,7 @@ class Catalog:
         except (ReadError, OSError) as e:
             out["error"] = str(e)
             return out
-        overrides = src["column_types"] or {}
+        overrides = (src["column_types"] or {}) if column_types is None else self._valid_types(column_types)
         out["columns"] = [
             {"name": f.name, "inferred": type_name(f.type), "type": overrides.get(f.name, type_name(f.type))}
             for f in inferred.schema
@@ -803,13 +806,52 @@ class Catalog:
         out["rows"] = json.loads(json.dumps(shown.slice(0, limit).to_pylist(), default=str))
         return out
 
-    def set_types(self, source_id: int, column_types: dict[str, str]) -> dict:
-        """Save the user's column type choices for a source; they are used by every import of it."""
+    @staticmethod
+    def _valid_types(column_types: dict[str, str]) -> dict[str, str]:
         from .readers import TYPE_NAMES
 
         bad = {c: t for c, t in column_types.items() if t not in TYPE_NAMES}
         if bad:
             raise ImportErrorForUser(f"unknown type {bad}; choose one of {', '.join(TYPE_NAMES)}")
+        return column_types
+
+    def into(self, src) -> dict:
+        """What an import of the source does to its data set: `exists` false makes it new; else `mode` overwrite
+        replaces its `rows`, append adds to them."""
+        out = {"table": src["target_table"], "mode": src["mode"], "exists": False, "rows": 0}
+        try:
+            table = self.iceberg.load_table(split_name(src["target_table"]))
+        except NoSuchTableError:
+            return out
+        snap = table.current_snapshot()
+        out["exists"] = True
+        out["rows"] = int(snap.summary["total-records"]) if snap and snap.summary else 0
+        return out
+
+    def replacements(self, source_ids: list[int] | None = None, root: Path | str | None = None) -> list[dict]:
+        """The imports among these sources (or the files `import_folder(root)` would import) that replace rows of
+        a data set: each with `source_id`, `path`, `member`, `table` and the `rows` it replaces. The page shows
+        them first, with Replace and Cancel; a new data set or an added month needs no extra click."""
+        if root is not None:
+            path = str(Path(root).expanduser().resolve())
+            with closing(self._conn()) as conn:
+                r = conn.execute("SELECT id FROM data_roots WHERE path = ?", (path,)).fetchone()
+            todo = [s for s in self.sources() if r is not None and s["root_id"] == r["id"] and s["status"] in PENDING]
+        else:
+            todo = [self.source(i) for i in source_ids or []]
+        out = []
+        for s in todo:
+            into = self.into(s)
+            if into["exists"] and into["mode"] != "append" and into["rows"] > 0:
+                out.append(
+                    {"source_id": s["id"], "path": s["path"], "member": s["member"], "table": into["table"]}
+                    | {"rows": into["rows"]}
+                )
+        return out
+
+    def set_types(self, source_id: int, column_types: dict[str, str]) -> dict:
+        """Save the user's column type choices for a source; they are used by every import of it."""
+        column_types = self._valid_types(column_types)
         self.source(source_id)
         with closing(self._conn()) as conn, conn:
             conn.execute(

@@ -97,6 +97,11 @@ class NoteBody(BaseModel):
     body: str
 
 
+class ReplacementsBody(BaseModel):
+    root: str | None = None
+    source_ids: list[int] | None = None
+
+
 class TypesBody(BaseModel):
     column_types: dict[str, str]
 
@@ -363,6 +368,18 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
     @app.get("/api/v1/sources/{source_id}/preview")
     def source_preview(source_id: int, limit: int = 20) -> dict:
         return catalog().preview(source_id, max(1, min(limit, 200)))
+
+    @app.post("/api/v1/sources/{source_id}/preview")
+    def source_preview_with(source_id: int, body: TypesBody, limit: int = 20) -> dict:
+        """The preview with other column types than the saved ones, without saving them (only an import does)."""
+        return catalog().preview(source_id, max(1, min(limit, 200)), body.column_types)
+
+    @app.post("/api/v1/sources/replacements")
+    def replacements(body: ReplacementsBody) -> list[dict]:
+        """The imports of these sources (or of a folder's proposal) that would replace rows of a data set."""
+        if (body.root is None) == (body.source_ids is None):
+            raise HTTPException(400, "give exactly one of `root` or `source_ids`")
+        return catalog().replacements(body.source_ids, body.root)
 
     @app.post("/api/v1/tables/{name}/rename")
     def rename_table(name: str, body: RenameBody) -> dict:
