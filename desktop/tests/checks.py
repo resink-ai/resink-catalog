@@ -2003,6 +2003,143 @@ def check_token_not_logged():
     )
 
 
+A_NAMES = ["Åsa Lindqvist", "Zoë Marchetti", "Ignacio Fernández"]  # the A files' customers (make_fixtures.py)
+A_TOTAL = "select count(*), sum(amount) from a.orders"
+
+
+def a_totals(app: App, as_of: dict | None = None) -> list:
+    body = {"sql": A_TOTAL, **({"as_of": as_of} if as_of else {})}
+    r = api(app.port, app.token(), "/api/v1/query", body)["rows"][0]
+    return [int(r[0]), None if r[1] is None else f"{float(r[1]):.2f}"]
+
+
+def import_a(app: App, folder: Path) -> None:
+    api(app.port, app.token(), "/api/v1/roots", {"path": str(folder)})
+    api(app.port, app.token(), "/api/v1/sources/import", {"root": str(folder)}, timeout=300)
+
+
+def check_backup_elsewhere():
+    """Back up in the installed app, restore into a second place (another folder, its name with a space, as on
+    another computer): the A and B totals are the same, now and in the earlier version (ticket E07)."""
+    folder = Path(ARGS.scratch) / "A files"
+    shutil.rmtree(folder, ignore_errors=True)
+    shutil.copytree(Path(ARGS.fixtures) / "a", folder)
+    home_a = fresh_home("backup-a")
+    home_b = Path(ARGS.scratch) / "another place" / "Resink data"
+    shutil.rmtree(home_b.parent, ignore_errors=True)
+    home_b.mkdir(parents=True)
+    backups = Path(ARGS.scratch) / "backups not made yet"
+    shutil.rmtree(backups, ignore_errors=True)
+    a = b = None
+    try:
+        a = App(home_a, "backup-a")
+        a.wait_ready()
+        import_a(a, folder)
+        first = a_totals(a)
+        with open(folder / "orders.csv", "a", encoding="utf-8") as f:  # the next export: a fourth order
+            f.write("4,Åsa Lindqvist,4.00\n")
+        api(a.port, a.token(), "/api/v1/sources/scan", {"apply": True}, timeout=300)
+        now = a_totals(a)
+        snaps = api(a.port, a.token(), "/api/v1/tables/a.orders")["snapshots"]
+        earlier = {"a.orders": snaps[0]["snapshot_id"]}
+        before = a_totals(a, earlier)
+        made = api(a.port, a.token(), "/api/v1/backup", {"path": str(backups), "make": True}, timeout=300)
+        a.quit()
+        b = App(home_b, "backup-b")
+        b.wait_ready()
+        check = api(b.port, b.token(), "/api/v1/restore/check", {"path": made["folder"]})
+        api(b.port, b.token(), "/api/v1/restore", {"path": made["folder"]}, timeout=300)
+        after_now, after_before = a_totals(b), a_totals(b, earlier)
+        ok = (
+            first == [3, "6.00"]
+            and now == [4, "10.00"]
+            and before == first
+            and check.get("elsewhere") is True
+            and (after_now, after_before) == (now, before)
+        )
+        record(
+            "backup in the app, restored into another place: the same totals now and in the earlier version",
+            ok,
+            f"A: {first} first, {now} now, {before} in the earlier version; backup {Path(made['folder']).name} "
+            f"({made['files']} files); B ({home_b.parent.name}/{home_b.name}): check says elsewhere "
+            f"{check.get('elsewhere')}, {after_now} now, {after_before} in the earlier version",
+        )
+    finally:
+        for x in (a, b):
+            if x is not None and x.p.poll() is None:
+                x.quit()
+        kill_all()
+
+
+def check_logs_clean():
+    """The app's log folder (desktop.log, engine.log) holds no secrets (the access tokens), no values from the
+    person's files (the A customers) and no full paths (the homes, the scratch folder, the person's home folder)."""
+    tokens = {h.read_text().strip() for h in Path(ARGS.scratch).rglob("token") if h.is_file()}
+    paths = {str(Path(ARGS.scratch).resolve()), str(Path.home())}
+    found: dict[str, list[str]] = {"secret": [], "value": [], "path": []}
+    files = [f for f in log_dir().rglob("*") if f.is_file()] if log_dir().exists() else []
+    for f in files:
+        text = f.read_text(encoding="utf-8", errors="replace")
+        for tok in tokens:
+            if tok and tok in text:
+                found["secret"].append(f.name)
+        for name in A_NAMES:
+            if name in text:
+                found["value"].append(f"{f.name}: {name}")
+        for line in text.splitlines():
+            for p in paths:
+                if p in line or p.replace("\\", "/") in line:
+                    found["path"].append(f"{f.name}: {line.strip()[:160]}")
+    record(
+        "the log folder holds no secrets, no values from the files and no full paths",
+        bool(files) and not any(found.values()),
+        f"{len(files)} files in the log folder ({', '.join(sorted(f.name for f in files))}); "
+        + "; ".join(f"{k}: {v[:3]}" for k, v in found.items() if v)
+        if any(found.values())
+        else f"{len(files)} files in the log folder ({', '.join(sorted(f.name for f in files))}): nothing found",
+    )
+
+
+def check_offline():
+    """The installed app on a machine with no network at all (the Linux check runs it in a container without one),
+    from its very first start: the A files are imported and read 3 orders, 6.00."""
+    import socket
+
+    reach = []
+    for host, port in (("1.1.1.1", 443), ("8.8.8.8", 53)):
+        try:
+            socket.create_connection((host, port), timeout=3).close()
+            reach.append(f"{host}:{port} reachable")
+        except OSError:
+            pass
+    try:
+        socket.getaddrinfo("github.com", 443)
+        reach.append("github.com resolves")
+    except OSError:
+        pass
+    folder = Path(ARGS.scratch) / "A files offline"
+    shutil.rmtree(folder, ignore_errors=True)
+    shutil.copytree(Path(ARGS.fixtures) / "a", folder)
+    wipe_webview_data()  # the very first start: no webview cache either
+    app = App(fresh_home("offline"), "offline")
+    try:
+        ready = app.wait_ready()
+        got = None
+        if ready is not None:
+            import_a(app, folder)
+            got = a_totals(app)
+        record(
+            "with no network at all, from the first start: the A files give 3 orders and 6.00",
+            not reach and got == [3, "6.00"],
+            ("network: " + ", ".join(reach) if reach else "no network (no route, no name lookup)")
+            + f"; UI after {ready}s; {got}",
+        )
+    finally:
+        if app.p.poll() is None:
+            app.quit()
+        kill_all()
+
+
 def check_engine_in_use():
     """Windows: Claude keeps `resink-catalog-engine.exe mcp` of the installed engine running, so an upgrade cannot
     replace the engine's files. The installer (shell/src-tauri/windows/hooks.nsh) must notice, never stop that
@@ -2274,7 +2411,12 @@ def main():
         "inuse": check_engine_in_use,
         "previous": check_previous_version,
         "token": check_token_not_logged,
+        "backup": check_backup_elsewhere,
+        "logs": check_logs_clean,  # last: the log folder after every check
+        "offline": (lambda: None),  # only on its own: --only offline, where there is no network
     }
+    if ARGS.only == "offline":
+        checks["offline"] = check_offline
     only = [x for x in ARGS.only.split(",") if x]
     for name, fn in checks.items():
         if only and name not in only:
