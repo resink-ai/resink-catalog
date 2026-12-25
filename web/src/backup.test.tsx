@@ -67,9 +67,24 @@ test("Back up now into a folder that does not exist yet says so, and makes it on
   expect(posts).toEqual([{ path: "/new/place" }, { path: "/new/place", make: true }]);
 });
 
-test("a backup from another computer says, after the restore, to sign in and connect Claude again", async () => {
+test("a backup from another computer, without a cloud invitation: connect Claude again, and no cloud word", async () => {
   const check = { created_at: "2026-12-20T08:00:00+00:00", data_sets: 3, files: 9, size_bytes: 1024, elsewhere: true };
-  routes({ "GET /api/v1/backup": state(), "POST /api/v1/restore/check": check, "POST /api/v1/restore": { restored: check, moved_aside: null } });
+  routes({ "GET /api/v1/cloud": { invited: false, signed_in: false }, "GET /api/v1/backup": state(), "POST /api/v1/restore/check": check, "POST /api/v1/restore": { restored: check, moved_aside: null } });
+  const { container } = render(<Settings theme="system" setTheme={() => {}} />);
+  await userEvent.type(await screen.findByLabelText("Backup folder"), "/b/Resink Catalog backup 2026-12-20");
+  await userEvent.click(screen.getByRole("button", { name: "Choose a backup…" }));
+  await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Replace my data" }));
+  const restoreCard = screen.getByRole("heading", { name: "Restore" }).closest("section")!;
+  expect(await within(restoreCard).findByText(/Restored the state of/)).toHaveTextContent(
+    "Connect Claude again on this computer: the connection is not part of a backup.",
+  );
+  container.querySelector("details.invitation")?.remove(); // "I have an invitation", closed: the one place allowed
+  expect(container.textContent).not.toMatch(/cloud|invit|sign in|push|send/i);
+});
+
+test("a backup from another computer, with a cloud invitation, says to sign in and connect Claude again", async () => {
+  const check = { created_at: "2026-12-20T08:00:00+00:00", data_sets: 3, files: 9, size_bytes: 1024, elsewhere: true };
+  routes({ "GET /api/v1/cloud": { invited: true, invitation: "https://cloud.test", signed_in: false, login: { state: "idle" } }, "GET /api/v1/backup": state(), "POST /api/v1/restore/check": check, "POST /api/v1/restore": { restored: check, moved_aside: null } });
   render(<Settings theme="system" setTheme={() => {}} />);
   await userEvent.type(await screen.findByLabelText("Backup folder"), "/b/Resink Catalog backup 2026-12-20");
   await userEvent.click(screen.getByRole("button", { name: "Choose a backup…" }));

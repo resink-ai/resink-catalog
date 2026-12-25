@@ -87,7 +87,12 @@ export function Backup({ cloud = false }: { cloud?: boolean }) {
       setPending(null);
       const r = p.kind === "backup" ? await api.restore(p.path) : await api.goBack(p.aside.name);
       const kept = r.moved_aside ? " What you had before is kept below, under Earlier states." : "";
-      const again = p.kind === "backup" && p.check.elsewhere ? " Sign in to the cloud and connect Claude again on this computer: they are not part of a backup." : "";
+      const again =
+        p.kind !== "backup" || !p.check.elsewhere
+          ? ""
+          : cloud
+            ? " Sign in to the cloud and connect Claude again on this computer: they are not part of a backup."
+            : " Connect Claude again on this computer: the connection is not part of a backup.";
       setDone({ card: "restore", text: `Restored the state of ${when(r.restored.created_at)}.${kept}${again}` });
       setRestored(true);
       await load();
