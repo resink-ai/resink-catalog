@@ -19,6 +19,22 @@ from resink_catalog.backup import MANIFEST, BackupError, backup, restore, verify
 from resink_catalog.relocate import Move, RelocateError, plan_move, read_avro, relocate, write_avro
 from resink_catalog.store import warehouse_location
 
+
+@pytest.fixture
+def tmp_path(tmp_path):
+    """On Windows, pytest's own folder (…\\pytest-of-<user>\\pytest-0\\<test name>) already uses about 100 of the
+    259 characters a path may have, and these tests nest a user name, an accented folder and a data folder in it:
+    the long-path refusal (tested on its own below) would stop them. A short folder in the temp folder instead."""
+    if os.name != "nt":
+        yield tmp_path
+        return
+    import tempfile
+
+    short = Path(tempfile.mkdtemp(prefix="e07-"))
+    yield short
+    shutil.rmtree(short, ignore_errors=True)
+
+
 APP_TABLES = ["data_roots", "data_sources", "answers", "notes", "tags", "saved_queries", "superseded", "push_state"]
 
 
