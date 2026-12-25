@@ -139,7 +139,7 @@ def test_a_backup_restores_into_another_folder_with_everything_the_same_and_the_
     assert not leftover
     with closing(sqlite3.connect(b / "catalog.db")) as db:
         assert all(
-            loc.startswith(warehouse_location(b / "warehouse"))
+            loc.startswith(warehouse_location(b.resolve() / "warehouse"))  # resolved: the long name on Windows
             for (loc,) in db.execute("SELECT metadata_location FROM iceberg_tables")
         )
     cat = Catalog(a)  # A still works as it was
@@ -247,7 +247,7 @@ def test_tables_that_name_their_folder_by_a_windows_short_name_are_moved_too():
         [r"C:\Users\RUNNER~1\R\warehouse/a/b/metadata/m.json", r"C:\Users\RUNNER~1\R\warehouse/c/d/metadata/n.json"],
     )
     assert move is not None
-    assert move.swap(r"C:\Users\RUNNER~1\R\warehouse/a/b/data/f.parquet").endswith("/x/z/warehouse/a/b/data/f.parquet")
+    assert move.swap(r"C:\Users\RUNNER~1\R\warehouse/a/b/data/f.parquet") == move.new + "/a/b/data/f.parquet"
 
 
 def test_table_properties_that_name_the_old_folder_are_moved_and_any_other_mention_stops_the_restore(
@@ -265,7 +265,7 @@ def test_table_properties_that_name_the_old_folder_are_moved_and_any_other_menti
     restore(bk, b)
     cat = Catalog(b)
     assert cat.iceberg.load_table(("shop", "dishes")).properties["write.data.path"] == (
-        warehouse_location(b / "warehouse") + "/shop/dishes/data"
+        warehouse_location(b.resolve() / "warehouse") + "/shop/dishes/data"
     )
     cat.close()
 
