@@ -84,12 +84,24 @@ MOVEFILE_REPLACE_EXISTING = 0x1
 MOVEFILE_WRITE_THROUGH = 0x8
 
 
-def _move_file_ex(src: str, dst: str, flags: int) -> None:
-    """Windows `MoveFileExW`; with MOVEFILE_WRITE_THROUGH it returns only once the move has been flushed to disk."""
-    import ctypes
+IN_USE_WINERRORS = (5, 32)  # access denied, sharing violation: a virus scanner or the indexer has a file open
+IN_USE_WAITS = (0.05, 0.1, 0.2, 0.4, 0.8, 1.5, 3.0)  # about 6 s in all, then the error stands
 
-    if not ctypes.windll.kernel32.MoveFileExW(src, dst, flags):  # type: ignore[attr-defined]
-        raise ctypes.WinError()  # type: ignore[attr-defined]
+
+def _move_file_ex(src: str, dst: str, flags: int) -> None:
+    """Windows `MoveFileExW`; with MOVEFILE_WRITE_THROUGH it returns only once the move has been flushed to disk.
+    Files just written are often opened for a moment by a virus scanner, which makes the move fail with a sharing
+    violation: it is tried again for a few seconds before the error is raised."""
+    import ctypes
+    import time
+
+    for wait in (*IN_USE_WAITS, None):
+        if ctypes.windll.kernel32.MoveFileExW(src, dst, flags):  # type: ignore[attr-defined]
+            return
+        err = ctypes.WinError()  # type: ignore[attr-defined]
+        if wait is None or err.winerror not in IN_USE_WINERRORS:
+            raise err
+        time.sleep(wait)
 
 
 def _move(src: Path, dst: Path, replace: bool) -> None:

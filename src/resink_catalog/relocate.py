@@ -145,13 +145,39 @@ def same_place(old_home: str, new_home: Path) -> bool:
     return PurePosixPath(old_home) == PurePosixPath(new_home.as_posix())
 
 
+def _warehouse_of(location: str) -> str | None:
+    """The warehouse a table metadata location names, as written: what comes before `<ns>/<table>/metadata/<file>`,
+    if that is a folder named `warehouse`."""
+    parts = re.split(r"[\\/]", location)
+    if len(parts) < 6 or parts[-2] != "metadata" or parts[-5].lower() != "warehouse":
+        return None
+    return location[: len(location) - sum(len(p) + 1 for p in parts[-4:])]
+
+
+def recorded_forms(old_home: str, metadata_locations: list[str]) -> list[str]:
+    """`old_forms(old_home)`, and the warehouse the tables themselves name when it is another name of the same
+    folder: on Windows a short name (`C:\\Users\\RUNNER~1` for `C:\\Users\\runneradmin`), anywhere a link. Taken
+    only when every such table names the one warehouse."""
+    forms = old_forms(old_home)
+    known = Moves(tuple(Move(f, "") for f in forms))
+    others: dict[str, str] = {}
+    for loc in metadata_locations:
+        if known.rest(loc) is not None:
+            continue
+        w = _warehouse_of(loc)
+        if w is None:
+            return forms
+        others.setdefault(_norm_windows(w) if _is_windows_home(w) else w, w)
+    return forms + list(others.values()) if len(others) == 1 else forms
+
+
 def plan_move(old_home: str, new_home: Path, metadata_locations: list[str]) -> Moves | None:
     """The move from the backup's home to `new_home`, or None for the same place (the files are then copied byte for
     byte). Refuses when a table is not in the backup's home in any form."""
     if same_place(old_home, new_home) or not metadata_locations:
         return None
     new = warehouse_location(new_home / "warehouse")
-    moves = Moves(tuple(Move(form, new) for form in old_forms(old_home)))
+    moves = Moves(tuple(Move(form, new) for form in recorded_forms(old_home, metadata_locations)))
     for loc in metadata_locations:
         if moves.rest(loc) is None:
             raise RelocateError(

@@ -228,8 +228,26 @@ def test_locations_move_between_windows_and_posix_whatever_the_case_and_separato
         )
         assert move.swap("file:///x/y/warehouse/a/b/metadata/m.json") == "file:///x/z/warehouse/a/b/metadata/m.json"
         assert move.swap("/x/y/warehouse/c/d/m.json") == "file:///x/z/warehouse/c/d/m.json"  # both forms in one catalog
-    with pytest.raises(RelocateError, match="not in the data folder it records"):
-        plan_move("/x/y", Path("/x/z"), ["file:///other/warehouse/a/b/metadata/m.json"])
+    with pytest.raises(RelocateError, match="not in the data folder it records"):  # two other warehouses
+        plan_move(
+            "/x/y",
+            Path("/x/z"),
+            ["file:///other/warehouse/a/b/metadata/m.json", "file:///third/warehouse/c/d/metadata/m.json"],
+        )
+    with pytest.raises(RelocateError, match="not in the data folder it records"):  # not in a warehouse folder
+        plan_move("/x/y", Path("/x/z"), ["file:///x/y/elsewhere/a/b/metadata/m.json"])
+
+
+def test_tables_that_name_their_folder_by_a_windows_short_name_are_moved_too():
+    """Windows may hand a program `C:\\Users\\RUNNER~1` for `C:\\Users\\runneradmin`; the tables then record the short
+    name and the backup the long one. Another name of one folder: the tables still move."""
+    move = plan_move(
+        r"C:\Users\runneradmin\R",
+        Path("/x/z"),
+        [r"C:\Users\RUNNER~1\R\warehouse/a/b/metadata/m.json", r"C:\Users\RUNNER~1\R\warehouse/c/d/metadata/n.json"],
+    )
+    assert move is not None
+    assert move.swap(r"C:\Users\RUNNER~1\R\warehouse/a/b/data/f.parquet").endswith("/x/z/warehouse/a/b/data/f.parquet")
 
 
 def test_table_properties_that_name_the_old_folder_are_moved_and_any_other_mention_stops_the_restore(
@@ -465,3 +483,63 @@ def test_a_catalog_whose_tables_an_earlier_version_put_next_to_it_says_so_and_ma
     ):
         backup(home, tmp_path / "bk")
     assert not (tmp_path / "bk").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="links need extra rights on Windows; the short-name test covers it there")
+def test_a_catalog_opened_by_another_name_of_its_folder_restores_in_place_and_elsewhere(tmp_path):
+    """The tables record the folder as the catalog was opened (a link here, a short name on Windows); the backup
+    records it resolved. Both are one folder."""
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real, target_is_directory=True)
+    home = tmp_path / "link" / "Resink Catalog"
+    cat = Catalog(home)
+    cat.write_table("shop.t", pd.DataFrame({"a": [1, 2]}))
+    cat.write_table("shop.t", pd.DataFrame({"a": [3]}), mode="append")
+    versions = every_version(cat)
+    cat.close()
+    backup(home, tmp_path / "bk")
+    restore(tmp_path / "bk", home, replace=True)
+    restore(tmp_path / "bk", tmp_path / "b")
+    for h in (home, tmp_path / "b"):
+        cat = Catalog(h)
+        assert every_version(cat) == versions
+        cat.close()
+
+
+def test_a_file_another_program_holds_open_during_the_swap_gives_a_sentence_and_the_old_state(
+    shop_at_a, tmp_path, monkeypatch
+):
+    bk = tmp_path / "bk"
+    backup(shop_at_a, bk)
+    b = tmp_path / "b"
+    Catalog(b).close()
+    before = digest(b)
+    real, calls = backup_mod._rename, []
+
+    def held(a, dst):
+        calls.append(a)
+        if len(calls) == 2:
+            raise PermissionError(32, "The process cannot access the file because it is being used by another process")
+        real(a, dst)
+
+    monkeypatch.setattr(backup_mod, "_rename", held)
+    with pytest.raises(BackupError, match=r"another program has a file in it open .*the earlier state is back"):
+        restore(bk, b, replace=True)
+    monkeypatch.undo()
+    assert digest(b) == before
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the sharing violation is Windows' own")
+def test_on_windows_a_move_waits_for_a_file_held_open_for_a_moment(tmp_path):
+    import threading
+    import time
+
+    from resink_catalog.restore_journal import durable_rename
+
+    src = tmp_path / "stage"
+    src.mkdir()
+    f = open(src / "x.avro", "wb")  # noqa: SIM115 - held open on purpose, as a virus scanner would
+    threading.Thread(target=lambda: (time.sleep(0.5), f.close()), daemon=True).start()
+    durable_rename(src, tmp_path / "warehouse")
+    assert (tmp_path / "warehouse" / "x.avro").is_file()

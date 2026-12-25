@@ -33,7 +33,7 @@ from .ai_activity import in_use_message
 from .catalog import Catalog
 from .home import SCHEMA_VERSION
 from .lock import OPEN_ELSEWHERE, CatalogInUse, CatalogLock
-from .relocate import RelocateError, plan_move, relocate, staged_counts, table_counts
+from .relocate import Move, Moves, RelocateError, plan_move, recorded_forms, relocate, staged_counts, table_counts
 from .restore_journal import JOURNAL, cleanup, durable_rename, fsync_dir, fsync_tree, recover, rollback, write_journal
 
 BACKUP_FORMAT = 1
@@ -285,25 +285,28 @@ def _stage(src: Path, stage: Path, manifest: dict, home: Path | None = None) -> 
             previous = [r[0] for r in c.execute("SELECT previous_metadata_location FROM iceberg_tables") if r[0]]
     except sqlite3.OperationalError:
         previous = []
+    # Every table's metadata file is in the backup: each location, relative to the warehouse it names, is listed.
+    fold = (lambda x: x.lower()) if os.name == "nt" else (lambda x: x)
+    where = Moves(tuple(Move(f, "") for f in recorded_forms(manifest["home"], sorted(current) + previous)))
+    have = {fold(e["path"]) for e in manifest["files"]}
+    listed = set()
+    for u in current:
+        rest = where.rest(u)
+        if rest is None:
+            raise BackupError(
+                f"the tables in this backup are not in the data folder it records ({manifest['home']}); it cannot be "
+                "restored here"
+            )
+        listed.add(fold("warehouse" + rest))
+    missing = sorted(listed - have)
+    if missing:
+        raise BackupError(f"the backup does not contain {len(missing)} table metadata file(s), e.g. {missing[0]}")
     try:
         move = plan_move(manifest["home"], home, sorted(current) + previous)
         if move is not None:
             relocate(stage, move)  # only the staged copy is written
     except RelocateError as e:
         raise BackupError(str(e)) from e
-    with closing(sqlite3.connect(stage / "catalog.db")) as c:
-        try:
-            current = {r[0] for r in c.execute("SELECT metadata_location FROM iceberg_tables")}
-        except sqlite3.OperationalError:
-            current = set()
-    fold = (lambda x: x.lower()) if os.name == "nt" else (lambda x: x)
-    listed = {fold(_local_path(u).as_posix()) for u in current}
-    have = {fold((home / e["path"]).as_posix()) for e in manifest["files"]}
-    if move is None:  # the same place: the tables name the backup's home as it was recorded
-        have |= {fold((Path(manifest["home"]) / e["path"]).as_posix()) for e in manifest["files"]}
-    missing = sorted(listed - have)
-    if missing:
-        raise BackupError(f"the backup does not contain {len(missing)} table metadata file(s), e.g. {missing[0]}")
     try:
         return staged_counts(stage, home)
     except BackupError:
@@ -359,7 +362,13 @@ def _swap_in(src: Path, home: Path, manifest: dict) -> dict:
         journal = {"format": 1, "state": "swapping", "stage": str(stage), "replaced": str(replaced), "moves": moves}
         write_journal(home, journal)  # durable BEFORE the first rename
         for a, b in moves:
-            _rename(Path(a), Path(b))
+            try:
+                _rename(Path(a), Path(b))
+            except PermissionError as e:  # Windows: another program has a file in it open
+                raise BackupError(
+                    f"{Path(a).name} could not be moved into place because another program has a file in it open "
+                    f"({e.strerror or e}); the earlier state is back. Try again in a moment"
+                ) from e
         with closing(Catalog(home, lock=False)) as cat:  # we hold the exclusive lock ourselves
             missing = [str(f) for f in referenced_files(cat) if not f.is_file()]
             if missing:
