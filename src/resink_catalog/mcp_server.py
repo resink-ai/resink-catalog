@@ -24,6 +24,7 @@ from . import __version__, ai_activity, insight
 from .catalog import Catalog, ImportErrorForUser
 from .query import QueryError
 from .store import split_name
+from .versions import versions
 
 AUTHOR = "ai"
 MAX_SAMPLE = 100
@@ -146,7 +147,7 @@ def _versions(cat: Catalog, as_of: dict[str, str], namespace: str | None) -> dic
         name = name.strip()
         ns, tbl = (namespace, name) if namespace and "." not in name else split_name(name)
         t = cat.iceberg.load_table((ns, tbl))
-        ids = [str(s.snapshot_id) for s in t.metadata.snapshots]
+        ids = [str(v["snapshot_id"]) for v in versions(t)]  # as describe_table lists them: no step of a replacement
         text = str(given).strip()
         if text not in ids:
             other = next((n for n, i in _all_versions(cat) if text in i and n != f"{ns}.{tbl}"), None)
@@ -161,7 +162,7 @@ def _versions(cat: Catalog, as_of: dict[str, str], namespace: str | None) -> dic
 
 def _all_versions(cat: Catalog) -> list[tuple[str, set[str]]]:
     return [
-        (t["name"], {str(s.snapshot_id) for s in cat.iceberg.load_table(split_name(t["name"])).metadata.snapshots})
+        (t["name"], {str(v["snapshot_id"]) for v in versions(cat.iceberg.load_table(split_name(t["name"])))})
         for t in cat.list_tables()
     ]
 

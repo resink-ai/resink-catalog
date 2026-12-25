@@ -21,6 +21,7 @@ from fastapi.encoders import jsonable_encoder
 from pyiceberg.catalog import Catalog as IcebergCatalog
 
 from .store import DEFAULT_NAMESPACE
+from .versions import step_words, steps
 
 DEFAULT_LIMIT = 1000
 
@@ -487,6 +488,8 @@ def query_arrow(
             tbl = catalog.load_table(ident)
             if snapshot is not None and tbl.snapshot_by_id(int(snapshot)) is None:
                 raise QueryError(f"{ns}.{name} has no snapshot {snapshot}")
+            if snapshot is not None and int(snapshot) in steps(tbl):  # no version, also not for an AI tool
+                raise QueryError(step_words(f"{ns}.{name}", snapshot))
             rows = (tbl.scan(snapshot_id=int(snapshot)) if snapshot is not None else tbl.scan()).to_arrow()
             if rows.num_rows == 0:
                 empty.append(f"{ns}.{name}")

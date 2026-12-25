@@ -21,6 +21,12 @@
   or the rows it replaces or adds to.
 - **A preview with other column types saves nothing**: `POST /api/v1/sources/{id}/preview` with `column_types`
   shows the file read with them; only an import saves them. Close and Cancel in the Review panel throw them away.
+- **One replacement is one version.** Iceberg writes a replacement as two snapshots (the old rows deleted, the new
+  rows added). The `snapshots` of a table (`GET /api/v1/tables/{name}`, the MCP tool `describe_table`) now list one
+  entry per write: a replacement is one entry with `operation` `overwrite`, its `deleted_records`, `added_records`
+  and `total_records`, and the id of its last snapshot. The table list counts these. A query, sample or diff as of
+  the step between is refused. Every write marks its snapshots with the property `resink.write`; snapshots written
+  before are grouped by their shape. Snapshot ids are unchanged; version numbers in the page count the entries.
 - **Query results name the data sets that have no rows at all**: `empty_tables` in `POST /api/v1/query` (not in
   the MCP tool `query_sql`).
 - **A file is "changed" only when its content is**: a file saved again with the same content is no longer marked

@@ -54,6 +54,7 @@ from .restore_journal import recover as recover_interrupted_restore
 from .schema_rules import push_under_new_name
 from .sqlite_reader import list_objects, read_table
 from .store import DEFAULT_NAMESPACE, open_iceberg, slug, split_name
+from .versions import one_write, versions
 
 log = logging.getLogger(__name__)
 
@@ -239,7 +240,7 @@ class Catalog:
                         "columns": [f.name for f in t.schema().fields],
                         # what the import found a column's amounts are in: {"Total": "$"} (the numbers are plain)
                         "units": self._column_units(t, unit_notes.get(".".join(ident).lower(), [])),
-                        "snapshots": len(t.metadata.snapshots),
+                        "snapshots": len(versions(t)),
                         "current_snapshot_id": snap.snapshot_id if snap else None,
                         "rows": int(snap.summary["total-records"]) if snap and snap.summary else 0,
                         "tags": tags.get(".".join(ident), []),
@@ -603,16 +604,8 @@ class Catalog:
                 }
                 for f in t.schema().fields
             ],
-            "snapshots": [
-                {
-                    "snapshot_id": s.snapshot_id,
-                    "timestamp_ms": s.timestamp_ms,
-                    "operation": s.summary.operation.value,
-                    **_counts(s),
-                    **_version_files(s),
-                }
-                for s in t.metadata.snapshots
-            ],
+            # one per write: the step inside a replacement is not listed; each with the file(s) it came from
+            "snapshots": versions(t, _version_files),
             "location": t.location(),
             "details": self.details(f"{ns}.{tbl}"),
         }
@@ -637,12 +630,13 @@ class Catalog:
             data = _align(data, table)
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="Delete operation did not match any records")
+            one = {**one_write(), **props}  # a replacement is two snapshots: one version
             if source_file is not None:
-                table.overwrite(data, overwrite_filter=EqualTo(SOURCE_COLUMN, source_file), snapshot_properties=props)
+                table.overwrite(data, overwrite_filter=EqualTo(SOURCE_COLUMN, source_file), snapshot_properties=one)
             elif mode == "append":
-                table.append(data, snapshot_properties=props)
+                table.append(data, snapshot_properties=one)
             else:
-                table.overwrite(data, snapshot_properties=props)
+                table.overwrite(data, snapshot_properties=one)
         return created, data.num_rows
 
     def write_table(self, name: str, data: Any, mode: str = "overwrite") -> None:
@@ -1806,7 +1800,7 @@ class Catalog:
                 )
                 with warnings.catch_warnings():
                     warnings.filterwarnings("ignore", message="Delete operation did not match any records")
-                    tx.overwrite(_align(rows, tx.table_metadata))
+                    tx.overwrite(_align(rows, tx.table_metadata), snapshot_properties=one_write("types"))
 
     def _answer_type(self, src, q: dict, choice: str) -> list[ImportResult]:
         """ "Keep this table on this computer only": the cloud copy stays as it was at the last push, push refuses the
@@ -1913,7 +1907,7 @@ class Catalog:
             rows = rows.set_column(i, schema.field(local), rows.column(col).cast(pa.timestamp("us")))
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="Delete operation did not match any records")
-            table.overwrite(rows)
+            table.overwrite(rows, snapshot_properties=one_write())
 
     def _answer_columns(self, src, q: dict, choice: str) -> list[ImportResult]:
         """A rename or "different columns" holds for the export (its later files are read the same way); "a table of
@@ -2499,18 +2493,19 @@ class Catalog:
         props = {FILES_PROPERTY: json.dumps([plan.file])}
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="Delete operation did not match any records")
+            one = {**one_write(), **props}
             with table.transaction() as tx:
                 for f in plan.delete_all:
-                    tx.delete(EqualTo(SOURCE_COLUMN, f), snapshot_properties=props)
+                    tx.delete(EqualTo(SOURCE_COLUMN, f), snapshot_properties=one)
                 for f, keys in plan.delete.items():
-                    tx.delete(And(EqualTo(SOURCE_COLUMN, f), In(plan.key, keys)), snapshot_properties=props)
+                    tx.delete(And(EqualTo(SOURCE_COLUMN, f), In(plan.key, keys)), snapshot_properties=one)
                 if plan.keep_old:
                     mine = And(mine, NotIn(plan.key, plan.keep_old))
-                tx.delete(mine, snapshot_properties=props)
+                tx.delete(mine, snapshot_properties=one)
                 if keep.num_rows:
-                    tx.append(keep, snapshot_properties=props)
+                    tx.append(keep, snapshot_properties=one)
                 if plan.restore:
-                    tx.append(pa.Table.from_pylist(plan.restore, schema=target), snapshot_properties=props)
+                    tx.append(pa.Table.from_pylist(plan.restore, schema=target), snapshot_properties=one)
         with closing(self._conn()) as conn, conn:
             for sid, state in plan.states.items():
                 conn.execute("UPDATE data_sources SET repeats = ? WHERE id = ?", (json.dumps(state), sid))
@@ -3200,15 +3195,6 @@ def _lost_question(name: str, key: str, lost: list) -> dict:
         ],
         "recommended": "keep",
         "why": "they cannot be read again",
-    }
-
-
-def _counts(snapshot) -> dict:
-    props = snapshot.summary.additional_properties if snapshot.summary else {}
-    return {
-        "added_records": int(props.get("added-records", 0)),
-        "deleted_records": int(props.get("deleted-records", 0)),
-        "total_records": int(props.get("total-records", 0)),
     }
 
 

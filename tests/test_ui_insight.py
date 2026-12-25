@@ -191,8 +191,7 @@ def versions(cat):
     cat.write_table("shop.orders", pd.DataFrame({"id": [1, 2, 3], "v": ["a", "b", "c"]}))
     cat.write_table("shop.orders", pd.DataFrame({"id": [4], "v": ["d"]}), mode="append")
     cat.write_table("shop.orders", pd.DataFrame({"id": [1, 2, 4, 9], "v": ["a", "B", "d", "z"]}))
-    t = cat.iceberg.load_table(("shop", "orders"))
-    return [s.snapshot_id for s in t.metadata.snapshots]
+    return [int(v["snapshot_id"]) for v in cat.table_info("shop.orders")["snapshots"]]  # the step inside is none
 
 
 def test_sample_and_query_as_of_a_snapshot(api, versions):

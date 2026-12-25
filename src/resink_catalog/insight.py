@@ -17,6 +17,7 @@ import pyarrow as pa
 from .query import column_types, json_value
 from .readers import file_hash
 from .store import split_name
+from .versions import step_words, steps
 
 if TYPE_CHECKING:
     from .catalog import Catalog
@@ -255,6 +256,8 @@ def _snapshot(t, snapshot_id: int):
     snap = t.snapshot_by_id(int(snapshot_id))
     if snap is None:
         raise InsightError(f"the table has no snapshot {snapshot_id}")
+    if snap.snapshot_id in steps(t):  # the step inside a replacement is no version: it cannot be chosen
+        raise InsightError(step_words(".".join(t.name()[-2:]), snapshot_id))
     return snap
 
 

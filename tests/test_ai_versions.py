@@ -103,3 +103,15 @@ async def test_as_of_keeps_the_ai_limits(mcp, monkeypatch):
 async def test_the_instructions_point_to_sources_units_and_as_of(mcp):
     text = mcp.instructions
     assert "SOURCES:" in text and "UNITS:" in text and "HISTORY:" in text and "as_of" in text
+
+
+async def test_the_versions_an_ai_sees_are_the_pages_and_the_step_inside_a_replacement_is_none(mcp, cat):
+    """One replacement is one version, for the page and for the AI alike; the step between cannot be read."""
+    page = [str(v["snapshot_id"]) for v in cat.table_info("shop.orders")["snapshots"]]
+    ai = await versions(mcp, "shop.orders")
+    assert [str(s["snapshot_id"]) for s in ai] == page and len(page) == 2
+    assert [s["files"] for s in ai] == [["orders.csv"], ["orders.csv"]]  # each version names its file
+    t = cat.iceberg.load_table(("shop", "orders"))
+    [step] = {str(s.snapshot_id) for s in t.metadata.snapshots} - set(page)
+    said = text(await mcp.call_tool("query_sql", {"sql": "select 1 from shop.orders", "as_of": {"shop.orders": step}}))
+    assert f"shop.orders has no version {step}." in said and ", ".join(page) in said
