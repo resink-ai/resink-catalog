@@ -325,7 +325,7 @@ def test_a_table_with_both_columns_can_be_pushed(cloud, device, catalog, tmp_pat
     (table,) = {s["target_table"] for s in catalog.sources()}
     assert catalog.push_blockers(table) == []
     rep = make_pusher(catalog, device, cloud).push(table)
-    assert rep.snapshots >= 2
+    assert rep.snapshots == 1 and rep.rows == 6  # one version, whole
     ns, name = table.split(".")
     schema = cloud.table_view("ws_main", ns, name)["snapshots"][-1][3]
     while isinstance(schema, str):
