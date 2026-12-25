@@ -139,7 +139,7 @@ test("the sidebar has Home, Data, Queries and Settings; Data holds Data sets and
   history.pushState(null, "", "/");
   render(<App />);
   const main = screen.getByRole("navigation", { name: "Main" });
-  expect(within(main).getAllByRole("link").map((a) => a.textContent)).toEqual(["Home", "Data", "Queries", "Settings"]);
+  expect(within(main).getAllByRole("link").map((a) => a.textContent)).toEqual(["Home", "Data", "Queries", "Connect", "Settings"]);
   expect(within(main).getByRole("link", { name: "Home" })).toHaveAttribute("aria-current", "page");
   await userEvent.click(within(main).getByRole("link", { name: "Data" }));
   expect(await screen.findByRole("heading", { name: "Data sets" })).toBeInTheDocument();
@@ -155,7 +155,7 @@ test("the sidebar has Home, Data, Queries and Settings; Data holds Data sets and
   expect(screen.queryByRole("navigation", { name: "Data" })).not.toBeInTheDocument();
   await userEvent.click(within(main).getByRole("link", { name: "Settings" }));
   expect(await screen.findByRole("heading", { name: "Settings" })).toBeInTheDocument();
-  expect(await screen.findByText(/version 9\.9\.9/)).toBeInTheDocument();
+  expect(await screen.findByText(/Resink Local Catalog 9\.9\.9/)).toBeInTheDocument();
   history.pushState(null, "", "/");
 });
 
@@ -464,12 +464,17 @@ test("a SQLite table shows its database and table, and a skipped file shows why 
     "GET /api/v1/sources": sources,
   });
   render(<FoldersView go={() => {}} />);
-  expect((await screen.findAllByText("shop.sqlite")).length).toBe(2); // the table and the view of that database
-  expect(screen.getByText("› orders")).toBeInTheDocument();
-  expect(screen.getByText(/a view: the catalog has tables, not views/)).toBeInTheDocument();
-  expect(screen.getByText("spreadsheet: export it as CSV")).toBeInTheDocument();
+  // the database is one entry: its own row, its tables under it
+  const db = await screen.findByRole("rowheader", { name: /^shop\.sqlite/ });
+  expect(db).toHaveTextContent("shop.sqlite database · 1 table, 1 not imported (see below)");
+  expect(screen.getByRole("row", { name: /^orders shop\.orders/ })).toBeInTheDocument();
+  const aside = screen.getByRole("list", { name: "Not imported from d" }); // information, under the table
+  expect(screen.getByText("Not imported: 2, and why")).toBeInTheDocument();
+  expect(within(aside).getByRole("list", { name: "Not imported from shop.sqlite" })).toHaveTextContent(/^Table big_orders: a view: the catalog has tables, not views/);
+  expect(within(aside).getByText(/spreadsheet: export it as CSV/)).toBeInTheDocument();
+  expect(screen.getAllByRole("row")).toHaveLength(3); // header, the database, its one table; skipped ones are not rows to act on
   expect(screen.getAllByRole("button", { name: "Review" })).toHaveLength(1); // only the table can be reviewed
-  expect(screen.getByRole("button", { name: "Import 1 file" })).toBeInTheDocument(); // skipped files are not pending
+  expect(screen.getByRole("button", { name: "Import 1 table" })).toBeInTheDocument(); // skipped ones are not pending
 });
 
 // ---------- rename, drop, and files whose table was dropped ----------
@@ -587,4 +592,12 @@ test("Folders marks a file that changed after it was imported, and the Home link
   expect(a).not.toHaveAttribute("aria-current");
   await userEvent.click(within(b).getByRole("button", { name: "Import b.csv again" }));
   await waitFor(() => expect(f.mock.calls.some((c) => String(c[0]).endsWith("/sources/import"))).toBe(true));
+});
+
+test("an exact number is told apart from a number in the words for a type", async () => {
+  const { typeWords } = await import("./components");
+  expect(typeWords("decimal(18,2)")).toBe("exact number, 2 decimals");
+  expect(typeWords("decimal(18,1)")).toBe("exact number, 1 decimal");
+  expect(typeWords("decimal(38,0)")).toBe("exact whole number");
+  expect(typeWords("double")).toBe("number");
 });

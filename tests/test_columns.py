@@ -46,10 +46,12 @@ def test_only_new_columns_are_added_and_the_older_rows_have_them_empty(catalog, 
     load(catalog, shop)
     put(shop, "orders_2026-10.csv", "Name,Email,Total,Note,Tip\n", "#1005,e@example.com,50.0,x,2.5")
     r = load(catalog, shop)["orders_2026-10.csv"]
-    assert r.outcome == "updated" and "column Tip of orders_2026-10.csv is new: added to shop.orders" in r.notes[0]
+    assert r.outcome == "updated" and any(
+        "column Tip of orders_2026-10.csv is new: added to shop.orders" in n for n in r.notes
+    )
     assert q(catalog, "SELECT Name, Tip FROM shop.orders WHERE Name IN ('#1001', '#1005') ORDER BY 1") == [
         ["#1001", None],
-        ["#1005", 2.5],
+        ["#1005", "2.50"],
     ]
     assert catalog.push_blockers("shop.orders") == []
 

@@ -1,6 +1,7 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Chart, points, ticks } from "./Chart";
+import { DataTable } from "./components";
 import { Home } from "./Home";
 import { ProfilePanel } from "./ProfilePanel";
 import { SqlView } from "./SqlView";
@@ -40,11 +41,25 @@ test("Home shows the counts, recent work, and problems that link to where they a
   expect(within(screen.getByLabelText("Recent pushes")).getAllByRole("cell", { name: "chinook.tracks" })).toHaveLength(2); // the data set and its cloud name
 });
 
-test("Home with nothing to fix says so", async () => {
+test("Home with nothing to fix says so in one calm line, and shows no pushes to somebody who does not use the cloud", async () => {
   routes({ "GET /api/v1/overview": { ...overview, counts: { namespaces: 1, tables: 1, rows: 0, size_bytes: 0, sources: 0 }, problems: [], recent_imports: [], recent_pushes: [] } });
   render(<Home go={vi.fn()} />);
-  expect(await screen.findByText("All clear")).toBeInTheDocument();
+  expect(await screen.findByText("Everything is fine")).toBeInTheDocument();
+  expect(screen.queryByLabelText("Problems to act on")).not.toBeInTheDocument();
   expect(screen.getByText("No imports yet.")).toBeInTheDocument();
+  expect(screen.queryByLabelText("Recent pushes")).not.toBeInTheDocument();
+});
+
+test("Home shows what the last import of each data set noted, and Recent pushes once the person is signed in to the cloud", async () => {
+  localStorage.setItem("rc-import-notes", JSON.stringify({ "chinook.tracks": { at: "2026-12-03T10:00:00+00:00", notes: ["3 repeated rows left out"] } }));
+  routes({
+    "GET /api/v1/overview": { ...overview, problems: [], recent_pushes: [], recent_imports: [...overview.recent_imports, { ...overview.recent_imports[0], at: "2026-12-01T10:00:00+00:00" }] },
+    "GET /api/v1/cloud": { signed_in: true, login: { state: "idle" } },
+  });
+  render(<Home go={vi.fn()} />);
+  expect(await screen.findByRole("status")).toHaveTextContent(/Everything is fine.*Last import/);
+  expect(within(screen.getByLabelText("Recent imports")).getAllByText("3 repeated rows left out")).toHaveLength(1); // on the latest import only
+  expect(await screen.findByLabelText("Recent pushes")).toHaveTextContent("Nothing pushed yet.");
 });
 
 const profile = {
@@ -142,16 +157,18 @@ test("saved queries: save with a name, refuse a taken name until replace is chos
   });
   render(<SqlView />);
   await userEvent.type(await screen.findByLabelText("SQL query"), "select 42");
-  await userEvent.click(screen.getByRole("button", { name: /Saved \(0\)/ }));
+  expect(within(screen.getByLabelText("Saved queries")).getByText(/Nothing saved yet/)).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Save…" }));
   await userEvent.type(screen.getByLabelText("Save this query as"), "Answer");
   await userEvent.click(screen.getByRole("button", { name: "Save" }));
   const open = await screen.findByRole("button", { name: "Open saved query Answer" });
-  expect(screen.getByRole("button", { name: /Saved \(1\)/ })).toBeInTheDocument();
+  expect(within(screen.getByRole("group", { name: "Other saved queries" })).getByText("Answer")).toBeInTheDocument();
   await userEvent.click(open);
   expect(screen.getAllByRole("tab")).toHaveLength(2);
   expect(screen.getByLabelText("SQL query")).toHaveValue("select 42");
   await userEvent.click(screen.getByRole("button", { name: "Delete saved query Answer" }));
-  await waitFor(() => expect(screen.getByText("Nothing saved yet.")).toBeInTheDocument());
+  await userEvent.click(screen.getByRole("button", { name: "Delete" })); // asked first
+  await waitFor(() => expect(screen.getByText(/Nothing saved yet/)).toBeInTheDocument());
 });
 
 test("a taken saved-query name is refused with the server's words, and Replace sends overwrite", async () => {
@@ -169,7 +186,7 @@ test("a taken saved-query name is refused with the server's words, and Replace s
   vi.stubGlobal("fetch", f);
   render(<SqlView />);
   await userEvent.type(await screen.findByLabelText("SQL query"), "select 1");
-  await userEvent.click(screen.getByRole("button", { name: /Saved/ }));
+  await userEvent.click(screen.getByRole("button", { name: "Save…" }));
   await userEvent.type(screen.getByLabelText("Save this query as"), "A");
   await userEvent.click(screen.getByRole("button", { name: "Save" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("exists already");
@@ -200,6 +217,23 @@ test("a chart never draws more than 2000 points and says how many it left out", 
   const r = points(big, "i", "v", "line");
   expect(r.pts).toHaveLength(2000);
   expect(r.skipped).toBe(3000);
+});
+
+test("exact amounts come as text: their type makes them numbers, right aligned and charted; a code made of digits is not", () => {
+  const money = {
+    columns: ["day", "total", "zip"],
+    types: ["date", "decimal(18,2)", "string"],
+    rows: [["2026-10-01", "1234.50", "02134"], ["2026-10-02", "10.00", "10001"]],
+    truncated: false,
+  };
+  render(<Chart result={money} />);
+  expect(screen.getByRole("img", { name: /bar chart of total by day, 2 points/ })).toBeInTheDocument();
+  expect(within(screen.getByLabelText("Y")).queryByRole("option", { name: "zip" })).toBeNull();
+  expect(points(money, "day", "total", "bar").pts.map((p) => p.y)).toEqual([1234.5, 10]);
+  render(<DataTable caption="Money" columns={money.columns} types={money.types} rows={money.rows} />);
+  const cells = within(screen.getByRole("table", { name: "Money" })).getAllByRole("cell");
+  expect(cells.map((c) => c.className)).toEqual(["num", "num", "", "num", "num", ""]); // dates read down as well
+  expect(cells[1]).toHaveTextContent("1234.50"); // as exact as it came
 });
 
 test("ticks are round numbers inside the range", () => {
@@ -256,7 +290,7 @@ test("Home: a problem's file links straight to it in Folders, and counts say 1 f
 test("saving a query from an earlier version says the version is not kept", async () => {
   routes({ "GET /api/v1/explore": bigExplore(1, 1), "GET /api/v1/queries": [], "POST /api/v1/queries": { id: 1, name: "old", sql: "select 1", namespace: "db0", created_at: "", updated_at: "" } });
   render(<SqlView search="?table=db0.t0&snapshot=42" />);
-  await userEvent.click(await screen.findByRole("button", { name: /^Saved/ }));
+  await userEvent.click(await screen.findByRole("button", { name: "Save…" }));
   expect(screen.getAllByRole("note").some((n) => /keeps only the SQL/.test(n.textContent ?? ""))).toBe(true); // before saving
   await userEvent.type(screen.getByLabelText("Save this query as"), "old");
   await userEvent.click(screen.getByRole("button", { name: "Save" }));

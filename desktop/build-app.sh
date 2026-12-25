@@ -39,7 +39,9 @@ npm ci --no-audit --no-fund --loglevel=error >/dev/null
 npx tauri icon "$src/web/public/favicon.svg" -o src-tauri/icons >/dev/null 2>&1
 t=$CARGO_TARGET_DIR; command -v cygpath >/dev/null 2>&1 && t=$(cygpath -u "$t")
 rm -rf "$t/release/engine" "$t/release/bundle"
-(cd src-tauri && cargo test --release --locked --quiet 2>&1 | tail -2)
+# the shell's own tests; one compares the file window's endings with what the engine reads (readers.py)
+readers=$src/src/resink_catalog/readers.py; command -v cygpath >/dev/null 2>&1 && readers=$(cygpath -w "$readers")
+(cd src-tauri && RESINK_READERS_PY=$readers cargo test --release --locked --quiet 2>&1 | tail -2)
 t0=$(date +%s)
 tauri_bundles=$bundles; [ $mac = 1 ] && tauri_bundles=app   # the DMG is made below, after the engine is nested
 npx tauri build --bundles "$tauri_bundles" --config "{\"version\":\"$version\"}" -- --locked 2>&1 \

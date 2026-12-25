@@ -23,24 +23,54 @@ def api(home):
 
 
 def test_a_running_query_can_be_cancelled(api):
+    """What a person waits for is the time from Cancel to the answer: that is measured. Waiting for the query to be
+    registered (the app's first query also opens the catalog) is not part of it, and is allowed more time on a slow
+    machine."""
     out = {}
 
     def run():
         out["r"] = api.post("/api/v1/query", json={"sql": SLOW, "query_id": "q1"})
+        out["answered"] = time.monotonic()
 
     t = threading.Thread(target=run)
-    t0 = time.time()
+    t0 = time.monotonic()
     t.start()
-    for _ in range(100):  # the query is running once it is registered
-        time.sleep(0.1)
+    while time.monotonic() - t0 < 30:  # the query is running once it is registered
+        time.sleep(0.05)
+        pressed = time.monotonic()
         if api.post("/api/v1/query/q1/cancel").json()["cancelled"]:
             break
+    else:
+        pytest.fail("the query was not registered within 30 seconds")
     t.join(10)
     assert not t.is_alive(), "the query did not stop"
     assert out["r"].status_code == 400 and "cancelled" in out["r"].json()["detail"]
-    assert time.time() - t0 < 10
+    waited = out["answered"] - pressed
+    assert waited < 3, f"Cancel took {waited:.2f} s to answer (registered after {pressed - t0:.2f} s)"
     # the server is fine afterwards
     assert api.post("/api/v1/query", json={"sql": "select 1 as x"}).json()["rows"] == [[1]]
+
+
+def test_a_cancel_just_before_the_statement_starts_is_not_lost():
+    """DuckDB forgets an interrupt that arrives while no statement runs: the cancel repeats it until the query ends."""
+    import duckdb
+
+    from resink_catalog import query
+
+    con = duckdb.connect()
+    with query._registry:
+        query._running["gap"] = con
+    try:
+        assert query.cancel_query("gap")  # nothing runs on the connection yet: this first interrupt is forgotten
+        t0 = time.monotonic()
+        with pytest.raises(duckdb.InterruptException):
+            con.sql(SLOW).fetchall()  # the statement starts after the cancel
+        assert time.monotonic() - t0 < 3
+    finally:
+        with query._registry:
+            query._running.pop("gap", None)
+            query._cancelled.discard("gap")
+        con.close()
 
 
 def test_cancelling_before_the_query_starts_refuses_it(api):
@@ -92,3 +122,42 @@ def test_a_cancel_while_the_tables_are_loading_stops_the_query(api, monkeypatch)
     assert api.post("/api/v1/query", json={"sql": "select count(*) from shop.orders", "query_id": "load1"}).json()[
         "rows"
     ] == [[2500]]
+
+
+def test_a_cancel_at_any_moment_ends_as_cancelled_or_as_the_answer(api):
+    """A cancel can land while the tables are read, registered or made into views, while the query is parsed, or while
+    it runs: whatever it interrupts, the answer is "query cancelled" (or the result, when the query was done first),
+    never a raw error. Cancels at many random moments, spread over the whole length of the query."""
+    import random
+
+    sql = "select o.id, count(*) as n from shop.orders o join shop.orders p using (id) group by 1 order by 1"
+    lengths = []
+    for w in range(3):  # the first run is cold; the query's usual length is the middle one
+        t0 = time.monotonic()
+        assert api.post("/api/v1/query", json={"sql": sql, "query_id": f"warm{w}"}).status_code == 200
+        lengths.append(time.monotonic() - t0)
+    length = sorted(lengths)[1]
+    rng = random.Random(7)
+    seen = {"cancelled": 0, "answered": 0}
+    for i in range(150):
+        out = {}
+
+        def run(qid=f"any{i}", out=out):
+            try:
+                out["r"] = api.post("/api/v1/query", json={"sql": sql, "query_id": qid})
+            except Exception as e:  # a raw error escaping the app fails the test below, with its text
+                out["e"] = e
+
+        t = threading.Thread(target=run)
+        t.start()
+        time.sleep(rng.uniform(0, length * 1.2))
+        api.post(f"/api/v1/query/any{i}/cancel")
+        t.join(30)
+        assert "e" not in out, f"cancel {i}: {out.get('e')!r}"
+        r = out["r"]
+        if r.status_code == 200:
+            seen["answered"] += 1
+        else:
+            assert r.status_code == 400 and r.json()["detail"] == "query cancelled", (i, r.status_code, r.text)
+            seen["cancelled"] += 1
+    assert seen["cancelled"] >= 10, seen  # the moments did reach into the query, not only after it

@@ -9,7 +9,7 @@ from contextlib import closing
 from pathlib import Path
 
 HOME_ENV = "RESINK_CATALOG_HOME"
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 12
 
 
 # Our own tables (design section 5). Iceberg metadata lives in PyIceberg's SQL catalog tables in the same file.
@@ -57,6 +57,15 @@ CREATE TABLE IF NOT EXISTS superseded (  -- a table whose files now go to an exp
     table_name TEXT PRIMARY KEY,
     since TEXT NOT NULL,
     goes_to TEXT NOT NULL
+);
+-- a cloud copy of a table that is no longer updated: the table is kept on this computer only, as answered (schema
+-- version 11); a push under a new name makes a new copy, which is updated as usual
+CREATE TABLE IF NOT EXISTS local_only (
+    table_name TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    target TEXT NOT NULL,
+    since TEXT NOT NULL,
+    PRIMARY KEY (table_name, workspace_id, target)
 );
 CREATE TABLE IF NOT EXISTS repeats_unconfirmed (
     table_name TEXT PRIMARY KEY
@@ -189,6 +198,8 @@ def init_db(home: Path) -> Path:
             conn.execute("ALTER TABLE data_sources ADD COLUMN question TEXT")
         if "date_basis" not in columns:
             conn.execute("ALTER TABLE data_sources ADD COLUMN date_basis TEXT")
+        if "last_notes" not in columns:  # before schema version 12: the notes of an import were not kept
+            conn.execute("ALTER TABLE data_sources ADD COLUMN last_notes TEXT")
         if "repeats" not in columns:  # before schema version 9: tables of repeated exports kept every row
             conn.execute("ALTER TABLE data_sources ADD COLUMN repeats TEXT")
             conn.execute(

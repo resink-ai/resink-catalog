@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 import duckdb
 import pyarrow as pa
 
+from .query import column_types, json_value
 from .store import split_name
 
 if TYPE_CHECKING:
@@ -242,7 +243,8 @@ def sample_at(cat: Catalog, name: str, snapshot_id: int, limit: int = 20) -> dic
     data = t.scan(snapshot_id=int(snapshot_id), limit=limit).to_arrow()
     return {
         "columns": data.column_names,
-        "rows": [list(r.values()) for r in data.to_pylist()],
+        "types": column_types(data.schema),
+        "rows": [[json_value(v) for v in r.values()] for r in data.to_pylist()],
         "snapshot_id": int(snapshot_id),
     }
 
@@ -300,6 +302,7 @@ def diff(cat: Catalog, name: str, a_id: int, b_id: int) -> dict:
     tb = t.scan(snapshot_id=int(b_id)).to_arrow()
     common = [n for n in tb.column_names if n in ta.column_names]
     out["columns"] = common
+    out["types"] = column_types(tb.select(common).schema)  # the samples are text; the types say which are numbers
     if set(ta.column_names) != set(tb.column_names):
         out["note"] = "Rows are compared on the columns both snapshots have."
     if not common:

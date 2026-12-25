@@ -16,7 +16,7 @@ build() {
   for v in "${volumes[@]}"; do docker volume create "$v" >/dev/null; done
   mkdir -p "$work"
   docker run --rm --name resink-desktop-builder "${limits[@]}" -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
-    -e CARGO_TARGET_DIR=/cache/target -e CARGO_BUILD_JOBS="${DESKTOP_CPUS:-6}" \
+    -e CARGO_TARGET_DIR=/cache/target -e CARGO_BUILD_JOBS="${DESKTOP_CPUS:-6}" -e DESKTOP_TEST_VERSION="${DESKTOP_TEST_VERSION:-}" \
     -v "$repo":/src:ro -v "$work":/out -v resink-desktop-target:/cache/target \
     -v resink-desktop-cargo:/opt/cargo/registry -v resink-desktop-npm:/root/.npm -v resink-desktop-uv:/root/.cache/uv \
     resink-desktop-build:latest /src/desktop/linux/build-in-container.sh
@@ -31,7 +31,9 @@ test_() {
   a=$(cd "$work" && ls -d app-* | sort -V | head -1) b=$(cd "$work" && ls -d app-* | sort -V | tail -1)
   docker exec resink-desktop-test bash -c "dpkg -i /work/$a/*.deb >/dev/null && chown -R tester /work"
   local code=0
+  # DESKTOP_PREVIOUS: an earlier test build's .deb (in $work); the upgrade from it must keep the data
   docker exec -u tester -e RUNS="${RUNS:-5}" -e IDLE="${IDLE:-30}" -e ONLY="${ONLY:-}" -e APP_A="$a" -e APP_B="$b" \
+    -e PREVIOUS="${DESKTOP_PREVIOUS:-}" \
     resink-desktop-test /desktop/linux/test-in-container.sh || code=$?
   docker exec resink-desktop-test bash -c 'chown -R '"$(id -u):$(id -g)"' /work'
   docker rm -f resink-desktop-test >/dev/null

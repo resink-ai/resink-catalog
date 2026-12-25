@@ -175,7 +175,20 @@ class Product:
         spec = self.home.parent / f"spec-{self.home.name}.json"
         spec.write_text(json.dumps({"dump": dump, "queries": queries}))
         p = sh([str(self.bin / "python"), str(HERE / "probe.py"), str(self.home), str(spec)], env=self.env)
-        return json.loads(p.stdout)
+        out = json.loads(p.stdout)
+        for res in [*out["tables"].values(), *out["queries"].values()]:
+            exact_decimals(res)
+        return out
+
+
+def exact_decimals(res: dict) -> None:
+    """A decimal comes as text ("19.99") with its column type; read it back as an exact Decimal, so a money check
+    compares it exactly, with no rounding."""
+    dec = [i for i, t in enumerate(res.get("types") or []) if str(t).startswith("decimal")]
+    for r in res.get("rows") or [] if dec else []:
+        for i in dec:
+            if r[i] is not None:
+                r[i] = Decimal(str(r[i]))
 
 
 # ------------------------------------------------------------------ what each file means (the file oracle)
@@ -302,6 +315,8 @@ def compare(kind: str, raw: str, v) -> str:
     if kind == "int":
         return "ok" if isinstance(v, int) and not isinstance(v, bool) and v == t else "wrong"
     if kind in ("money", "money_text", "euro"):
+        if isinstance(v, Decimal):  # an exact amount: compared exactly, no rounding
+            return "ok" if v == t else "wrong"
         if isinstance(v, (int, float)) and not isinstance(v, bool):
             try:
                 return "ok" if Decimal(repr(v)).quantize(Decimal("0.01")) == t else "wrong"
@@ -537,6 +552,10 @@ def grade_files(stage: str, exports: Path, snap: dict, notes: dict, repro_of: di
 
 
 def cents(v) -> str:
+    """A sum as cents. A double is rounded to cents (it carries binary noise); an exact decimal is not rounded: a
+    digit after the cents is shown, so it differs from the expected value."""
+    if isinstance(v, Decimal):
+        return f"{v:.2f}" if v == v.quantize(Decimal("0.01")) else str(v)
     try:
         return f"{Decimal(repr(v)).quantize(Decimal('0.01'))}" if isinstance(v, float) else f"{Decimal(v):.2f}"
     except (InvalidOperation, TypeError):
@@ -1005,29 +1024,29 @@ REPROS = {
     "currency": (
         ["currency/prices.csv"],
         "currency.prices",
-        "SELECT typeof(amount), round(sum(amount), 2) FROM currency.prices GROUP BY 1",
-        [["DOUBLE", 1247.0]],
+        "SELECT typeof(amount), sum(amount) FROM currency.prices GROUP BY 1",
+        [["DECIMAL(18,2)", Decimal("1247.00")]],  # an exact sum, no rounding
         "currency text left as text",
     ),
     "brackets": (
         ["brackets/returns.csv"],
         "brackets.returns",
-        "SELECT typeof(amount), round(sum(amount), 2) FROM brackets.returns GROUP BY 1",
-        [["DOUBLE", 8.0]],
+        "SELECT typeof(amount), sum(amount) FROM brackets.returns GROUP BY 1",
+        [["DECIMAL(18,2)", Decimal("8.00")]],
         "negative in brackets left as text",
     ),
     "thousands": (
         ["thousands/amounts.csv"],
         "thousands.amounts",
-        "SELECT typeof(amount), round(sum(amount), 2) FROM thousands.amounts GROUP BY 1",
-        [["DOUBLE", 1247.0]],
+        "SELECT typeof(amount), sum(amount) FROM thousands.amounts GROUP BY 1",
+        [["DECIMAL(18,2)", Decimal("1247.00")]],
         "thousands separator not removed when some values are under 1,000",
     ),
     "decimal_comma": (
         ["decimal_comma/bank.csv"],
         "decimal_comma.bank",
-        'SELECT typeof("Amount"), round(sum("Amount"), 2) FROM decimal_comma.bank GROUP BY 1',
-        [["DOUBLE", 390.63]],
+        'SELECT typeof("Amount"), sum("Amount") FROM decimal_comma.bank GROUP BY 1',
+        [["DECIMAL(18,2)", Decimal("390.63")]],
         "decimal comma left as text",
     ),
     "header": (
@@ -1094,7 +1113,42 @@ REPROS = {
 }
 
 
-def grade_repros(prod: Product, out: Path) -> None:
+def grade_xlsx(prod: Product, key: dict, shop_xlsx: Path) -> tuple[str, str, str]:
+    """The stock list workbook (the shop's own, byte for byte): its three sheets are tables, and the Stock sheet holds
+    the answer key's rows, quantities and stock value, codes with their leading zeros, without its title lines and
+    Total row. Returns (result, expected, got)."""
+    want = key["stock_list"]
+    expected = (
+        f"3 tables; {want['data_rows_excluding_total']} stock rows, on hand {want['on_hand_total']}, stock value "
+        f"{want['stock_value_total']}, codes {want['skus_with_leading_zero']}"
+    )
+    if (REPRO / "xlsx/stock_list.xlsx").read_bytes() != shop_xlsx.read_bytes():
+        return SILENT, expected, "repro/xlsx/stock_list.xlsx is no longer the shop's workbook: copy it again"
+    snap = prod.probe(
+        {
+            "totals": 'SELECT count(*), sum("On hand"), sum("Stock value") FROM stock_list.stock',
+            "zeros": 'SELECT "SKU" FROM stock_list.stock WHERE "SKU" LIKE \'0%\' ORDER BY 1',
+        },
+        dump=False,
+    )
+    tables = sorted(t for t in snap["tables"] if t.startswith("stock_list."))
+    q, z = snap["queries"]["totals"], snap["queries"]["zeros"]
+    if not (q["ok"] and z["ok"]):
+        return SILENT, expected, f"{tables}: {q.get('error') or z.get('error')}"
+    n, on_hand, value = q["rows"][0]
+    zeros = [r[0] for r in z["rows"]]
+    got = f"{len(tables)} tables; {n} stock rows, on hand {on_hand}, stock value {cents(value)}, codes {zeros}"
+    ok = (
+        tables == ["stock_list.deliveries", "stock_list.stock", "stock_list.suppliers"]
+        and n == want["data_rows_excluding_total"]
+        and on_hand == want["on_hand_total"]
+        and cents(value) == want["stock_value_total"]
+        and zeros == sorted(want["skus_with_leading_zero"])
+    )
+    return (CORRECT if ok else SILENT), expected, got
+
+
+def grade_repros(prod: Product, out: Path, key: dict, shop_xlsx: Path) -> None:
     folder = out / "repro-run"
     if folder.exists():
         shutil.rmtree(folder)
@@ -1118,15 +1172,11 @@ def grade_repros(prod: Product, out: Path) -> None:
         srcs = [by_path.get(f) for f in files]
         where = ", ".join(f"repro/{f}" for f in files)
         if name == "xlsx":
-            s = srcs[0]
-            told = s and s["status"] == "skipped" and s.get("error")
             record(
                 f"repro:{name}",
                 "repro",
                 "Excel stock list (several sheets)",
-                UNSUPPORTED if told else SILENT,
-                "imported, or skipped with a reason",
-                f"{s['status']}: {s.get('error')}" if s else "not listed",
+                *grade_xlsx(prod, key, shop_xlsx),
                 repro=where,
             )
             continue
@@ -1177,6 +1227,348 @@ def grade_repros(prod: Product, out: Path) -> None:
         )
 
 
+# ------------------------------------------------------------------ the Excel stage: the shop's own workbooks
+
+EXCEL_COPIES = HERE / "repro" / "excel"  # the workbooks saved by LibreOffice (make_libreoffice.py)
+
+
+def slug(stem: str) -> str:
+    """The namespace an import gives a file (lower case, letters, digits and _), to find a table it made."""
+    return re.sub(r"[^a-z0-9]+", "_", stem.lower()).strip("_")
+
+
+def excel_queries(orders: str, sales: str, stock: str) -> dict:
+    q = {
+        f"{orders}:sums": 'SELECT count(*), sum("Subtotal"), sum("Shipping"), sum("Tax"), sum("Total"), min("Order"), '
+        'max("Order"), count(*) FILTER (WHERE "Postcode" LIKE \'0%\'), typeof(min("Created")) '
+        f"FROM {orders}.{orders}",
+        f"{sales}:sums": f'SELECT count(*), sum("Orders"), sum("Total"), typeof(min("Date")) FROM {sales}.{sales}',
+        f"{sales}:months": f'SELECT strftime("Date", \'%Y-%m\'), count(*), sum("Orders"), sum("Total") '
+        f"FROM {sales}.{sales} GROUP BY 1 ORDER BY 1",
+        f"{sales}:products": f"SELECT count(*) FROM {sales}.products",
+        f"{sales}:zeros": f'SELECT "SKU" FROM {sales}.products WHERE "SKU" LIKE \'0%\' ORDER BY 1',
+    }
+    if stock:
+        q |= {
+            f"{stock}:sums": 'SELECT count(*), sum("On hand"), sum("Unit cost" * "On hand"), sum("Reorder level"), '
+            f'sum("Restock time (seconds)") FROM {stock}.{stock}',
+            f"{stock}:zeros": f'SELECT "SKU" FROM {stock}.{stock} WHERE "SKU" LIKE \'0%\' ORDER BY 1',
+            f"{stock}:empty": f'SELECT "SKU", "Reorder level" IS NULL, "Supplier" IS NULL FROM {stock}.{stock} '
+            'WHERE "Reorder level" IS NULL OR "Supplier" IS NULL ORDER BY 1',
+            f"{stock}:categories": f'SELECT "Category", count(*) FROM {stock}.{stock} GROUP BY 1 ORDER BY 1',
+            f"{stock}:cells": 'SELECT "SKU", CAST("Margin" AS VARCHAR), "Restock time", CAST("Supplier account" AS '
+            f'VARCHAR), CAST("Weight kg" AS VARCHAR), CAST("Counted" AS VARCHAR) FROM {stock}.{stock} '
+            "WHERE \"SKU\" IN ('00412', '10233') ORDER BY 1",
+        }
+    return q
+
+
+def _rows(snap: dict, name: str):
+    q = snap["queries"][name]
+    return q["rows"] if q["ok"] else f"refused: {q['error']}"
+
+
+def _same(snap: dict, cid: str, check: str, table: str, expected: dict, got: dict, sources: list):
+    """CORRECT when every value is the expected one; FLAGGED when the table is not there and its source says why
+    (refused); otherwise SILENT."""
+    if got == expected:
+        result = CORRECT
+    elif table not in snap["tables"] and any(s.get("error") for s in sources):
+        result = FLAGGED
+    else:
+        result = SILENT
+    wrong = {k: got.get(k) for k in expected if got.get(k) != expected[k]}
+    record(
+        cid,
+        "excel",
+        check,
+        result,
+        json.dumps(expected, default=str)[:400],
+        json.dumps(wrong or got, default=str)[:400],
+        evidence="; ".join(f"{s.get('member')}: {s.get('status')} {s.get('error') or ''}".strip() for s in sources)[
+            :500
+        ],
+        repro=check.split(":")[0],
+    )
+
+
+def grade_excel(prod: Product, out: Path, key: dict, gen: Path) -> None:
+    """The shop's own workbooks, and the same saved by LibreOffice: imported in one folder, questions answered as the
+    owner would, each table checked against the answer key; what is no table must not become one."""
+    folder = out / "excel-run" / "excel"
+    if folder.parent.exists():
+        shutil.rmtree(folder.parent)
+    shutil.copytree(gen / "excel", folder)
+    copies = json.loads((EXCEL_COPIES / "libreoffice.json").read_text())
+    hashes = json.loads((gen / "hashes.json").read_text())
+    stale = [n for n, c in copies.items() if hashes.get(f"excel/{c['made_from']}") != c["made_from_sha256"]]
+    for n in copies:
+        shutil.copy(EXCEL_COPIES / n, folder / n)
+    stage_import(prod, folder, out, "excel", scan=False)
+    queries = excel_queries("orders_2026_10", "sales_2026", "stock")
+    queries |= excel_queries("orders_2026_10_libreoffice", "sales_2026_libreoffice", "")
+    queries |= {k: v for k, v in excel_queries("x", "x", "stock_1904").items() if k.startswith("stock_1904")}
+    queries["suppliers"] = "SELECT count(*) FROM prices_not_calculated.suppliers"
+    queries["monthly"] = (
+        'SELECT count(*), count(DISTINCT "Order"), sum("Total"), count(DISTINCT _source_file) FROM orders.orders'
+    )
+    queries["named"] = 'SELECT count(*), sum("Orders"), sum("Total"), typeof(min("Day")) FROM sales.sales'
+    queries["named:months"] = (
+        'SELECT strftime("Day", \'%Y-%m\'), count(*), sum("Orders"), sum("Total") FROM sales.sales '
+        "GROUP BY 1 ORDER BY 1"
+    )
+    queries["named:marketing"] = "SELECT count(*) FROM sales_marketing.sales_marketing"
+    queries["daily"] = 'SELECT count(*), sum("Orders"), sum("Total"), typeof(min("Day")) FROM daily_2026.daily_2026'
+    queries["daily:months"] = (
+        'SELECT strftime("Day", \'%Y-%m\'), count(*), sum("Orders"), sum("Total") FROM daily_2026.daily_2026 '
+        "GROUP BY 1 ORDER BY 1"
+    )
+    snap = prod.probe(queries, dump=False)
+    (out / "excel-snapshot.json").write_text(json.dumps(snap, indent=1, default=str))
+    by_file: dict[str, list] = {}
+    for s in snap["sources"]:
+        by_file.setdefault(Path(s["path"]).name, []).append(s)
+    k = key["excel"]
+
+    for name, prefix in [("orders_2026-10.xlsx", "orders_2026_10"), ("orders_2026-10_libreoffice.xlsx", None)]:
+        prefix = prefix or "orders_2026_10_libreoffice"
+        want = k["orders_2026-10.xlsx"]
+        r = _rows(snap, f"{prefix}:sums")
+        got = (
+            {"rows": "refused", "detail": r}
+            if isinstance(r, str)
+            else {
+                "rows": r[0][0],
+                "sums": [cents(v) for v in r[0][1:5]],
+                "first_last": [r[0][5], r[0][6]],
+                "postcodes_with_leading_zero": r[0][7],
+                "Created": r[0][8],
+            }
+        )
+        expected = {
+            "rows": want["rows"],
+            "sums": [want["sum_Subtotal"], want["sum_Shipping"], want["sum_Tax"], want["sum_Total"]],
+            "first_last": want["first_last"],
+            "postcodes_with_leading_zero": want["postcodes_with_leading_zero"],
+            "Created": "TIMESTAMP",
+        }
+        _same(
+            snap,
+            f"excel:{name.removesuffix('.xlsx')}",
+            f"{name}: October's orders below a merged title, without the Total row of SUM formulas; postcodes "
+            "shown 00000 keep their zeros; the same orders as the October CSV export",
+            f"{prefix}.{prefix}",
+            expected,
+            got,
+            by_file.get(name, []),
+        )
+
+    for name, prefix in [("sales_2026.xlsx", "sales_2026"), ("sales_2026_libreoffice.xlsx", "sales_2026_libreoffice")]:
+        want = k["sales_2026.xlsx"]
+        r, m = _rows(snap, f"{prefix}:sums"), _rows(snap, f"{prefix}:months")
+        got = (
+            {"days": "refused", "detail": r if isinstance(r, str) else m}
+            if isinstance(r, str) or isinstance(m, str)
+            else {
+                "days": r[0][0],
+                "orders": int(r[0][1]),
+                "sum_Total": cents(r[0][2]),
+                "Date": r[0][3],
+                "by_month": {x[0]: {"days": x[1], "orders": int(x[2]), "sum_Total": cents(x[3])} for x in m},
+            }
+        )
+        expected = {k2: want[k2] for k2 in ("days", "orders", "sum_Total", "by_month")} | {"Date": "DATE"}
+        stem = name.removesuffix(".xlsx")
+        srcs = by_file.get(name, [])
+        _same(
+            snap,
+            f"excel:{stem}:months",
+            f"{name}: the sheets Aug 2026, Sep 2026 and Oct 2026 become one table of daily sales",
+            f"{prefix}.{prefix}",
+            expected,
+            got,
+            [s for s in srcs if s.get("member", "").endswith("2026")],
+        )
+        n, z = _rows(snap, f"{prefix}:products"), _rows(snap, f"{prefix}:zeros")
+        got = {
+            "products": n if isinstance(n, str) else n[0][0],
+            "skus_with_leading_zero": z if isinstance(z, str) else [x[0] for x in z],
+        }
+        expected = {"products": want["products"], "skus_with_leading_zero": want["product_skus_with_leading_zero"]}
+        _same(
+            snap,
+            f"excel:{stem}:products",
+            f"{name}: the Products sheet, one Excel Table, is a table with its codes as written",
+            f"{prefix}.products",
+            expected,
+            got,
+            [s for s in srcs if s.get("member") == "Products"],
+        )
+        members = {s.get("member"): s for s in srcs}
+        got = {
+            m2: ("not imported" if f"{prefix}.{m2.lower()}" not in snap["tables"] else "a table")
+            + (", with a reason" if (members.get(m2) or {}).get("error") else ", without a reason")
+            for m2 in want["not_tables"]
+        }
+        expected = dict.fromkeys(want["not_tables"], "not imported, with a reason")
+        record(
+            f"excel:{stem}:not_tables",
+            "excel",
+            f"{name}: the cover sheet, the hidden sheet and the sheet with two tables side by side are no tables",
+            CORRECT if got == expected else SILENT,
+            json.dumps(want["not_tables"]),
+            json.dumps(got),
+            evidence="; ".join(f"{m2}: {(members.get(m2) or {}).get('error')}" for m2 in want["not_tables"])[:500],
+            repro=name,
+        )
+
+    for name in ("stock.xlsx", "stock_1904.xlsx"):
+        t = name.removesuffix(".xlsx")
+        want = k[name]
+        parts = {p: _rows(snap, f"{t}:{p}") for p in ("sums", "zeros", "empty", "categories", "cells")}
+        bad = next((v for v in parts.values() if isinstance(v, str)), None)
+        if bad:
+            got = {"rows": bad}
+        else:
+            s0 = parts["sums"][0]
+            cells = {x[0]: x[1:] for x in parts["cells"]}
+            got = {
+                "rows": s0[0],
+                "on_hand_total": s0[1],
+                "stock_value_total": cents(s0[2]),
+                "reorder_level_total": s0[3],
+                "restock_seconds_total": s0[4],
+                "skus_with_leading_zero": [x[0] for x in parts["zeros"]],
+                "reorder_level_empty": [x[0] for x in parts["empty"] if x[1]],
+                "supplier_empty": [x[0] for x in parts["empty"] if x[2]],
+                "categories": {x[0]: x[1] for x in parts["categories"]},
+                "margin_00412": cells.get("00412", [None])[0],
+                "restock_shown": {sku: v[1] for sku, v in cells.items()},
+                "supplier_account": {sku: v[2] for sku, v in cells.items()},
+                "weight_kg_00412": str(Decimal(cells["00412"][3]).normalize()) if "00412" in cells else None,
+                "counted": cells.get("00412", [None] * 5)[4],
+            }
+        expected = {k2: want[k2] for k2 in got} if not bad else {"rows": want["rows"]}
+        if not bad and got.get("margin_00412") is not None:  # a double: compared as the number it is
+            got["margin_00412"] = str(Decimal(got["margin_00412"]).normalize())
+            expected["margin_00412"] = str(Decimal(want["margin_00412"]).normalize())
+        _same(
+            snap,
+            f"excel:{t}",
+            f"{name}: merged categories, codes shown 00000, a margin in percent, a restock time over 24 hours, a "
+            "16-digit account, #N/A and #REF! (answered: leave empty), =0.1+0.2, a date"
+            + (" (1904 date system)" if "1904" in name else ""),
+            f"{t}.{t}",
+            expected,
+            got,
+            by_file.get(name, []),
+        )
+
+    want = k["monthly/orders_2026-*.xlsx"]
+    r = _rows(snap, "monthly")
+    twice = by_file.get("orders_2026-10.xlsx", [])
+    got = (
+        {"rows": r}
+        if isinstance(r, str)
+        else {"rows": r[0][0], "orders": r[0][1], "sum_Total": cents(r[0][2]), "workbooks": r[0][3]}
+    )
+    expected = {"rows": want["rows"], "orders": want["rows"], "sum_Total": want["sum_Total"], "workbooks": 3}
+    _same(
+        snap,
+        "excel:monthly",
+        "monthly/: a workbook per month is one table; the orders of 1-3 October, in two workbooks, are kept once; "
+        "no Total row; October's sheet is named otherwise",
+        "orders.orders",
+        expected,
+        got,
+        [s for n in ("orders_2026-08.xlsx", "orders_2026-09.xlsx", "orders_2026-10.xlsx") for s in by_file.get(n, [])]
+        or twice,
+    )
+    for prefix, query, file in (("daily_2026", "daily", "daily_2026.xlsx"), ("sales", "named", "named")):
+        want = k["daily_2026.xlsx" if file == "daily_2026.xlsx" else "named/sales_<month>.xlsx"]
+        r, m = _rows(snap, query), _rows(snap, f"{query}:months")
+        got = (
+            {"days": r if isinstance(r, str) else m}
+            if isinstance(r, str) or isinstance(m, str)
+            else {
+                "days": r[0][0],
+                "orders": int(r[0][1]),
+                "sum_Total": cents(r[0][2]),
+                "Day": r[0][3],
+                "by_month": {x[0]: {"days": x[1], "orders": int(x[2]), "sum_Total": cents(x[3])} for x in m},
+            }
+        )
+        expected = {k2: want[k2] for k2 in ("days", "orders", "sum_Total", "by_month")} | {"Day": "DATE"}
+        if file == "named":
+            n = _rows(snap, "named:marketing")
+            got["not_a_month"] = {"sales_marketing.xlsx": n if isinstance(n, str) else n[0][0]}
+            expected["not_a_month"] = want["not_a_month"]
+        _same(
+            snap,
+            "excel:daily_2026:months" if file == "daily_2026.xlsx" else "excel:named_by_month",
+            "daily_2026.xlsx: the sheets Aug, Sep and Oct (the year only in the file's name) are one table, without "
+            "their Total rows"
+            if file == "daily_2026.xlsx"
+            else "named/: sales_Aug.xlsx, sales_Sep.xlsx and sales_Oct.xlsx (the month alone in the file's name) are "
+            "one table; sales_marketing.xlsx, with the same columns, names no month and stays a table of its own",
+            f"{prefix}.{prefix}",
+            expected,
+            got,
+            by_file.get(file, [])
+            or [s for n in ("sales_Aug.xlsx", "sales_Sep.xlsx", "sales_Oct.xlsx") for s in by_file.get(n, [])],
+        )
+
+    refused = {}
+    for name in k["refused"]:
+        srcs = by_file.get(name, [])
+        tables = [tb for tb in snap["tables"] if tb.split(".")[0] == slug(Path(name).stem)]
+        if name.startswith("~$"):  # its name would be the workbook's: no source of its own is the proof
+            refused[name] = "ignored" if not srcs else f"read: {[(s['status'], s.get('error')) for s in srcs]}"
+        else:
+            ok = srcs and all(s["status"] in ("skipped", "error") and s.get("error") for s in srcs) and not tables
+            refused[name] = "refused, with a reason" if ok else f"read: {[(s['status'], s.get('error')) for s in srcs]}"
+    want_refused = {n: ("ignored" if n.startswith("~$") else "refused, with a reason") for n in k["refused"]}
+    record(
+        "excel:refused",
+        "excel",
+        "a truncated workbook, one with a DOCTYPE, an encrypted one and Excel's lock file are not read as data",
+        CORRECT if refused == want_refused else SILENT,
+        json.dumps(k["refused"]),
+        json.dumps(refused),
+        evidence="; ".join(f"{n}: {s.get('error')}" for n in k["refused"] for s in by_file.get(n, []))[:500],
+        repro="excel/refused",
+    )
+    srcs = {s.get("member"): s for s in by_file.get("prices_not_calculated.xlsx", [])}
+    n = _rows(snap, "suppliers")
+    prices = srcs.get("Prices") or {}
+    got = {
+        "Prices": "waits, with a reason"
+        if "prices_not_calculated.prices" not in snap["tables"] and "saved result" in (prices.get("error") or "")
+        else f"{prices.get('status')}: {prices.get('error')}",
+        "Suppliers": n if isinstance(n, str) else n[0][0],
+    }
+    expected = {"Prices": "waits, with a reason", "Suppliers": k["prices_not_calculated.xlsx"]["Suppliers"]}
+    record(
+        "excel:not_calculated",
+        "excel",
+        "a sheet of formulas without saved results waits; the other sheet of the workbook is imported",
+        CORRECT if got == expected else SILENT,
+        json.dumps(expected),
+        json.dumps(got),
+        evidence=str(prices.get("error"))[:300],
+        repro="excel/refused/prices_not_calculated.xlsx",
+    )
+    record(
+        "excel:libreoffice_copies",
+        "excel",
+        "the LibreOffice copies were made from today's workbooks",
+        CORRECT if not stale else SILENT,
+        "made from the workbooks of this run",
+        f"made from older workbooks: {stale}: run acceptance/make_libreoffice.py" if stale else "yes",
+        repro="repro/excel/libreoffice.json",
+    )
+
+
 # ------------------------------------------------------------------ answering the product's questions
 
 # Repro files whose date order the file oracle (FILE_KINDS) does not cover.
@@ -1203,6 +1595,8 @@ def owner_answer(path: str, q: dict) -> str | None:
         if "/total/" in p:
             return "drop"
         return "keep"  # no other file of the shop has a Total row
+    if q.get("kind") == "sheet_errors" and "/excel/" in p:
+        return "empty"  # the broken reference (#REF!) holds no value the owner knows: leave it empty
     if q.get("kind") == "correction" and "/corrected/" in p:
         return "replace"  # the corrected file is the right one
     if q.get("kind") == "columns" and ("/bank_statement_" in p or "/rename/" in p):
@@ -1395,7 +1789,8 @@ def run_once(product: Path, wheel: Path, rev: str, out: Path, deps: str) -> dict
     )
     grade_business("stage2", snap2, exports, key)
 
-    grade_repros(Product(bindir, out / "repro-home"), out)
+    grade_repros(Product(bindir, out / "repro-home"), out, key, gen / "stage1/exports/stock/stock_list.xlsx")
+    grade_excel(Product(bindir, out / "excel-home"), out, key, gen)
     seconds = round(time.monotonic() - t0, 1)
     meta = {
         "when": datetime.now().strftime("%Y-%m-%d %H:%M"),

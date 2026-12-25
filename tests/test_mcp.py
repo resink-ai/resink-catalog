@@ -96,7 +96,7 @@ async def test_sample_limit_is_capped(mcp):
 
 async def test_query_sql_reads(mcp):
     r = data(await mcp.call_tool("query_sql", {"sql": "select count(*) as n, sum(amount) as total from shop.orders"}))
-    assert r == {"columns": ["n", "total"], "rows": [[30, 45.0]], "truncated": False}
+    assert r == {"columns": ["n", "total"], "types": ["long", "double"], "rows": [[30, 45.0]], "truncated": False}
     r = data(await mcp.call_tool("query_sql", {"sql": "select id from shop.orders order by id", "limit": 5}))
     assert len(r["rows"]) == 5 and r["truncated"] is True
 
@@ -204,10 +204,16 @@ async def test_list_sources(mcp, cat, tmp_path):
     f.write_text("x\n1\n")
     cat.import_file(f, "main.a")
     [s] = data(await mcp.call_tool("list_sources", {}))
-    assert (s["target_table"], s["status"], s["rows"], s["question"]) == ("main.a", "imported", 1, None)
+    assert (s["target_table"], s["status"], s["rows"], s["question"], s["member"]) == (
+        "main.a",
+        "imported",
+        1,
+        None,
+        "",
+    )
     assert data(await mcp.call_tool("list_sources", {"status": "error"})) == []
     d = data(await mcp.call_tool("describe_table", {"table": "main.a"}))
-    assert d["sources"][0]["path"] == str(f.resolve())
+    assert d["sources"][0]["path"] == "a.csv"  # a file imported alone: its name, never a path of the computer
 
 
 # ---------------------------------------------------------------------------------- the real transports
@@ -245,3 +251,11 @@ async def test_over_http_the_token_is_required(live_server, cat):
         assert (await client.call_tool("query_sql", {"sql": "delete from shop.orders"})).is_error
     await http.aclose()
     assert [n["author"] for n in Catalog(live_server.home).list_notes("shop.orders")] == ["ai"]
+
+
+async def test_a_failed_query_tells_the_ai_the_plain_sentence_and_duckdbs_details(mcp):
+    r = await mcp.call_tool("query_sql", {"sql": "select amout from shop.orders"})
+    assert r.is_error
+    text = r.content[0].text
+    assert 'There is no column "amout" in this query. Did you mean "amount"?' in text
+    assert "Details: Binder Error" in text and "Candidate bindings" in text

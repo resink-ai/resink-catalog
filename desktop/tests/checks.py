@@ -1642,6 +1642,315 @@ def check_pick_and_drop():
         srv.shutdown()
 
 
+OCTOBER_TOTAL = (
+    'SELECT sum("Total") - sum("Refunded Amount") FROM shopify.orders_export '
+    """WHERE "Financial Status" IS NOT NULL AND substr(CAST("Created at" AS VARCHAR), 1, 7) = '2026-10'"""
+)
+# the shop's Excel stage (acceptance/shop/excel.py), when the engine reads Excel: one month's workbook dropped on
+# its own, and a dropped folder of a workbook per month (one data set)
+ORDERS_TOTAL = 'SELECT count(*), sum("Total") FROM {table}'
+
+
+def owner_choice(path: str, q: dict) -> str | None:
+    """What the shop's owner answers (acceptance/run.py, owner_answer): the truth of the fictional shop's files."""
+    p = Path(path).as_posix()
+    if q.get("kind") == "columns" and "/bank_statement_" in p and q.get("pairs") == [["Payee", "Counterparty"]]:
+        return "rename"  # the bank renamed Payee to Counterparty in November
+    if q.get("kind") == "date_order" and "/bank_statement_" in p:
+        return "day_first"  # a European bank
+    if q.get("kind") == "total_row":
+        return "drop" if "/sales_over_time_" in p else "keep"
+    if q.get("kind") == "sheet_errors" and p.lower().endswith((".xlsx", ".xlsm")):
+        return "empty"  # the broken reference (#REF!) holds no value the owner knows
+    return None
+
+
+def money(app, sql: str) -> str | None:
+    """The first value of a query, as money (two decimals), or None."""
+    r = api(app.port, app.token(), "/api/v1/query", {"sql": sql})
+    v = r["rows"][0][-1] if r.get("rows") else None
+    return None if v is None else f"{float(v):.2f}"
+
+
+def october(app) -> str | None:
+    return money(app, OCTOBER_TOTAL)
+
+
+def answer_waiting(app, asked: list[str]) -> None:
+    """Answer each waiting file the way the owner would (the truth), else with the recommended choice."""
+    for _ in range(10):
+        waiting = api(app.port, app.token(), "/api/v1/questions")
+        if not waiting:
+            return
+        for src in waiting:
+            q = src.get("question") or {}
+            choice = owner_choice(src["path"], q) or q.get("recommended")
+            asked.append(f"{Path(src['path']).name}: {q.get('kind')} -> {choice}")
+            api(app.port, app.token(), f"/api/v1/sources/{src['id']}/answer", {"choice": choice}, timeout=300)
+
+
+def sources_under(app, place: Path) -> list[dict]:
+    """The sources of a file, or of the files of a folder."""
+    out = []
+    for s in api(app.port, app.token(), "/api/v1/sources"):
+        p = Path(s["path"])
+        if p == place or p.parent == place:
+            out.append(s)
+    return out
+
+
+def check_owner_path():
+    """The path the owner cares about, with the fictional shop of the acceptance tests and its answer key: install,
+    choose the shop folder (the system window's answer injected), import, answer the waiting questions, read the
+    October total; the next month's files arrive (the corrected October export, November); quit, upgrade, the
+    same total. With the Excel stage, one month's workbook and a folder of monthly workbooks are dropped on the window
+    first (a real drop, handled by the page). The page's part goes through the engine's API, as the screens do."""
+    shop = Path(ARGS.fixtures) / "shop"
+    if not (shop / "answer_key.json").exists():
+        record("the owner's path", False, f"no shop fixture in {shop}")
+        return
+    key = json.loads((shop / "answer_key.json").read_text(encoding="utf-8"))
+    first = key["files"]["stage1/shopify/orders_export_2026-10.csv"]["kept_by_created_month"]["2026-10"]
+    truth = key["monthly"]["2026-10"]["order_month_kept"]
+    folder = Path(ARGS.scratch) / "Fernhill Tea Co"
+    shutil.rmtree(folder, ignore_errors=True)
+    shutil.copytree(shop / "stage1" / "exports", folder)
+    env = {
+        "RESINK_DESKTOP_TEST_PROBE": "1",
+        "RESINK_DESKTOP_TEST_PICK_FOLDER": str(folder),
+        "RESINK_DESKTOP_TEST_PICK_FILE": "cancel",
+    }
+    excel = shop / "excel"
+    workbook = monthly = None
+    if (excel / "orders_2026-10.xlsx").exists() and (excel / "monthly").is_dir():
+        workbook = Path(ARGS.scratch) / "Fernhill workbooks" / "orders_2026-10.xlsx"
+        monthly = Path(ARGS.scratch) / "Fernhill monthly"
+        for d in (workbook.parent, monthly):
+            shutil.rmtree(d, ignore_errors=True)
+        workbook.parent.mkdir(parents=True)
+        shutil.copy2(excel / "orders_2026-10.xlsx", workbook)
+        shutil.copytree(excel / "monthly", monthly)
+        env["RESINK_DESKTOP_TEST_DROP"] = json.dumps([str(workbook), str(monthly)])
+    home = fresh_home("owner")
+    t0 = time.time()
+    steps: list[str] = []
+    asked: list[str] = []
+    kept: dict[str, str | None] = {}  # what must be the same after the upgrade
+
+    def item(what, ok, evidence):
+        record(f"the owner's path: {what}", ok, evidence)
+
+    app = App(home, "owner", env_extra=env)
+    app2 = None
+    try:
+        if app.wait_ready() is None:
+            item("the app starts", False, "no UI")
+            return
+        steps.append(f"version {app.version}, UI after {app.ready:.1f}s")
+        picked = None
+        end = time.time() + 30
+        while picked is None and time.time() < end:
+            for line in logs_since(app.t_ms, r"page title: rc-probe:"):
+                r = json.loads(line.split("page title: rc-probe:", 1)[1])
+                if r.get("origin") == f"http://127.0.0.1:{app.port}":
+                    picked = (r.get("folder") or {}).get("ok")
+            time.sleep(0.3)
+        item(
+            "the shop folder is chosen in the system's window (answer injected)",
+            picked == str(folder),
+            f"pickPath('folder') gave {picked!r}",
+        )
+        if picked != str(folder):
+            return
+        if workbook is not None:
+            # the drop reaches the Welcome screen: a workbook is imported at once (or waits for an answer), a folder
+            # is only looked at
+            t = time.time()
+            end = time.time() + 120
+            got_file: list[dict] = []
+            got_folder: list[dict] = []
+            while time.time() < end:
+                got_file = sources_under(app, workbook)
+                got_folder = sources_under(app, monthly)
+                if got_file and all(s["status"] in ("imported", "waiting") for s in got_file) and len(got_folder) == 3:
+                    break
+                time.sleep(0.5)
+            answer_waiting(app, asked)
+            got_file = sources_under(app, workbook)
+            table = got_file[0]["target_table"] if got_file else None
+            r = api(app.port, app.token(), "/api/v1/query", {"sql": ORDERS_TOTAL.format(table=table)}) if table else {}
+            rows, total = (r.get("rows") or [[None, None]])[0]
+            total = None if total is None else f"{float(total):.2f}"
+            want = key["excel"]["orders_2026-10.xlsx"]
+            kept["dropped workbook"] = total
+            item(
+                "one workbook dropped on the window is imported at once, with the right total",
+                rows == want["rows"]
+                and total == want["sum_Total"]
+                and all(s["status"] == "imported" for s in got_file),
+                f"{workbook.name}: {[(s.get('member'), s['status'], s['target_table']) for s in got_file]}; {rows} "
+                f"orders, Total {total}; the answer key {want['rows']} orders, {want['sum_Total']}; questions {asked}; "
+                f"{time.time() - t:.1f}s after the window was ready",
+            )
+            # the dropped folder: nothing imported until the person confirms, as for any folder
+            proposed = [s["status"] for s in got_folder]
+            t = time.time()
+            api(app.port, app.token(), "/api/v1/sources/import", {"root": str(monthly)}, timeout=300)
+            answer_waiting(app, asked)
+            tables = sorted({s["target_table"] for s in sources_under(app, monthly)})
+            r = (
+                api(app.port, app.token(), "/api/v1/query", {"sql": ORDERS_TOTAL.format(table=tables[0])})
+                if tables
+                else {}
+            )
+            rows, total = (r.get("rows") or [[None, None]])[0]
+            total = None if total is None else f"{float(total):.2f}"
+            want = key["excel"]["monthly/orders_2026-*.xlsx"]
+            kept["monthly total"] = total
+            item(
+                "a folder of a workbook per month, dropped and confirmed, is one data set with the right total",
+                proposed == ["proposed"] * 3
+                and len(tables) == 1
+                and rows == want["rows"]
+                and total == want["sum_Total"],
+                f"before the import {proposed}; data sets {tables}; {rows} orders, Total {total}; the answer key "
+                f"{want['rows']} orders, {want['sum_Total']}; {time.time() - t:.1f}s",
+            )
+        t = time.time()
+        api(app.port, app.token(), "/api/v1/roots", {"path": picked})
+        res = api(app.port, app.token(), "/api/v1/sources/import", {"root": picked}, timeout=300)
+        answer_waiting(app, asked)
+        kinds = sorted({x.get("outcome") for x in res})
+        oct1 = october(app)
+        steps.append(f"imported {len(res)} files ({', '.join(map(str, kinds))}) in {time.time() - t:.1f}s")
+        item(
+            "after the first import the October total is the files' own",
+            oct1 == first,
+            f"October total {oct1}, the answer key for these files {first}; " + "; ".join(steps),
+        )
+        # next month: the corrected October export replaces the old one, November arrives
+        shutil.copytree(shop / "stage2" / "exports", folder, dirs_exist_ok=True)
+        t = time.time()
+        api(app.port, app.token(), "/api/v1/sources/scan", {"apply": True}, timeout=300)
+        api(app.port, app.token(), "/api/v1/roots", {"path": picked})
+        api(app.port, app.token(), "/api/v1/sources/import", {"root": picked}, timeout=300)
+        answer_waiting(app, asked)
+        left = api(app.port, app.token(), "/api/v1/questions")
+        oct2 = october(app)
+        kept["October"] = oct2
+        item(
+            "the next month's files and the waiting questions answered: October is true",
+            oct2 == truth and bool(asked) and not left,
+            f"October total {oct2}, the answer key {truth}; questions answered {asked}; still waiting {len(left)}; "
+            f"{time.time() - t:.1f}s",
+        )
+        app.quit()
+        if not ARGS.upgrade_to:
+            return
+        r = ARGS.install(ARGS.upgrade_to)
+        app2 = App(home, "owner-upgraded")
+        app2.wait_ready()
+        after = {"October": october(app2) if app2.port else None}
+        if workbook is not None and app2.port:
+            tw = sources_under(app2, workbook)
+            tm = sources_under(app2, monthly)
+            after["dropped workbook"] = money(app2, ORDERS_TOTAL.format(table=tw[0]["target_table"])) if tw else None
+            after["monthly total"] = money(app2, ORDERS_TOTAL.format(table=tm[0]["target_table"])) if tm else None
+        item(
+            "after quitting and upgrading, the same totals",
+            r.returncode == 0 and app2.version not in (None, app.version) and after == kept,
+            f"{app.version} -> {app2.version} (installer exit {r.returncode}); before {kept}, after {after}; "
+            f"the whole path took {time.time() - t0:.0f}s",
+        )
+    except Exception as e:
+        item("ran through", False, f"{type(e).__name__}: {str(e)[:300]}; " + "; ".join(steps))
+    finally:
+        for a in (app, app2):
+            if a is not None and a.p.poll() is None:
+                a.quit()
+        kill_all()
+        if ARGS.upgrade_to and ARGS.downgrade_to:  # the later checks expect version A installed
+            ARGS.install(ARGS.downgrade_to)
+
+
+def check_previous_version():
+    """An upgrade from an earlier test build (--previous, such as the one the owner has) to this one keeps the data:
+    the tables, the answers to the files' questions (nothing is asked again), the saved queries and the notes."""
+    if not (ARGS.previous and ARGS.downgrade_to):
+        return
+    shop = Path(ARGS.fixtures) / "shop"
+    folder = Path(ARGS.scratch) / "Fernhill Tea Co (previous)"
+    shutil.rmtree(folder, ignore_errors=True)
+    shutil.copytree(shop / "stage1" / "exports", folder)
+    note = "Checked against the bank statement, 2 November"
+    saved = "October total, orders"
+    old = new = None
+    try:
+        r0 = ARGS.install(ARGS.previous)
+        home = fresh_home("previous")
+        old = App(home, "previous-old")
+        old.wait_ready()
+        asked: list[str] = []
+        api(old.port, old.token(), "/api/v1/roots", {"path": str(folder)})
+        api(old.port, old.token(), "/api/v1/sources/import", {"root": str(folder)}, timeout=300)
+        answer_waiting(old, asked)
+        # the next month: the bank renamed a column, a question the owner answers once
+        shutil.copytree(shop / "stage2" / "exports", folder, dirs_exist_ok=True)
+        api(old.port, old.token(), "/api/v1/sources/scan", {"apply": True}, timeout=300)
+        api(old.port, old.token(), "/api/v1/sources/import", {"root": str(folder)}, timeout=300)
+        answer_waiting(old, asked)
+        api(old.port, old.token(), "/api/v1/queries", {"name": saved, "sql": OCTOBER_TOTAL})
+        api(old.port, old.token(), "/api/v1/tables/shopify.orders_export/notes", {"body": note})
+
+        def state(app) -> dict:
+            tables = api(app.port, app.token(), "/api/v1/tables")
+            tables = tables.get("tables", tables) if isinstance(tables, dict) else tables
+            names = sorted(t["name"] if isinstance(t, dict) else str(t) for t in tables)
+            info = json.dumps(api(app.port, app.token(), "/api/v1/tables/shopify.orders_export"))
+            queries = [q.get("name") for q in api(app.port, app.token(), "/api/v1/queries")]
+            srcs = api(app.port, app.token(), "/api/v1/sources")
+            return {
+                "tables": names,
+                "October": october(app),
+                "saved query": saved in queries,
+                "note": note in info,
+                "imported files": sorted(Path(s["path"]).name for s in srcs if s["status"] == "imported"),
+            }
+
+        before = state(old)
+        v_old = old.version
+        old.quit()
+        r1 = ARGS.install(ARGS.downgrade_to)  # this build's first version
+        new = App(home, "previous-new")
+        new.wait_ready()
+        after = state(new)
+        # the answers stay: looking at the folder again and importing it asks nothing
+        api(new.port, new.token(), "/api/v1/sources/scan", {"apply": True}, timeout=300)
+        api(new.port, new.token(), "/api/v1/sources/import", {"root": str(folder)}, timeout=300)
+        again = api(new.port, new.token(), "/api/v1/questions")
+        record(
+            "upgrade from the previous test build keeps the tables, the answers, the saved queries and the notes",
+            r0.returncode == 0
+            and r1.returncode == 0
+            and new.version not in (None, v_old)
+            and bool(asked)
+            and before["saved query"]
+            and before["note"]
+            and after == before
+            and not again,
+            f"{v_old} -> {new.version} (installer exits {r0.returncode}, {r1.returncode}); answered before {asked}; "
+            f"before {before}; after {after}; asked again after a new import {len(again)}",
+        )
+    except Exception as e:
+        record("upgrade from the previous test build", False, f"{type(e).__name__}: {str(e)[:300]}")
+    finally:
+        for a in (old, new):
+            if a is not None and a.p.poll() is None:
+                a.quit()
+        kill_all()
+        ARGS.install(ARGS.downgrade_to)  # the later checks expect version A installed
+
+
 def check_single_instance():
     home = fresh_home("single")
     app = App(home, "single-1")
@@ -1692,6 +2001,84 @@ def check_token_not_logged():
         f"searched {len(tokens)} tokens in shell logs, engine logs, driver log and webview data: "
         + (f"FOUND in {sorted(set(hits))}" if hits else "not found"),
     )
+
+
+def check_engine_in_use():
+    """Windows: Claude keeps `resink-catalog-engine.exe mcp` of the installed engine running, so an upgrade cannot
+    replace the engine's files. The installer (shell/src-tauri/windows/hooks.nsh) must notice, never stop that
+    process, and leave everything as it was; a silent install stops with an error. The app's own engine, an engine of
+    another install folder and an install over the same version do not stop it."""
+    if not IS_WIN or not (ARGS.upgrade_to and ARGS.downgrade_to):
+        return
+    exe = Path(ARGS.engine_dir) / "resink-catalog-engine.exe"
+    version_file = Path(ARGS.install_dir) / "app-version.txt"
+    version = lambda: version_file.read_text().strip() if version_file.exists() else None  # noqa: E731
+    other = Path(ARGS.scratch) / "another-install"
+    shutil.rmtree(other, ignore_errors=True)
+    shutil.copytree(ARGS.engine_dir, other / "engine")
+
+    def mcp(program: Path, tag: str) -> subprocess.Popen:
+        """An MCP client's engine: started from the installed program, kept alive by an open stdin, as Claude does."""
+        env = dict(os.environ, RESINK_CATALOG_HOME=str(fresh_home(tag)))
+        return subprocess.Popen(
+            [str(program), "mcp"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env
+        )
+
+    def stop(p: subprocess.Popen) -> None:
+        if p.poll() is None:
+            p.stdin.close()
+            try:
+                p.wait(15)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
+    ARGS.install(ARGS.downgrade_to)  # start from version A: the upgrade checks before leave B installed
+    hook_log = Path(os.environ.get("TEMP", tempfile.gettempdir())) / "resink-catalog-install-check.log"
+    hook_log.unlink(missing_ok=True)
+    looked = lambda: hook_log.read_text(errors="replace").strip().splitlines()[-1:] if hook_log.exists() else []  # noqa: E731
+    app = App(fresh_home("inuse-app"), "inuse-app")  # first: a new App waits for engines left over
+    claude = mcp(exe, "inuse-claude")
+    foreign = mcp(other / "engine" / "resink-catalog-engine.exe", "inuse-foreign")
+    try:
+        app.wait_ready()
+        time.sleep(2)
+        v0 = version()
+        t = time.time()
+        r = ARGS.install(ARGS.upgrade_to)
+        blocked_s = time.time() - t
+        record(
+            "Claude uses the engine: a silent upgrade stops, changes nothing and stops no process",
+            r.returncode != 0 and version() == v0 and claude.poll() is None and app.p.poll() is None,
+            f"installer exit {r.returncode} after {blocked_s:.1f}s; installed version {v0} -> {version()}; "
+            f"Claude's engine still running {claude.poll() is None}; the app still running {app.p.poll() is None}; "
+            f"console {(r.stdout + r.stderr).strip()[:200]!r}; the installer looked: {looked()}",
+        )
+        stop(claude)
+        t = time.time()
+        r = ARGS.install(ARGS.upgrade_to)
+        record(
+            "after Claude quits, the upgrade goes through; the app's own engine and another install's do not stop it",
+            r.returncode == 0 and version() not in (None, v0) and foreign.poll() is None,
+            f"installer exit {r.returncode} after {time.time() - t:.1f}s; installed version {v0} -> {version()}; "
+            f"the other install folder's engine still running {foreign.poll() is None}; "
+            f"the app was running: closed by the installer {wait_gone(app.p.pid, 15) is not None}; "
+            f"the installer looked: {looked()}",
+        )
+        v1 = version()
+        r = ARGS.install(ARGS.upgrade_to)
+        record(
+            "the same installer again: installs, nothing in use",
+            r.returncode == 0 and version() == v1,
+            f"installer exit {r.returncode}; installed version {version()}",
+        )
+    finally:
+        stop(claude)
+        stop(foreign)
+        if app.p.poll() is None:
+            app.quit()
+        kill_all()
+        ARGS.install(ARGS.downgrade_to)  # the later checks expect version A installed
+        shutil.rmtree(other, ignore_errors=True)
 
 
 def check_upgrade():
@@ -1848,6 +2235,7 @@ def main():
     ap.add_argument("--idle", type=int, default=30)
     ap.add_argument("--tauri-driver")
     ap.add_argument("--upgrade-to", help="installer of version B")
+    ap.add_argument("--previous", help="installer of an earlier test build: an upgrade from it must keep the data")
     ap.add_argument("--downgrade-to", help="installer of version A (Linux: upgrade-while-running check)")
     ap.add_argument("--install-cmd", default="sudo dpkg -i {}", help="installs an installer file; {} is the file")
     ap.add_argument("--only", default="")
@@ -1877,11 +2265,14 @@ def main():
         "single": check_single_instance,
         "cli": check_cli_and_app,
         "pick": check_pick_and_drop,
+        "owner": check_owner_path,
         "window": check_one_window,
         "killimport": check_kill_during_import,
         "error": check_start_error,
         "lifecycle": check_lifecycle,
         "upgrade": check_upgrade,
+        "inuse": check_engine_in_use,
+        "previous": check_previous_version,
         "token": check_token_not_logged,
     }
     only = [x for x in ARGS.only.split(",") if x]

@@ -41,6 +41,29 @@ def _json(status: int, body, headers: dict | None = None) -> httpx2.Response:
     return httpx2.Response(status, json=body, headers=headers or {})
 
 
+def schema_refused(old: dict, new: dict) -> str | None:
+    """push_core's `schema_change` for top-level columns, by field id: a dropped or replaced column, or a type change
+    other than int to long, float to double or a decimal's precision with the same scale, is a conflict."""
+    import re
+
+    def dec(t):
+        m = re.fullmatch(r"decimal\((\d+),\s*(\d+)\)", t) if isinstance(t, str) else None
+        return (int(m[1]), int(m[2])) if m else None
+
+    now = {f["id"]: f for f in new["fields"]}
+    for f in old["fields"]:
+        g = now.get(f["id"])
+        if g is None:
+            return f"{f['name']}: columns with field ids [{f['id']}] were dropped; v0 does not push that"
+        a, b = f["type"], g["type"]
+        if a == b or (a, b) in {("int", "long"), ("float", "double")}:
+            continue
+        da, db = dec(a), dec(b)
+        if not (da and db and da[1] == db[1] and db[0] >= da[0]):
+            return f"{g['name']}: {a} cannot change to {b}"
+    return None
+
+
 def problem(status: int, code: str, title: str, detail: str = "", **extra) -> httpx2.Response:
     body = {"type": "about:blank", "title": title, "status": status, "code": code, "detail": detail, **extra}
     headers = {"Content-Type": "application/problem+json"}
@@ -424,6 +447,12 @@ class FakeCloud:
             return problem(422, "invalid_parquet", "Files missing", "not every file is uploaded")
         key = (s.workspace_id, cloud_name(s.table["namespace"], s.table["name"]))
         t = self.tables.setdefault(key, CloudTable(str(uuid.uuid4()), s.body["source_table_uuid"]))
+        last = t.snapshots[-1]["schema"] if t.snapshots else None
+        for snap in s.body["snapshots"]:  # push_core `schema_change`: refused before anything is published
+            why = schema_refused(last, snap["schema"]) if last else None
+            if why:
+                return problem(409, "schema_conflict", "Schema conflict", why)
+            last = snap["schema"]
         mapping = []
         for snap in s.body["snapshots"]:
             added = sorted(f["file_id"] for f in snap["added_files"])

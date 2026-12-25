@@ -680,8 +680,9 @@ fn grant_engine_page(app: &AppHandle, port: u16) {
     }
 }
 
-/// The file types the engine reads (readers.py): CSV, Parquet, SQLite.
-const DATA_FILES: &[&str] = &["csv", "tsv", "txt", "parquet", "sqlite", "sqlite3", "db", "db3"];
+/// The file types the engine reads (readers.py): Excel, CSV, Parquet, SQLite.
+const DATA_FILES: &[&str] = &["xlsx", "xlsm", "csv", "tsv", "txt", "parquet", "sqlite", "sqlite3", "db", "db3"];
+const DATA_FILES_LABEL: &str = "Excel, CSV, Parquet or SQLite";
 
 /// window.resinkDesktop.pickPath("folder" | "file"): the system's own window; the chosen path, or null when
 /// cancelled. It only returns a path: reading the file is the engine's business, through its own API.
@@ -709,7 +710,7 @@ async fn pick_path(webview: tauri::Webview, kind: String) -> Result<Option<Strin
         let p = if folder {
             d.set_title("Choose a folder with data files").blocking_pick_folder()
         } else {
-            d.set_title("Choose a data file").add_filter("CSV, Parquet or SQLite", DATA_FILES).blocking_pick_file()
+            d.set_title("Choose a data file").add_filter(DATA_FILES_LABEL, DATA_FILES).blocking_pick_file()
         };
         p.and_then(|p| p.into_path().ok())
     };
@@ -956,6 +957,32 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    /// The file window offers exactly the endings the engine reads: readers.py's *_SUFFIXES sets (build-app.sh
+    /// passes its path; without it, only the list itself is checked).
+    #[test]
+    fn the_file_window_offers_what_the_engine_reads() {
+        use super::{DATA_FILES, DATA_FILES_LABEL};
+        let mut ours: Vec<&str> = DATA_FILES.to_vec();
+        ours.sort();
+        for e in ["xlsx", "xlsm", "csv", "parquet", "sqlite"] {
+            assert!(ours.contains(&e), "{e} is missing");
+        }
+        assert_eq!(DATA_FILES_LABEL, "Excel, CSV, Parquet or SQLite");
+        let Ok(path) = std::env::var("RESINK_READERS_PY") else { return };
+        let py = std::fs::read_to_string(&path).expect("readers.py");
+        let mut engine: Vec<String> = py
+            .lines()
+            .filter(|l| l.split_whitespace().next().is_some_and(|w| w.ends_with("_SUFFIXES")) && l.contains("= {"))
+            .flat_map(|l| {
+                let set = &l[l.find('{').unwrap() + 1..l.find('}').unwrap()];
+                set.split(',').map(|x| x.trim().trim_matches('"').trim_start_matches('.').to_string()).collect::<Vec<_>>()
+            })
+            .filter(|x| !x.is_empty())
+            .collect();
+        engine.sort();
+        assert_eq!(ours, engine, "the file window's endings differ from readers.py");
+    }
+
     use super::{parse_listen_line, plain_reason};
 
     #[test]

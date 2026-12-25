@@ -65,6 +65,9 @@ def serve(home: Path, port: int, open_browser: bool, exit_with_parent: bool = Fa
     ensure_home(home)
     hold = _hold_catalog(home)  # held for the life of the server, even while idle, so `restore` refuses
     init_db(home)
+    from . import ai_activity
+
+    ai_activity.mark_version(home)  # an older `mcp` process still running (Claude keeps it) now knows it is old
     token = load_or_create_token(home)
     sock = _bind(port)
     actual_port = sock.getsockname()[1]
@@ -73,7 +76,9 @@ def serve(home: Path, port: int, open_browser: bool, exit_with_parent: bool = Fa
     print(f"resink-catalog {__version__} listening on {url}", flush=True)
     if open_browser:
         webbrowser.open(url)
-    config = uvicorn.Config(create_app(token, home), log_level="warning")
+    app = create_app(token, home)
+    app.state.hold = hold  # a restore from the app gives it up for the exclusive lock and takes it back
+    config = uvicorn.Config(app, log_level="warning")
     server = uvicorn.Server(config)
     if exit_with_parent:
         from .parent_watch import watch_parent
@@ -85,7 +90,8 @@ def serve(home: Path, port: int, open_browser: bool, exit_with_parent: bool = Fa
     try:
         server.run(sockets=[sock])
     finally:
-        hold.release()
+        if app.state.hold is not None:
+            app.state.hold.release()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -111,6 +117,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ki.add_argument("--codex", nargs="?", const="", metavar="DIR", help="for Codex (default ~/.codex/prompts)")
     ks.add_parser("config", help="print the MCP configuration for both tools")
+    cc = sub.add_parser("connect", help="connect an AI app on this computer to the catalog")
+    cc.add_argument("app", choices=["claude"], help="the Claude desktop app")
+    cc.add_argument("--home", type=Path, default=None, help="data directory")
+    how = cc.add_mutually_exclusive_group()
+    how.add_argument("--show", action="store_true", help="only show what would be written, change nothing")
+    how.add_argument("--disconnect", action="store_true", help="remove this app's connection, and nothing else")
+    cc.add_argument("--replace", action="store_true", help="replace a connection of the same name made elsewhere")
     b = sub.add_parser("backup", help="copy the catalog and every file it references to a new directory, consistently")
     b.add_argument("dest", type=Path, help="a new or empty directory outside the catalog's own")
     b.add_argument("--home", type=Path, default=None, help="data directory")
@@ -145,7 +158,11 @@ def build_parser() -> argparse.ArgumentParser:
         q.add_argument("--home", type=Path, default=None, help="data directory")
         q.add_argument("--json", action="store_true", help="print machine-readable output")
         if name == "import":
-            q.add_argument("path", type=Path, help="a CSV, Parquet or SQLite file, or a folder added with add-folder")
+            q.add_argument(
+                "path",
+                type=Path,
+                help="a CSV, Parquet or SQLite file, or a folder added with add-folder (an Excel workbook: its folder)",
+            )
             q.add_argument("--table", help="target table, 'name' or 'namespace.name' (single file only)")
             q.add_argument("--namespace", help="for a SQLite database: the namespace (default: named after the file)")
             q.add_argument(
@@ -212,11 +229,34 @@ def _files(n: int) -> str:
     return "1 file waits" if n == 1 else f"{n} files wait"
 
 
+def _book_line(name: str, results) -> str:
+    """What became of a workbook's sheets, in one line: `orders.xlsx: 2 sheets imported, 1 waits for your answer`."""
+    results = [r for r in results if Path(r.path).name == name]  # not a file of its export asked to join
+    n = {o: sum(r.outcome == o for r in results) for o in ("waiting", "error", "skipped")}
+    done = len(results) - sum(n.values())
+
+    def sheets(k: int) -> str:
+        return f"{k} sheet" if k == 1 else f"{k} sheets"
+
+    parts = [f"{sheets(done)} imported"] if done or not results else []
+    if n["waiting"]:
+        parts.append(f"{sheets(n['waiting'])} {'waits' if n['waiting'] == 1 else 'wait'} for your answer")
+    if n["error"]:
+        parts.append(f"{sheets(n['error'])} could not be imported")
+    if n["skipped"]:
+        parts.append(f"{sheets(n['skipped'])} left aside (see above why)")
+    return f"{name}: " + ", ".join(parts)
+
+
 def _result_lines(results) -> list[str]:
     return [
         line
         for r in results
-        for line in [f"{r.outcome:9} {r.table:30} {r.path}" + (f"  ({r.error})" if r.error and not r.question else "")]
+        for line in [
+            f"{r.outcome:9} {r.table:30} {r.path}"
+            + (f" ({r.member})" if r.member else "")
+            + (f"  ({r.error})" if r.error and not r.question else "")
+        ]
         + [f"          note: {n}" for n in r.notes]
         + (_question_lines(r.source_id, r.question) if r.question else [])
     ]
@@ -301,7 +341,7 @@ def run_command(args) -> int:
                     + (
                         f"{len(skipped)} data files were skipped (see above)"
                         if skipped
-                        else "no CSV, Parquet or SQLite files found"
+                        else "no CSV, Parquet, SQLite or Excel files found"
                     )
                 )
             _print(args, found, lines)
@@ -311,7 +351,8 @@ def run_command(args) -> int:
                 return WAITING
         elif args.command == "import":
             types = _parse_types(args.type)
-            sqlite = args.path.is_file() and detect_format(args.path.expanduser().resolve()) == "sqlite"
+            fmt = detect_format(args.path.expanduser().resolve()) if args.path.is_file() else None
+            sqlite, workbook = fmt == "sqlite", fmt == "xlsx"
             if args.path.is_dir():
                 if types:
                     raise ImportErrorForUser("--type applies to one file, not to a folder")
@@ -323,11 +364,23 @@ def run_command(args) -> int:
                         "namespace (use --namespace) with one table per table"
                     )
                 results = cat.import_database(args.path, args.namespace)
+            elif workbook:
+                if types or args.table or args.namespace:
+                    raise ImportErrorForUser(
+                        "--type, --table and --namespace apply to one CSV or Parquet file; a workbook becomes one "
+                        "table per sheet, named as when its folder is added"
+                    )
+                results = cat.import_workbook(args.path)
             else:
                 results = [cat.import_file(args.path, args.table, types or None)]
             lines = _result_lines(results)
             asked = [r for r in results if r.outcome == "waiting"]
-            if asked:
+            if workbook:  # the line says it for the sheets
+                lines.append(
+                    _book_line(args.path.expanduser().resolve().name, results)
+                    + (". Answer with the commands above." if asked else "")
+                )
+            elif asked:
                 lines.append(
                     f"{_files(len(asked))} for your answer and {'was' if len(asked) == 1 else 'were'} not imported; "
                     "the others were. "
@@ -506,6 +559,36 @@ def cloud_command(args) -> int:
         return 1
 
 
+def connect_command(args: argparse.Namespace) -> int:
+    from . import connect
+
+    home = ensure_home(args.home or default_home())
+    try:
+        if args.show:
+            st = connect.status(home)
+            print(f"Claude's settings file: {st['config']}")
+            print(f"Now: {st['state'].replace('_', ' ')}")
+            print("This entry would be written under mcpServers, and nothing else is changed:")
+            print(json.dumps(st["proposed"], indent=2))
+            if st["problem"]:
+                print(st["problem"])
+            return 0
+        st = connect.disconnect(home) if args.disconnect else connect.connect(home, args.replace)
+    except connect.NotOurs as e:
+        print(f"{e} Run again with --replace to do so.", file=sys.stderr)
+        return 1
+    except connect.ConnectError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    if args.disconnect:
+        print("Disconnected: this app's entry was removed from Claude's settings. Quit Claude and open it again.")
+    else:
+        print("Connected. Quit Claude completely and open it again; then ask it: what data sets do I have?")
+    if st["backup"]:
+        print(f"The settings file as it was before the first change: {st['backup']}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command in ("login", "logout", "push"):
@@ -528,11 +611,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(p)
         return 0
     if args.command == "mcp":
+        from . import ai_activity
         from .mcp_server import build_server
 
         cat = Catalog(args.home or default_home())
-        build_server(lambda: cat).run("stdio")  # stdout carries the protocol: nothing else may print to it
+        with ai_activity.Running(cat.home) as running:  # so the app can say "quit Claude" when that is what blocks
+            build_server(lambda: cat, running).run("stdio")  # stdout carries the protocol: nothing else may print
         return 0
+    if args.command == "connect":
+        return connect_command(args)
     if args.command in ("backup", "restore"):
         from .backup import BackupError, backup, restore
 

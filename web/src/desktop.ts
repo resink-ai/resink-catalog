@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useLayoutEffect } from "react";
 import { api, type ImportResult, type Source } from "./api";
 
 /**
@@ -17,9 +17,13 @@ export const DROPPED = "resink:paths-dropped";
 
 export const desktop = (): ResinkDesktop | null => (typeof window !== "undefined" && window.resinkDesktop?.pickPath ? window.resinkDesktop : null);
 
-/** Call `onPaths` with the paths dropped on the desktop window while the calling screen is shown. */
+/**
+ * Call `onPaths` with the paths dropped on the desktop window while the calling screen is shown. The listener is
+ * attached with the screen itself (a layout effect), not a moment after it is painted: a drop that comes as soon as
+ * the screen shows would otherwise be lost.
+ */
 export function useDroppedPaths(onPaths: (paths: string[]) => void) {
-  useEffect(() => {
+  useLayoutEffect(() => {
     const on = (e: Event) => {
       const paths = (e as CustomEvent<unknown>).detail;
       if (Array.isArray(paths)) {

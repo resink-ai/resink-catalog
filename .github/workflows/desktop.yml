@@ -35,6 +35,7 @@ on:
 
 permissions:
   contents: read
+  actions: read # only to download an earlier test build's installer (DESKTOP_PREVIOUS_RUN)
 
 concurrency:  # one run per pull request (also when a stacked pull request's base is pushed); never cancelled on main
   group: desktop-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
@@ -44,6 +45,11 @@ env:
   RUNS: "3"
   IDLE: "20"
   ONLY: ${{ inputs.only }}
+  # A test branch may set these: its own version number for the test build (higher than an earlier test build's, so a
+  # person sees which one is installed; nothing else changes), and the run of an earlier test build whose installer
+  # this one must upgrade, keeping the data. Empty: the package's version, no such check.
+  DESKTOP_TEST_VERSION: "0.0.5" # Together 2 only: above the 0.0.3 and 0.0.4 of #56
+  DESKTOP_PREVIOUS_RUN: "51550641702" # Together 2 only: the run of #56, whose installer the owner has
 
 jobs:
   linux:
@@ -61,6 +67,17 @@ jobs:
           DESKTOP_CPUS: "4"
           DESKTOP_MEMORY: 12g
         run: desktop/linux/run.sh build
+      - name: The earlier test build's .deb (DESKTOP_PREVIOUS_RUN)
+        if: env.DESKTOP_PREVIOUS_RUN != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DESKTOP_WORK: ${{ runner.temp }}/out
+        run: |
+          d="$RUNNER_TEMP/previous"; rm -rf "$d"
+          gh run download "$DESKTOP_PREVIOUS_RUN" -R "$GITHUB_REPOSITORY" -n desktop-linux-x64 -D "$d"
+          f=$(find "$d" -name '*.deb' | sort -V | head -1); echo "previous: $f"
+          mkdir -p "$DESKTOP_WORK/previous" && cp "$f" "$DESKTOP_WORK/previous/"
+          echo "DESKTOP_PREVIOUS=previous/$(basename "$f")" >> "$GITHUB_ENV"
       - name: Install and check in a clean Debian 12 desktop (Xvfb, WebKitGTK, WebDriver)
         timeout-minutes: 25
         env:
@@ -121,8 +138,10 @@ jobs:
         run: uv run --no-project --with pyarrow python desktop/tests/make_fixtures.py "$OUT/fixtures"
       - name: App, and a second build with a higher version for the upgrade check
         timeout-minutes: 20
+        env:
+          RESINK_ADHOC_SEAL: "1" # test builds: macOS bundles sealed ad hoc (no certificate), see desktop/macos/sign.sh
         run: |
-          v=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -1)
+          v=${DESKTOP_TEST_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -1)}
           b=$(sh desktop/tests/next_version.sh "$v")
           bash desktop/build-app.sh "$OUT/engine-build" "${{ matrix.bundles }}" "$OUT" "$v"
           bash desktop/build-app.sh "$OUT/engine-build" "${{ matrix.bundles }}" "$OUT" "$b"
@@ -150,6 +169,15 @@ jobs:
             { echo "APP=$dir/resink-catalog-desktop.exe"; echo "ENGINE_DIR=$dir/engine"; echo "INSTALL_DIR=$dir"
               echo "INSTALLER_A=$a"; echo "INSTALLER_B=$(ls "$APP_B"/*-setup.exe)"; echo "INSTALL_CMD={} /S"; } >> "$GITHUB_ENV"
           fi
+      - name: The earlier test build's installer (DESKTOP_PREVIOUS_RUN)
+        if: env.DESKTOP_PREVIOUS_RUN != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          d="$RUNNER_TEMP/previous"; rm -rf "$d"
+          gh run download "$DESKTOP_PREVIOUS_RUN" -R "$GITHUB_REPOSITORY" -n "desktop-$RUNNER_OS" -D "$d"
+          f=$(find "$d" \( -name '*.dmg' -o -name '*-setup.exe' \) | sort -V | head -1); echo "previous: $f"
+          echo "PREVIOUS=$f" >> "$GITHUB_ENV"
       - name: Checks
         timeout-minutes: 30
         run: |
@@ -157,7 +185,8 @@ jobs:
             --app "$APP" --engine-dir "$ENGINE_DIR" --install-dir "$INSTALL_DIR" \
             --installers "$INSTALLER_A" --fixtures "$OUT/fixtures" --out "$OUT/results" \
             --scratch "$RUNNER_TEMP/scratch" --runs "$RUNS" --idle "$IDLE" \
-            --upgrade-to "$INSTALLER_B" --downgrade-to "$INSTALLER_A" --install-cmd "$INSTALL_CMD" ${ONLY:+--only "$ONLY"}
+            --upgrade-to "$INSTALLER_B" --downgrade-to "$INSTALLER_A" --install-cmd "$INSTALL_CMD" \
+            ${PREVIOUS:+--previous "$PREVIOUS"} ${ONLY:+--only "$ONLY"}
       - name: Push and Parquet from the installed engine (fake cloud on 127.0.0.1)
         timeout-minutes: 10
         run: |
@@ -168,6 +197,37 @@ jobs:
           py="$RUNNER_TEMP/push-check-venv/bin/python"; [ "$RUNNER_OS" = Windows ] && py="$RUNNER_TEMP/push-check-venv/Scripts/python.exe"
           "$py" desktop/tests/push_check.py --engine "$exe" \
             --fixtures "$OUT/fixtures" --out "$OUT/results/push-check.json"
+      - name: "macOS: what a person sees with a downloaded copy (quarantined, as a browser marks it)"
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          r="$OUT/results/gatekeeper.txt"; mkdir -p "$OUT/results"; d="$RUNNER_TEMP/downloaded"; rm -rf "$d"; mkdir -p "$d"
+          cp "$INSTALLER_A" "$d/"; dmg="$d/$(basename "$INSTALLER_A")"
+          q="0083;$(printf %x "$(date +%s)");Safari;$(uuidgen)"
+          xattr -w com.apple.quarantine "$q" "$dmg"
+          mnt=$(mktemp -d); hdiutil attach -nobrowse -quiet -mountpoint "$mnt" "$dmg"
+          ditto "$mnt/Resink Catalog.app" "$d/Resink Catalog.app"; hdiutil detach -quiet "$mnt"
+          app="$d/Resink Catalog.app"; xattr -w com.apple.quarantine "$q" "$app"  # Finder marks the copy the same way
+          {
+            echo "== spctl --status"; spctl --status 2>&1 || true
+            echo "== sw_vers"; sw_vers
+            echo "== codesign --verify --deep --strict"; codesign --verify --deep --strict --verbose=2 "$app" 2>&1 && echo "verify: ok" || echo "verify: FAILED"
+            echo "== codesign -dv"; codesign -dv "$app" 2>&1 | grep -E "Signature|flags|Sealed|Identifier" || true
+            echo "== quarantine on the copy"; xattr -p com.apple.quarantine "$app" 2>&1 || true
+            echo "== spctl --assess --type exec"; spctl --assess --type exec -vv "$app" 2>&1 || true
+            echo "== syspolicy_check distribution"; syspolicy_check distribution "$app" 2>&1 | head -20 || true
+            # open waits while Gatekeeper's window is up (nobody clicks on a runner): let it wait in the background
+            echo "== open"; t=$(date "+%Y-%m-%d %H:%M:%S"); open "$app" > "$d/open.txt" 2>&1 & o=$!; sleep 10
+            if kill -0 $o 2>/dev/null; then echo "open is still waiting after 10 s (a window asks the person)"; kill $o; else wait $o; echo "open exit $?"; fi
+            cat "$d/open.txt"
+            echo "running: $(pgrep -f "$d/Resink Catalog.app/Contents/MacOS" | wc -l | tr -d ' ') process(es)"
+            echo "== syspolicyd and Gatekeeper log since the open"
+            log show --start "$t" --style compact --predicate 'process == "syspolicyd" OR subsystem == "com.apple.syspolicy"' 2>/dev/null \
+              | grep -iE "resink|gatekeeper|malware|damaged|notar|quarantine|reject|allow" | head -40 || true
+          } > "$r" 2>&1
+          pkill -f "$d/Resink Catalog.app/Contents/MacOS" || true
+          cat "$r"
       - name: Upload results and the unsigned installer (3 days)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

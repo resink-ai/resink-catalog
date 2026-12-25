@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type Author, type Details, type Explore, type Note, type Sample, type TableInfo } from "./api";
 import { Badge, DataTable, ErrorNote, statusTone, statusWords, typeWords } from "./components";
-import { bytes, fileName, plural } from "./format";
+import { bytes, fileName, partName, plural } from "./format";
 import { Icon } from "./icons";
 import { importNotes } from "./importNotes";
 import { ProfilePanel } from "./ProfilePanel";
@@ -43,7 +43,7 @@ export function TablesView({ selected, go }: { selected: string | null; go: (to:
         <h2>Data sets</h2>
         {empty && (
           <p className="muted">
-            No data yet. Add a folder of CSV, Parquet or SQLite files under <a href="/data/folders" onClick={(e) => { e.preventDefault(); go("/data/folders"); }}>Folders</a>.
+            No data yet. Add a folder of Excel, CSV, Parquet or SQLite files under <a href="/data/folders" onClick={(e) => { e.preventDefault(); go("/data/folders"); }}>Folders</a>.
           </p>
         )}
         {!empty && <Tree data={data} selected={selected} go={go} />}
@@ -161,7 +161,7 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
         {info.details && <span>Updated <b>{when(info.details.last_updated_ms)}</b></span>}
       </p>
       <TableActions name={info.name} go={go} />
-      <ImportNote table={info.name} />
+      <ImportNote table={info.name} details={info.details} />
       <div className="obj-body">
       <div className="obj-main">
       <div role="tablist" aria-label="Data set views" className="tabs">
@@ -175,7 +175,7 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
         {tab === "rows" &&
           (sample ? (
             <>
-              <DataTable caption="Rows" columns={sample.columns} rows={sample.rows} />
+              <DataTable caption="Rows" columns={sample.columns} types={sample.types} rows={sample.rows} />
               <p className="muted small">
                 Showing {plural(sample.rows.length, "row")}
                 {current ? ` of ${current.total_records.toLocaleString()}` : ""}. To see, filter or add up all rows, {link(`/queries?table=${encodeURIComponent(info.name)}`, "open it in Queries")}.
@@ -204,8 +204,33 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
   );
 }
 
-/** What the last import of this data set said, such as rows it left out; shown on the data set, not only in Folders. */
-export function ImportNote({ table }: { table: string }) {
+/** What the last import of this data set said, such as rows it left out; shown on the data set, not only in Folders.
+ * The catalog keeps each file's notes, so every browser shows them; this browser's own copy is the fallback for an
+ * engine that does not send them. */
+export function ImportNote({ table, details }: { table: string; details?: Details | null }) {
+  const kept = (details?.last_import_notes ?? []).filter((x) => x.notes.length > 0);
+  if (kept.length) {
+    const at = kept.map((x) => x.at).filter((x): x is string => !!x).sort().at(-1);
+    return (
+      <div className="import-note" role="note" aria-label="From the last import">
+        <Icon name="info" />
+        <div>
+          <strong>From the last import</strong> {at && <span className="muted small">{new Date(at).toLocaleString()}</span>}
+          <ul aria-label="Notes of the last import">
+            {kept.map((x) =>
+              x.notes.map((n, i) => (
+                <li key={`${x.source_id}-${i}`}>
+                  {kept.length > 1 && <code>{x.file}</code>}
+                  {kept.length > 1 && ": "}
+                  {n}
+                </li>
+              )),
+            )}
+          </ul>
+        </div>
+      </div>
+    );
+  }
   const n = importNotes(table);
   if (!n) return null;
   return (
@@ -223,7 +248,7 @@ export function ImportNote({ table }: { table: string }) {
   );
 }
 
-const WORST = ["error", "missing", "waiting", "clash", "skipped", "changed"];
+const WORST = ["error", "missing", "waiting", "clash", "changed"]; // a skipped source is information, not a state of the data set
 
 /** About, beside the rows: its state, where it lives, what it was made from, and its notes. */
 export function AboutPanel({ info, go, openNotes }: { info: TableInfo; go?: (to: string) => void; openNotes: () => void }) {
@@ -304,7 +329,7 @@ export function DetailsPanel({ d, go }: { d: Details; go?: (to: string) => void 
           {d.sources.map((s) => (
             <li key={s.id}>
               <code title={s.path}>{fileName(s.path)}</code>
-              {s.member ? ` (${s.member})` : ""} <Badge tone={statusTone(s.status)}>{statusWords(s.status)}</Badge>{" "}
+              {s.member ? `, ${partName(s.path, s.member)}` : ""} <Badge tone={statusTone(s.status)}>{statusWords(s.status)}</Badge>{" "}
               <a href="/data/folders" onClick={(e) => { e.preventDefault(); go?.("/data/folders"); }}>Open in Folders</a>
             </li>
           ))}

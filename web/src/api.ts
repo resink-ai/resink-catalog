@@ -7,6 +7,10 @@ export class ApiError extends Error {
   constructor(
     public status: number,
     message: string,
+    /** For a failed query: where in the SQL sent the problem is (a character offset), when the engine knows. */
+    public position: number | null = null,
+    /** For a failed query told in plain words: the engine's own text, shown under "Details". */
+    public details: string | null = null,
   ) {
     super(message);
   }
@@ -53,6 +57,7 @@ export type Details = {
   last_import: string | null;
   sources: { id: number; path: string; member: string; format: string; status: string; last_import: string | null; root_id: number | null }[];
   superseded?: string | null; // "no longer updated since ...; its files now go to ..."
+  last_import_notes?: { source_id: number; file: string; at: string | null; notes: string[] }[]; // kept in catalog.db
 };
 export type CloudStatus = {
   signed_in: boolean;
@@ -129,11 +134,12 @@ export type Diff = {
   added_sample: string[][] | null;
   deleted_sample: string[][] | null;
   columns: string[] | null;
+  types?: string[]; // the type of each column; the samples are text
   note: string | null;
   schema: { added: { name: string; type: string }[]; dropped: { name: string; type: string }[]; renamed: { from: string; to: string }[]; retyped: { name: string; from: string; to: string }[] };
 };
 export type SavedQuery = { id: number; name: string; sql: string; namespace: string; created_at: string; updated_at: string };
-export type Sample = { columns: string[]; rows: unknown[][] };
+export type Sample = { columns: string[]; types?: string[]; rows: unknown[][] };
 export type Root = { id: number; path: string; name: string; last_scan: string | null; counts: Record<string, number> };
 /** What a waiting file needs the user to decide before it imports (one value read both ways, for dates). */
 export type Question = {
@@ -146,6 +152,19 @@ export type Question = {
   why: string;
   for_export?: string[]; // choices that hold for every file of the export, not only this one
 };
+/** Where the connection with the Claude desktop app stands; read again from Claude's settings file each time. */
+export type ClaudeEntry = { command: string; args: string[] };
+export type ClaudeStatus = {
+  state: "connected" | "not_connected" | "moved" | "other" | "invalid";
+  config: string; // Claude's settings file
+  claude_found: boolean;
+  proposed: Record<string, ClaudeEntry>; // exactly what connecting writes
+  current: Record<string, unknown> | null;
+  problem: string | null; // why connecting is refused (the app runs from its download), or why the file cannot be used
+  backup: string | null;
+};
+export type AiCall = { at: string; client: string; tool: string; tables: string[]; ok: boolean };
+export type AiActivity = { latest: AiCall[]; running: { pid: number; version: string; client: string }[]; old_running: { version: string }[] };
 export type Source = {
   id: number;
   root_id?: number | null; // the folder it was found in; none for a file imported on its own
@@ -182,8 +201,16 @@ export type ImportResult = {
   error: string | null;
   notes?: string[]; // what was changed to make the file importable
   question?: Question | null; // outcome "waiting"
+  member?: string; // the sheet of a workbook or the table of a SQLite file; "" for a CSV or Parquet file
 };
-export type QueryResult = { columns: string[]; rows: unknown[][]; truncated: boolean };
+export type LastBackup = { at: string; folder: string; files: number; size_bytes: number };
+export type SetAside = { name: string; replaced_at: string; size_bytes: number; data_sets: number | null };
+export type BackupState = { last: LastBackup | null; set_aside: SetAside[]; home: string };
+export type BackupCheck = { created_at: string; data_sets: number | null; files: number; size_bytes: number };
+export type Restored = { restored: BackupCheck; moved_aside: SetAside | null };
+/** `types` names each column's type (`long`, `double`, `decimal(18,2)`, `string`, ...). An exact amount (a decimal)
+ * comes as text, such as "19.99", so it stays exact; its type says it is a number. */
+export type QueryResult = { columns: string[]; types?: string[]; rows: unknown[][]; truncated: boolean };
 
 export const TYPE_NAMES = ["string", "long", "double", "boolean", "date", "timestamp"] as const;
 
@@ -199,13 +226,17 @@ async function raw(method: string, path: string, body?: unknown, signal?: AbortS
   });
   if (!res.ok) {
     let detail = res.statusText;
+    let position: number | null = null;
+    let details: string | null = null;
     try {
       const data = await res.json();
       detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail ?? data);
+      if (Number.isInteger(data.position)) position = data.position;
+      if (typeof data.details === "string" && data.details) details = data.details;
     } catch {
       /* not JSON */
     }
-    throw new ApiError(res.status, res.status === 401 ? "Not signed in: open the link printed by `resink-catalog serve`." : detail);
+    throw new ApiError(res.status, res.status === 401 ? "Not signed in: open the link printed by `resink-catalog serve`." : detail, position, details);
   }
   return res;
 }
@@ -225,6 +256,16 @@ const imported = (p: Promise<ImportResult[]>) =>
 
 export const api = {
   info: () => call<{ name: string; version: string }>("GET", "/api/v1/info"),
+  backupState: () => call<BackupState>("GET", "/api/v1/backup"),
+  backup: (path: string) => call<LastBackup>("POST", "/api/v1/backup", { path }),
+  checkBackup: (path: string) => call<BackupCheck>("POST", "/api/v1/restore/check", { path }),
+  restore: (path: string) => call<Restored>("POST", "/api/v1/restore", { path }),
+  goBack: (name: string) => call<Restored>("POST", `/api/v1/restore/set-aside/${enc(name)}`),
+  deleteSetAside: (name: string) => call<{ set_aside: SetAside[] }>("DELETE", `/api/v1/restore/set-aside/${enc(name)}`),
+  claude: () => call<ClaudeStatus>("GET", "/api/v1/connect/claude"),
+  connectClaude: (replace = false) => call<ClaudeStatus>("POST", "/api/v1/connect/claude", { replace }),
+  disconnectClaude: () => call<ClaudeStatus>("DELETE", "/api/v1/connect/claude"),
+  aiActivity: () => call<AiActivity>("GET", "/api/v1/ai/activity?limit=20"),
   tables: () => call<TableSummary[]>("GET", "/api/v1/tables"),
   cloud: () => call<CloudStatus>("GET", "/api/v1/cloud"),
   cloudLogin: (workspace?: string) => call<CloudStatus["login"]>("POST", "/api/v1/cloud/login", workspace ? { workspace } : undefined),
@@ -288,6 +329,11 @@ export const api = {
 /** Only the choices that differ from what was inferred need to be sent (and remembered). */
 export function changedTypes(columns: PreviewColumn[]): Record<string, string> {
   return Object.fromEntries(columns.filter((c) => c.type !== c.inferred).map((c) => [c.name, c.type]));
+}
+
+/** Whether a column type is a number: integers, doubles and exact amounts (decimals, which come as text). */
+export function isNumberType(t: string | undefined): boolean {
+  return !!t && /^(long|int|integer|double|float|decimal)\b/.test(t);
 }
 
 export function formatCell(v: unknown): string {

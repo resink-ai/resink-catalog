@@ -21,7 +21,11 @@ const highlight = HighlightStyle.define([
 export type EditorHandle = {
   /** The selected text, or the whole query when nothing is selected. */
   runText: () => string;
+  /** Where the text `runText` gives starts in the whole query. */
+  runStart: () => number;
   insert: (text: string) => void;
+  /** Put the cursor at `at`, select up to `to`, and scroll there. */
+  select: (at: number, to?: number) => void;
   focus: () => void;
 };
 export type EditorProps = {
@@ -88,6 +92,17 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor({ va
       const v = view.current!;
       const sel = v.state.selection.main;
       return sel.empty ? v.state.doc.toString() : v.state.sliceDoc(sel.from, sel.to);
+    },
+    runStart: () => {
+      const sel = view.current!.state.selection.main;
+      return sel.empty ? 0 : sel.from;
+    },
+    select: (at, to = at) => {
+      const v = view.current!;
+      const len = v.state.doc.length;
+      const a = Math.min(Math.max(at, 0), len);
+      v.dispatch({ selection: { anchor: a, head: Math.min(Math.max(to, a), len) }, scrollIntoView: true });
+      v.focus();
     },
     insert: (text) => {
       const v = view.current!;

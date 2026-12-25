@@ -182,7 +182,7 @@ table { border-collapse: collapse; width: 100%; font-size: 13px; }
 th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
 th { background: var(--surface-2); font-weight: 650; color: var(--muted); font-size: 12.5px; white-space: nowrap; }
 tbody tr:last-child td { border-bottom: 0; }
-td.num { text-align: right; font-variant-numeric: tabular-nums; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 
 /* a state is a word with its icon; it may wrap in a narrow box instead of running out of it */
 .badge { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 650; border: 1px solid transparent; vertical-align: 1px; overflow-wrap: anywhere; }
@@ -377,3 +377,46 @@ a.button.primary:hover { background: var(--accent-hover); border-color: var(--ac
 button.link { background: none; border: 0; padding: 0; color: var(--accent); text-decoration: underline; font-weight: 500; justify-self: start; }
 button.link:hover:not(:disabled) { background: none; color: var(--accent-hover); }
 .warn-text { color: var(--warn); margin: 0; }
+
+/* Connect */
+.connect > .card { max-width: 52rem; }
+.connect h3 { margin: 0; }
+.what-claude-sees { max-width: 46rem; }
+.proof { border: 1px solid var(--border); border-radius: 9px; padding: 8px 12px; background: var(--surface-2); margin: 10px 0; }
+.proof p { margin: 0; }
+.copyable { margin: 10px 0; }
+.copyable .row { margin: 0 0 4px; }
+.copyable pre, .connect-claude pre { margin: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); overflow-x: auto; font-size: 12.5px; }
+.copyable pre code, .connect-claude pre code { background: none; border: 0; padding: 0; font-size: inherit; }
+.home-status { max-width: 40rem; font-size: 14px; padding: 12px 14px; margin: 0.5rem 0 1rem; }
+.home-status strong { font-size: 15px; }
+.home-aside { max-width: 40rem; font-size: 14px; margin: -0.5rem 0 1rem; }
+.saved-list { margin-top: 1rem; border-top: 1px solid var(--border); padding-top: 0.5rem; }
+.saved-list h4 { margin: 0.6rem 0 0.2rem; font-size: 12px; color: var(--muted); font-weight: 650; }
+.saved-list ul { list-style: none; padding: 0; margin: 0; }
+.saved-list li { display: flex; align-items: center; gap: 2px; }
+.saved-list .saved-open { flex: 1; text-align: left; justify-content: flex-start; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.starters { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0.5rem 0; }
+.sql-place { margin: 0.25rem 0 0.75rem; }
+.sql-place p { margin: 0 0 0.25rem; }
+.error-details { margin: 0 0 0.75rem; }
+.error-details summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+.error-details pre { margin: 0.25rem 0 0; padding: 8px 10px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; overflow-x: auto; font-size: 12.5px; white-space: pre-wrap; }
+.sql-place pre { margin: 0; padding: 8px 10px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; overflow-x: auto; font-size: 12.5px; }
+.grow { flex: 1; min-width: 0; }
+.plain-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
+.confirm h4 { margin: 0 0 0.3rem; }
+.confirm:focus { outline: 2px solid var(--accent); outline-offset: 2px; }
+.settings details.card > summary { cursor: pointer; font-weight: 650; }
+.settings dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0.75rem 0 0; }
+.settings dt { color: var(--muted); }
+.settings dd { margin: 0; overflow-wrap: anywhere; }
+.not-imported { margin-top: 0.75rem; }
+.not-imported > summary { cursor: pointer; color: var(--muted); font-weight: 600; }
+.not-imported ul { margin: 0.4rem 0 0; padding-left: 1.2rem; }
+.not-imported li { margin: 0.15rem 0; }
+/* a workbook (or database) in Folders: the file's own row, its sheets indented under it */
+tbody.book th[scope="rowgroup"] { text-align: left; font-weight: 600; background: var(--surface-2); }
+tbody.book .part { display: inline-block; padding-left: 1.25rem; white-space: nowrap; }
+tbody.book .part::before { content: "› "; color: var(--muted); }
+.not-imported ul ul { margin: 2px 0 4px; padding-left: 1.25rem; }

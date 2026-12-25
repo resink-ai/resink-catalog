@@ -1,0 +1,57 @@
+# Changelog
+
+## Unreleased
+
+### Changed for API users
+
+- **Amounts are exact decimals.** A number column with a fraction of at most 4 digits (`12.50`, `$1,234.50`) is now
+  stored as `decimal(P,S)` instead of a double. Tables made by an earlier version keep their doubles.
+- **Query results name the column types.** `POST /api/v1/query`, the MCP tool `query_sql`, table samples
+  (`GET /api/v1/tables/{name}/sample`, also as of a snapshot) and snapshot diffs now return `types`, one per column
+  (`long`, `int`, `double`, `float`, `decimal(18,2)`, `string`, `boolean`, `date`, `timestamp`, `timestamptz`).
+- **A decimal value comes as text** (`"19.99"`, not `19.99`), so it stays exact in JSON. A decimal with no digits
+  after the point, such as a sum of whole numbers (`decimal(38,0)`), comes as a number. Use `types` to tell an amount
+  from text.
+- A file preview's inferred type can be `decimal(P,S)`.
+- **An import result names its sheet or table.** Each result of `POST /api/v1/sources/import` (and of the CLI's
+  `--json`) has `member`: the sheet of a workbook, the table of a SQLite file, `""` for a CSV or Parquet file. A
+  workbook given as `file` gives one result per sheet; one CSV or Parquet file still gives a list of one.
+
+### Added
+
+- **Excel workbooks are imported, one table per sheet.** add-folder makes a namespace per `.xlsx` or `.xlsm`
+  workbook and a table per sheet (or per Excel Table on a sheet with several), with the CSV checks and what only a
+  sheet knows: Excel's 15-digit numbers, number formats, dates by their format, durations with an added
+  `(seconds)` column, codes with leading zeros, errors, merged cells, hidden rows. Unsafe or incomplete files are
+  refused with a plain sentence.
+- **One workbook on its own.** `resink-catalog import book.xlsx`, and choosing or dropping a workbook in the app,
+  import all of its sheets as adding a folder with only that file would: the same names, the sheets left aside with
+  why, the same questions. Its neighbours are not taken in, but the next month of an export already imported goes
+  into the export's table. A file imported alone whose folder is added later is listed and imported once, under the
+  folder.
+- **Excel sheets of an export.** Sheets named by their period (`Aug 2026`, `Sep 2026`, or the month alone: `Aug`,
+  `Okt`, `8月`; also `Q3`, `Week 32`) with the same columns are one table, each sheet appended as a file of an export
+  is (`_source_file` is `book.xlsx#Aug 2026`). Month names are known in seven languages; a month without its year
+  takes it from the workbook's name or the sheet's dates, or stays unknown. A renamed sheet goes on in its table only
+  when half of the smaller sheet's rows prove it, otherwise it asks, and it says how many rows leave the table. A sheet with several tables, a cover sheet and a header
+  in two rows under merged cells are recognised. Reading a 100,000-row sheet takes half the memory it did (about
+  300 MB in all) and a quarter less time.
+- **A workbook per month is an export.** Workbooks whose names differ only by the period (`sales_2026-08.xlsx`,
+  `sales_2026-09.xlsx`) are one table per matching sheet, as CSV files of an export are, also mixed with CSV files
+  of the same export. A workbook with one sheet of data is a table named after the file, not `sheet1`.
+- **File names with a month's name** (`sales Aug 2026.csv`, `may_orders.csv`, `sales_Aug.xlsx`) are an export when at
+  least two match in their columns, as dated names are. The join question is in plain words.
+- **Numbers files** are listed as skipped, with how to export them to Excel; a Numbers package is one file.
+- **Subtotal rows** between groups (`Subtotal East`, `Total for March`), in CSV files and sheets, are left out when
+  their numbers prove it, with a note; otherwise the file waits.
+- A date column whose new file has times becomes a timestamp, every value unchanged, in either order of import.
+- MCP `list_sources` and `describe_table` give each source's `member` (a sheet, or a SQLite table).
+
+### Fixed
+
+- **Rows that start with `#` are data.** DuckDB's sniffer could take `#` for a comment sign when many rows start with
+  it (Shopify order names, `#1001`) and drop those rows without a word: an orders file whose Total row had an empty
+  cell came back as the Total row alone. No line is a comment now, in CSV files and sheets.
+- **Long whole numbers in CSV files keep every digit on Python 3.10.** DuckDB 1.5, which Python 3.10 gets, read a
+  column of whole numbers larger than a 64-bit integer as a double and lost digits without a word; such a column is
+  now `decimal(38,0)`, or text beyond 38 digits, as with DuckDB 2.

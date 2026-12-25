@@ -130,6 +130,21 @@ test("About, beside the rows: state, folder, size, dates and a link from each so
   expect(within(dev).getByText("shop.orders")).toBeInTheDocument();
 });
 
+test("the notes of each file's last import come from the catalog, beside the rows, in every browser", async () => {
+  const notes = [
+    { source_id: 3, file: "orders.csv", at: "2026-12-01T10:00:00+00:00", notes: ["column Created at: the times carry a UTC offset (-04:00)"] },
+    { source_id: 4, file: "orders_2.csv", at: "2026-12-02T10:00:00+00:00", notes: ["3 repeated rows were left out"] },
+  ];
+  routes({ "GET /api/v1/tables/shop.orders": { ...info, details: { ...details, last_import_notes: notes } }, "GET /api/v1/tables/shop.orders/sample": { columns: ["id"], rows: [[1]] } });
+  render(<TableDetail name="shop.orders" />);
+  const box = await screen.findByRole("note", { name: "From the last import" });
+  const list = within(box).getByLabelText("Notes of the last import");
+  expect(within(list).getByText("orders.csv")).toBeInTheDocument();
+  expect(within(list).getByText(/the times carry a UTC offset/)).toBeInTheDocument();
+  expect(within(list).getByText(/3 repeated rows were left out/)).toBeInTheDocument();
+  expect(screen.getAllByLabelText("Notes of the last import")).toHaveLength(1); // once, not again in About
+});
+
 test("Open in Queries opens Queries with the data set's folder and a starter query", async () => {
   routes({ "GET /api/v1/tables/shop.orders": info });
   const go = vi.fn();

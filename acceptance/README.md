@@ -32,8 +32,10 @@ both `--home` and `RESINK_CATALOG_HOME`, and the product runs with `HOME` pointi
 4. **stage 2**: the corrected October file replaces the old one in place and the November files arrive. Then run
    `resink-catalog scan --apply`, `add-folder` and `import` again, and grade;
 5. import the minimal reproduction files in `repro/` and grade them;
-6. write `results.json` and `results.md`, and print the counts and the run time;
-7. with `--check`, compare with `known_failures.json` and exit 1 on any difference.
+6. **Excel**: import the shop's own workbooks (`OUT/gen/excel`, below) and the copies LibreOffice saved of two of
+   them (`repro/excel`) into a catalog of their own, answer the questions as the owner would, and grade;
+7. write `results.json` and `results.md`, and print the counts and the run time;
+8. with `--check`, compare with `known_failures.json` and exit 1 on any difference.
 
 ## Known failures
 
@@ -48,6 +50,7 @@ Other entry points:
 python3 acceptance/generate.py OUT [--check]   # the files, answer_key.json, ledger.jsonl; --check: same bytes as committed
 python3 acceptance/selfcheck.py OUT            # reads the files (stdlib csv) and compares them with the answer key
 acceptance/hand_check.sh OUT                   # recomputes a sample of the key in jq from ledger.jsonl
+python3 acceptance/make_libreoffice.py         # saves two workbooks with LibreOffice into repro/excel (needs soffice)
 ```
 
 `generate.py --check` compares the output with the committed `answer_key.json` and `hashes.json` (SHA-256 of every
@@ -60,11 +63,14 @@ file). The xlsx writer fixes the zip timestamps, so the output is byte-for-byte 
 | `shop/ledger.py` | the one true ledger: products, customers, orders, refunds, Stripe transactions and payouts, bank rows, deliveries |
 | `shop/exports.py` | renders the ledger as the files of stage 1 and stage 2, with the trouble below |
 | `shop/xlsx.py` | a minimal deterministic `.xlsx` writer (standard library; no Excel dependency at all) |
+| `shop/workbook.py` | a deterministic `.xlsx` writer with number formats, merged cells, hidden columns and sheets, formulas with or without a saved result, errors, the 1904 date system and Excel Tables |
+| `shop/excel.py` | the shop's own workbooks of the Excel stage, from the ledger |
 | `shop/answer_key.py` | the answer key, from the ledger objects only |
 | `answer_key.json`, `hashes.json` | the committed key and file hashes (`generate.py --check`) |
 | `selfcheck.py`, `hand_check.sh` | the two independent cross-checks of the key |
 | `run.py`, `probe.py` | the runner, and the part of it that runs inside the product's environment |
 | `repro/` | the smallest file that reproduces each import error found |
+| `repro/excel/`, `make_libreoffice.py` | `sales_2026.xlsx` and `orders_2026-10.xlsx` saved by LibreOffice, and the hashes of the workbooks they were made from |
 
 ## The files
 
@@ -238,6 +244,25 @@ prints the exact answers.
 | order-level fields only on an order's first row | Shopify orders: `Total`, `Created at`... are blank on the later line items of an order |
 | an Excel workbook with several sheets | `stock/stock_list.xlsx` |
 | a 13-digit id | Shopify `Id`, customers `Customer ID` |
+
+## The Excel stage
+
+The shop keeps some of its own numbers in Excel (`excel/`, made by `shop/excel.py`; the key is `answer_key.json`
+`excel`). Every check must be correct; a workbook that is refused when it should be read counts as flagged.
+
+| Workbook | What is in it | What must come out |
+| --- | --- | --- |
+| `orders_2026-10.xlsx` | October's orders as of 31 October noon: a merged title above the header, date-times, Postcode as a number shown `00000`, money formats, a hidden column, a Total row of `SUM` formulas with their saved results | the 71 orders of the October CSV export, with the same sums, postcodes with their zeros, a timestamp column, no Total row |
+| `sales_2026.xlsx` | a cover sheet; daily sales on the sheets `Aug 2026`, `Sep 2026`, `Oct 2026`; the product list as an Excel Table; a hidden sheet; a Targets sheet with two tables side by side | one table of 92 days, a product table with codes as written; the cover, the hidden sheet and Targets are no tables, each with a reason |
+| `stock.xlsx`, `stock_1904.xlsx` | a category merged down its rows, codes shown `00000`, a margin in percent, a restock time `[h]:mm` over 24 hours, a 16-digit account typed as a number, `#N/A` in a text column, `#REF!` in a number column, `=0.1+0.2`, a date; the second in the 1904 date system | the same table from both: the category on every row, `27:30` with 99000 seconds beside it, the account as text with Excel's 15 digits, `#N/A` empty, `#REF!` empty after the owner's answer, 0.3, 2026-10-31 |
+| `daily_2026.xlsx` | daily sales on sheets named by the month alone (`Aug`, `Sep`, `Oct`; the year only in the file's name), each with a Total row of `SUM` formulas, and a notes sheet | one table of 92 days, without the Total rows |
+| `monthly/orders_2026-08.xlsx` to `-10` | a workbook per month, one sheet of orders each, with a Total row; September runs to 3 October, as its CSV export does, and October's sheet is named otherwise | one table of 208 orders: the 4 orders in two workbooks kept once, no Total rows |
+| `named/sales_Aug.xlsx` to `sales_Oct.xlsx`, `sales_marketing.xlsx` | a workbook per month named by the month alone (the year only in the dates), and a workbook with the same columns whose name holds no month | one table of 92 days; `sales_marketing` a table of its own |
+| `refused/` | a truncated copy, a DOCTYPE in a part, an encrypted file (an OLE container), Excel's `~$` lock file, a sheet of formulas without saved results next to a good sheet | nothing read from the first four (the lock file not even listed); the sheet without results waits and its neighbour is a table |
+| `repro/excel/*_libreoffice.xlsx` | the sales and orders workbooks saved by LibreOffice 24.2 (shared strings, its own styles, formula results it computed) | the same answers as the originals |
+
+A real Excel file can still differ in what no writer here makes: Excel's own 17-digit numbers, shared formulas, locale
+formats, pivot caches, agile encryption and a Mac workbook. Those need files saved by Excel.
 
 ## What this does not cover
 

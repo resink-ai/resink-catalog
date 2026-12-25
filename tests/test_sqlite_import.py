@@ -189,7 +189,7 @@ def test_add_folder_names_a_namespace_for_each_database_and_reports_what_it_skip
     assert (
         "a view" in by[("pagila.sqlite", "v")]["error"] and "select * from actor" in by[("pagila.sqlite", "v")]["error"]
     )
-    assert "spreadsheet" in by[("sheet.xlsx", "")]["error"]
+    assert "not a complete Excel file" in by[("sheet.xlsx", "")]["error"]
     assert "unpack it first" in by[("archive.zip", "")]["error"]
     assert "without the SQLite header" in by[("fake.db", "")]["error"]
     assert report["ignored"] == {".md": 1, ".png": 1}
@@ -273,7 +273,7 @@ def test_add_folder_with_nothing_to_import_fails_and_says_why(tmp_path, capsys):
     empty.mkdir()
     (empty / "README.md").write_text("x")
     assert main(["add-folder", str(empty), "--home", home]) == 1
-    assert "no CSV, Parquet or SQLite files found" in capsys.readouterr().out
+    assert "no CSV, Parquet, SQLite or Excel files found" in capsys.readouterr().out
 
 
 def test_the_http_api_imports_a_database_and_shows_the_member(tmp_path, home):
@@ -282,7 +282,9 @@ def test_the_http_api_imports_a_database_and_shows_the_member(tmp_path, home):
     found = api.post("/api/v1/roots", json={"path": str(tmp_path)}).json()
     assert {s["member"] for s in found} == {"customer", "orders", "empty_one", "big_orders"}
     pre = api.get(f"/api/v1/sources/{next(s['id'] for s in found if s['member'] == 'customer')}/preview").json()
-    assert {c["name"]: c["type"] for c in pre["columns"]}["balance"] == "double"  # a decimal is shown as a number
+    assert {c["name"]: c["type"] for c in pre["columns"]}[
+        "balance"
+    ] == "decimal(10,2)"  # a declared decimal stays exact
     res = api.post("/api/v1/sources/import", json={"file": str(db), "namespace": "mine"}).json()
     assert {r["table"]: r["outcome"] for r in res} == {
         "mine.big_orders": "skipped",
