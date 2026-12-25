@@ -459,12 +459,13 @@ class Pusher:
         self.on_report = on_report  # told of the report as soon as it exists, so a UI can show progress
         self.chunk_bytes = chunk_bytes
         self.cancel = cancel or threading.Event()  # set by Cancel: checked before each chunk and before the commit
+        self._commit_asked = False  # from the commit on, Cancel no longer ends a wait
         self.api = Api(
             push_url or device.push_url,
             transport=transport,
             token=device.access_token,
             refresh=device.refresh,
-            sleep=sleep,
+            sleep=self._wait,
             clock=clock,
         )
 
@@ -570,6 +571,7 @@ class Pusher:
 
     def send(self, plan: Plan) -> PushReport:
         report, table, snap = plan.report, plan.table, plan.snapshot
+        self._commit_asked = False
         local, ws = report.table, report.workspace_id
         if plan.delta is None:  # the cloud has this version
             if plan.state.get("exists"):
@@ -642,7 +644,11 @@ class Pusher:
 
     def _finish_session(self, session: dict, files: dict[str, LocalFile], caps: dict, report: PushReport) -> dict:
         push_id = session["push_id"]
-        session = self._get(push_path(push_id))  # the receiver's current byte counts: resume from them
+        try:
+            session = self._get(push_path(push_id))  # the receiver's current byte counts: resume from them
+        except Cancelled:
+            self._abort(push_id)
+            raise
         admission = session["admission"]
         if session["state"] == "open":
             if admission["outcome"] == "over_included":  # never accepted: the preview has fixed limits
@@ -673,7 +679,7 @@ class Pusher:
             except Cancelled:
                 self._abort(push_id)
                 raise
-            report.commit_sent = True  # from here a broken connection leaves the outcome unknown until asked
+            report.commit_sent = self._commit_asked = True  # from here a broken connection leaves it unknown
             try:
                 r = self.api.request("POST", push_path(push_id, "commit"), once=True)
             except CloudError as e:
@@ -724,6 +730,18 @@ class Pusher:
             report.refused = True
             self._abort(push_id)
         raise err
+
+    def _wait(self, seconds: float) -> None:
+        """The wait between retries. Before the commit, Cancel ends it, and the transfer with it. After the commit
+        was asked for it never does: the cloud may be saving, and only its answer says how it ended."""
+        if self._commit_asked:
+            self.sleep(seconds)
+            return
+        if self.sleep is time.sleep:
+            self.cancel.wait(seconds)
+        else:
+            self.sleep(seconds)
+        self._check_cancel()
 
     def _check_cancel(self) -> None:
         if self.cancel.is_set():

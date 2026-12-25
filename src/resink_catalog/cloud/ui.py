@@ -9,6 +9,7 @@ ever asked about a price."""
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from dataclasses import dataclass
@@ -18,18 +19,21 @@ from ..store import split_name
 from .http import CloudError
 from .invitation import invited_address, remove_invitation, require_invitation, save_invitation
 from .push import (
+    ENDED,
     Cancelled,
     Pusher,
     cloud_table_name,
     earlier_versions,
     live_files,
+    note_push_state,
     push_path,
     push_state,
-    record_push_state,
 )
-from .review import UNKNOWN, receipt, review
+from .review import UNKNOWN, receipt, review, send_outcome
 from .signin import Device, cloud_urls, login, logout
-from .words import CANCELLED, NOTHING_CHANGED, and_nothing_changed, refused
+from .words import CANCELLED, and_nothing_changed, part_saved, refused
+
+log = logging.getLogger(__name__)
 
 CLOUD_TRANSPORT = None  # tests put a fake cloud (an httpx transport) here; None is the network
 STORE = None  # tests put a file-based token store here; None is the OS credential store
@@ -339,7 +343,12 @@ class SendJob:
                     s.state, s.reason = "cancelled", CANCELLED
                     continue
                 s.state = "sending"
-                self._send_one(pusher, s)
+                try:
+                    self._send_one(pusher, s)
+                except Exception:  # noqa: BLE001 - never leave the page waiting; the next data sets go on
+                    log.exception("sending %s", s.item.table)
+                    if s.state == "sending":
+                        s.state, s.reason = "unknown", UNKNOWN.format(table=s.item.table)
         finally:
             pusher.close()
             self.state = "done"
@@ -352,47 +361,66 @@ class SendJob:
         except Cancelled:
             s.state, s.reason = "cancelled", CANCELLED
             return
-        except CloudError as e:
+        except Exception as e:  # a refusal, an answer that cannot be read, an error here: said as what it means
             s.push_id = report.sessions[-1] if report.sessions else None
-            if report.commit_sent:
-                s.state, s.reason = "unknown", UNKNOWN.format(table=item.table)
-            else:
-                why = refused(
-                    e, where="app", workspace=rev.workspace_name or "", cloud=item.cloud_name, local=item.table
-                )
-                s.state, s.reason = "not_sent", and_nothing_changed(why)
-            return
-        except Exception as e:  # never leave the page waiting for a thread that died
-            s.state, s.reason = "not_sent", f"Not sent: {type(e).__name__}: {e}"
-            return
+            how, said = send_outcome(
+                report, e, where="app", workspace=rev.workspace_name or "", cloud=item.cloud_name, local=item.table
+            )
+            if how != "sent":
+                s.state, s.reason = how, said
+                return
         s.state, s.too_late = "sent", self.cancel.is_set()
-        s.receipt = receipt(pusher, item, rev)
+        s.receipt = self._receipt(pusher, s)
+
+    def _receipt(self, pusher: Pusher, s: Sent) -> dict:
+        """The receipt, or what is known without the cloud's figures: a receipt that fails never unsends."""
+        try:
+            return receipt(pusher, s.item, self.review)
+        except Exception:  # noqa: BLE001 - the cloud saved it; the receipt is information
+            log.exception("the receipt of %s", s.item.table)
+            return receipt(None, s.item, self.review)
 
     def check_again(self, cat, device) -> None:
         pusher = Pusher(cat, device, transport=CLOUD_TRANSPORT, out=lambda s: None)
         try:
             for s in self.items:
-                if s.state != "unknown":
-                    continue
-                state = None
-                if s.push_id:
+                if s.state == "unknown" and s.push_id:
                     try:
-                        state = pusher._get(push_path(s.push_id)).get("state")
-                    except CloudError:
-                        state = None
-                if state == "committed":
-                    s.state, s.reason = "sent", None
-                    s.receipt = receipt(pusher, s.item, self.review)
-                    record_push_state(
-                        cat, s.item.table, self.review.workspace_id, s.item.target, s.item.version_id, None
-                    )
-                elif state in ("failed", "aborted", "expired"):
-                    s.state, s.reason = (
-                        "not_sent",
-                        f"Not sent: the cloud did not save {s.item.table}. {NOTHING_CHANGED}",
-                    )
+                        self._check_one(pusher, cat, s)
+                    except Exception:  # noqa: BLE001 - no clear answer: it stays not known, with the same sentence
+                        log.warning("checking %s again", s.item.table, exc_info=True)
         finally:
             pusher.close()
+
+    def _check_one(self, pusher: Pusher, cat, s: Sent) -> None:
+        """Ask the cloud how the session ended. Still open: the commit never arrived, so nothing was saved; it is
+        aborted (an abort refused because it ended meanwhile reads its state again). Committing: not known yet."""
+        item, path = s.item, push_path(s.push_id)
+        session = pusher._get(path)
+        if session.get("state") == "open":
+            d = pusher.api.request("DELETE", path)
+            if d.status_code == 204:
+                s.state, s.reason = "not_sent", and_nothing_changed(f"Not sent: the cloud did not save {item.table}.")
+                return
+            if d.status_code != 409:
+                return
+            session = pusher._get(path)
+        state = session.get("state")
+        if state == "committed":
+            s.state, s.reason = "sent", None
+            note_push_state(cat, item.table, self.review.workspace_id, item.target, item.version_id, None)
+            s.receipt = self._receipt(pusher, s)
+        elif state in ENDED:
+            e = CloudError(f"push {state}", session.get("error") or {"title": f"push {state}", "code": "not_saved"})
+            why = refused(
+                e, where="app", workspace=self.review.workspace_name or "", cloud=item.cloud_name, local=item.table
+            )
+            through = session.get("committed_through")
+            if through is not None:  # part of it was saved
+                note_push_state(cat, item.table, self.review.workspace_id, item.target, through, None)
+                s.state, s.reason = "not_sent", part_saved(why, item.table)
+            else:
+                s.state, s.reason = "not_sent", and_nothing_changed(why)
 
     def summary(self) -> dict:
         n = len(self.items)

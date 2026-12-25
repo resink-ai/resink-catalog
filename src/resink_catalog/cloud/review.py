@@ -295,14 +295,18 @@ def query_for(cloud_table: str) -> str:
     return f"SELECT * FROM {name} LIMIT 100"
 
 
-def receipt(pusher: Pusher, item: Item, rev: Review) -> dict:
-    """What was sent and where, from the cloud's own table state after the send. What the service does not give is
-    left out, never shown as 0."""
+def receipt(pusher: Pusher | None, item: Item, rev: Review) -> dict:
+    """What was sent and where, from the cloud's own table state after the send (`pusher` None: what is known here
+    only). What the service does not give is left out, never shown as 0."""
     r = item.plan.report if item.plan else None
     tns, tname = item.target.split(".", 1) if "." in item.target else ("main", item.target)
     try:
-        st = pusher._get(
-            "/push/v0/table-state", params={"workspace_id": rev.workspace_id, "namespace": [tns], "name": tname}
+        st = (
+            pusher._get(
+                "/push/v0/table-state", params={"workspace_id": rev.workspace_id, "namespace": [tns], "name": tname}
+            )
+            if pusher is not None
+            else {}
         )
     except Exception as e:  # the data set is sent: the receipt says what is known without the cloud's figures
         if not isinstance(e, CloudError):
