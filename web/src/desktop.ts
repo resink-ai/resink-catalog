@@ -42,7 +42,7 @@ export type Added = { kind: "folder"; path: string; files: Source[] } | { kind: 
  * Add one place: a folder is looked at (nothing imported until the user says so); a file is imported at once.
  * When the kind is not known (typed or dropped), it is tried as a folder first.
  */
-export async function addPlace(path: string, kind?: "folder" | "file"): Promise<Added> {
+export async function addPlace(path: string, kind?: "folder" | "file", hold?: (file: string) => Promise<boolean>): Promise<Added> {
   if (kind !== "file") {
     try {
       return { kind: "folder", path, files: await api.addFolder(path) };
@@ -50,5 +50,7 @@ export async function addPlace(path: string, kind?: "folder" | "file"): Promise<
       if (kind === "folder" || !/not a folder/i.test((e as Error).message)) throw e;
     }
   }
+  // a file is imported at once, unless `hold` keeps it back (it would replace rows: the page asks first)
+  if (hold && (await hold(path))) return { kind: "file", path, results: [] };
   return { kind: "file", path, results: await api.importFile(path) };
 }

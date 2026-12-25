@@ -7,6 +7,8 @@ function routes(map: Record<string, Route | unknown>) {
   const fn = vi.fn(async (url: string, init?: RequestInit) => {
     const key = `${init?.method ?? "GET"} ${url.split("?")[0]}`;
     if (!(key in map)) return { ok: false, status: 404, statusText: "nf", json: async () => ({ detail: `no route ${key}` }) };
+    if (key === "POST /api/v1/roots" && map[key] === "not a folder")
+      return { ok: false, status: 400, statusText: "Bad Request", json: async () => ({ detail: "not a folder: /d/x.csv" }) };
     const v = map[key];
     const body = typeof v === "function" ? (v as Route)(url, init) : v;
     return { ok: true, status: 200, statusText: "OK", json: async () => body };
@@ -83,4 +85,29 @@ test("Cancel in the Review panel throws type changes away and saves nothing", as
   await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
   expect(cancel).toHaveBeenCalled();
   expect(f.mock.calls.filter((c) => c[1]?.method === "POST" && !String(c[0]).endsWith("/preview"))).toHaveLength(0);
+});
+
+test("a file dropped on Folders that would replace rows asks first; a new one is imported at once", async () => {
+  const f = routes({
+    "GET /api/v1/roots": [],
+    "GET /api/v1/sources": [],
+    "GET /api/v1/sample": { present: true },
+    "POST /api/v1/roots": "not a folder",
+    "POST /api/v1/sources/replacements": (_u: string, init?: RequestInit) =>
+      JSON.parse(String(init?.body)).file === "/d/orders.csv" ? [{ source_id: 5, path: "/d/orders.csv", member: "", table: "shop.orders", rows: 3 }] : [],
+    "POST /api/v1/sources/import": (_u: string, init?: RequestInit) => [{ ...imported[0], path: JSON.parse(String(init?.body)).file }],
+  });
+  render(<FoldersView go={() => {}} />);
+  await screen.findByText(/No folders added yet/);
+  window.dispatchEvent(new CustomEvent("resink:paths-dropped", { detail: ["/d/orders.csv"] }));
+  const ask = await screen.findByRole("alertdialog", { name: "Replace data" });
+  expect(ask).toHaveTextContent("orders.csv replaces the 3 rows of shop.orders. The earlier version is kept.");
+  expect(imports(f)).toHaveLength(0);
+  await userEvent.click(within(ask).getByRole("button", { name: "Replace" }));
+  await waitFor(() => expect(imports(f)).toHaveLength(1));
+  expect(JSON.parse(String(imports(f)[0][1]?.body))).toEqual({ file: "/d/orders.csv" });
+
+  window.dispatchEvent(new CustomEvent("resink:paths-dropped", { detail: ["/d/new.csv"] }));
+  await waitFor(() => expect(imports(f)).toHaveLength(2));
+  expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
 });

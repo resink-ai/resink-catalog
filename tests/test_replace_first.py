@@ -68,3 +68,34 @@ def test_the_http_api_previews_with_types_and_lists_replacements(tmp_path, catal
     assert r.status_code == 200 and r.json()["into"]["exists"] is False
     assert client.post("/api/v1/sources/replacements", json={"root": str(root)}).json() == []
     assert client.post("/api/v1/sources/replacements", json={}).status_code == 400
+
+
+def test_a_single_file_says_what_it_would_replace_before_it_is_imported(tmp_path, catalog):
+    f = tmp_path / "orders.csv"
+    f.write_text(A)
+    assert catalog.file_replacements(f) == []  # new: no extra click
+    catalog.import_file(f)
+    assert catalog.file_replacements(f) == []  # the same content again replaces nothing
+    f.write_text(B)
+    [r] = catalog.file_replacements(f)
+    assert (r["table"], r["rows"], r["member"]) == ("main.orders", 3, "")
+    other = tmp_path / "elsewhere" / "orders.csv"  # another file whose data set would be main.orders too
+    other.parent.mkdir()
+    other.write_text(B)
+    assert [x["table"] for x in catalog.file_replacements(other)] == ["main.orders"]
+
+
+def test_a_database_file_says_which_of_its_tables_it_would_replace(tmp_path, catalog):
+    import sqlite3
+
+    db = tmp_path / "shop.sqlite"
+    with sqlite3.connect(db) as c:
+        c.execute("create table orders (id integer, amount real)")
+        c.execute("insert into orders values (1, 1.5), (2, 2.5)")
+    assert catalog.file_replacements(db) == []
+    catalog.import_database(db)
+    with sqlite3.connect(db) as c:
+        c.execute("insert into orders values (3, 3.5)")
+    assert [(r["table"], r["rows"], r["member"]) for r in catalog.file_replacements(db)] == [
+        ("shop.orders", 2, "orders")
+    ]

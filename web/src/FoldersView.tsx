@@ -123,8 +123,18 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
     void guard(async () => {
       const found: string[] = [];
       const imported: ImportResult[] = [];
+      const held: { files: string[]; replaces: Replacement[] } = { files: [], replaces: [] };
+      // a file that would replace rows of a data set waits for Replace or Cancel; a new or unchanged one does not
+      const hold = async (file: string) => {
+        const r = await api.replacements({ file });
+        if (r.length) {
+          held.files.push(file);
+          held.replaces.push(...r);
+        }
+        return r.length > 0;
+      };
       for (const p of paths) {
-        const a = await addPlace(p, kind);
+        const a = await addPlace(p, kind, hold);
         if (a.kind === "folder") {
           const unread = unreadSpreadsheets(a.files);
           const skipped = a.files.filter((s) => s.status === "skipped" && !unread.includes(s));
@@ -134,6 +144,15 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
         } else imported.push(...a.results);
       }
       if (imported.length) summarize(imported);
+      if (held.files.length)
+        setConfirm({
+          replaces: held.replaces,
+          run: async () => {
+            const out: ImportResult[] = [];
+            for (const f of held.files) out.push(...(await api.importFile(f)));
+            return out;
+          },
+        });
       if (found.length) setNotice((n) => `${found.join("; ")}. Nothing is imported until you confirm.${imported.length && n ? `\n${n}` : ""}`);
     });
   const addRef = useRef(addPaths);
@@ -149,7 +168,7 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
       {confirm && (
         <section role="alertdialog" aria-label="Replace data" className="card warn-note">
           {confirm.replaces.map((r) => (
-            <p key={r.source_id}>
+            <p key={`${r.source_id}-${r.path}-${r.member}`}>
               {sourceName(r.path, r.member)} replaces the {plural(r.rows, "row")} of {r.table}. The earlier version is kept.
             </p>
           ))}

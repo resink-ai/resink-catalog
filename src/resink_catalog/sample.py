@@ -33,40 +33,96 @@ def folder_of(home: Path) -> Path:
     return home / "sample"
 
 
-def _state_file(home: Path) -> Path:
-    return folder_of(home) / "sample.json"
+# The sample's state is one row of catalog.db's `meta` table, so a backup holds it. Its folder is kept relative to
+# the app's data folder: after a restore into another place the sample finds its files there (and writes them
+# again from the package when the backup did not hold them).
+KEY = "sample"
 
 
-def _read(home: Path) -> dict | None:
+def _read(cat: Catalog) -> dict | None:
+    with closing(cat._conn()) as conn:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (KEY,)).fetchone()
     try:
-        return json.loads(_state_file(home).read_text())
-    except (OSError, ValueError):
+        return json.loads(row["value"]) if row else None
+    except ValueError:
         return None
 
 
-def _write(home: Path, state: dict) -> None:
-    _state_file(home).write_text(json.dumps(state, indent=1))
+def _write(cat: Catalog, st: dict) -> None:
+    with closing(cat._conn()) as conn, conn:
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (KEY, json.dumps(st)),
+        )
 
 
-def tables(home: Path) -> set[str]:
+def _clear(cat: Catalog) -> None:
+    with closing(cat._conn()) as conn, conn:
+        conn.execute("DELETE FROM meta WHERE key = ?", (KEY,))
+
+
+def _folder(cat: Catalog, st: dict) -> Path | None:
+    """The sample's folder in this data folder; None when the stored name would lead outside `<home>/sample`."""
+    base = folder_of(cat.home).resolve()
+    folder = (cat.home / st["folder"]).resolve()
+    return folder if base in folder.parents else None
+
+
+def tables(cat: Catalog) -> set[str]:
     """The tables the sample made (for their `about`)."""
-    s = _read(home)
-    return set(s["tables"]) if s else set()
+    st = _read(cat)
+    return {t["name"] for t in st["tables"]} if st else set()
+
+
+def _uuid(cat: Catalog, name: str) -> str | None:
+    try:
+        return str(cat.iceberg.load_table(split_name(name)).metadata.table_uuid)
+    except (NoSuchTableError, NoSuchNamespaceError):
+        return None
+
+
+def _settle(cat: Catalog, st: dict) -> None:
+    """After a restore into another place: the sample's files are written again when missing, and its folder entry
+    and files in Folders point to this data folder. Only the sample's own rows are changed."""
+    folder = _folder(cat, st)
+    if folder is None:
+        return
+    data = resources.files("resink_catalog") / "sample_data"
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in FILES:
+        if not (folder / name).exists():
+            source = NEXT if name == "orders.csv" and st.get("next_loaded") else name
+            (folder / name).write_bytes((data / source).read_bytes())
+    with closing(cat._conn()) as conn, conn:
+        root = conn.execute("SELECT id, path FROM data_roots WHERE id = ?", (st["root_id"],)).fetchone()
+        if root is None or root["path"] == str(folder):
+            return
+        old = root["path"]
+        conn.execute("UPDATE data_roots SET path = ? WHERE id = ?", (str(folder), root["id"]))
+        for r in conn.execute("SELECT id, path FROM data_sources WHERE root_id = ?", (root["id"],)).fetchall():
+            name = r["path"][len(old) :].lstrip("/\\") if r["path"].startswith(old) else Path(r["path"]).name
+            conn.execute("UPDATE data_sources SET path = ? WHERE id = ?", (str(folder / name), r["id"]))
 
 
 def state(cat: Catalog) -> dict:
     """`present` false, or the sample's data set folder (`namespace`, its `name` as shown), the `tables` it made,
     `next_loaded` and the source ids of its files."""
-    s = _read(cat.home)
-    if s is None:
+    st = _read(cat)
+    if st is None:
         return {"present": False}
+    _settle(cat, st)
     with closing(cat._conn()) as conn:
-        rows = conn.execute(
-            "SELECT s.id, s.path, s.target_table FROM data_sources s JOIN data_roots r ON s.root_id = r.id "
-            "WHERE r.path = ?",
-            (s["folder"],),
-        ).fetchall()
-    return {"present": True, **s, "sources": {Path(r["path"]).name: r["id"] for r in rows}}
+        rows = conn.execute("SELECT id, path FROM data_sources WHERE root_id = ?", (st["root_id"],)).fetchall()
+    folder = _folder(cat, st)
+    return {
+        "present": True,
+        "namespace": st["namespace"],
+        "name": st["name"],
+        "folder": str(folder) if folder else "",
+        "tables": [t["name"] for t in st["tables"]],
+        "next_loaded": bool(st.get("next_loaded")),
+        "sources": {Path(r["path"]).name: r["id"] for r in rows},
+    }
 
 
 def _taken(cat: Catalog, ns: str) -> bool:
@@ -86,7 +142,7 @@ def _taken(cat: Catalog, ns: str) -> bool:
 def add(cat: Catalog) -> dict:
     """Make the sample: its files, its data set folder and its 2 data sets. A folder `sample_orders` of the person's
     own is not touched: the sample takes another name (`sample_orders_2`, "Sample orders 2") and says it."""
-    if _read(cat.home) is not None:
+    if _read(cat) is not None:
         return state(cat)
     ns, title, n = BASE, TITLE, 1
     while _taken(cat, ns):
@@ -102,52 +158,48 @@ def add(cat: Catalog) -> dict:
         want = f"{ns}.{Path(s['path']).stem}"
         if s["target_table"] != want:
             cat.set_table(s["id"], want)
-    st = {
-        "namespace": ns,
-        "name": title,
-        "folder": str(folder.resolve()),
-        "tables": [f"{ns}.{Path(name).stem}" for name in FILES],
-        "next_loaded": False,
-    }
-    _write(cat.home, st)
+    root = found[0]["root_id"]
     cat.import_folder(folder)
+    names = [f"{ns}.{Path(name).stem}" for name in FILES]
+    # each table with its Iceberg id: Remove the sample removes only these tables, not one made later by that name
+    made = [{"name": t, "uuid": _uuid(cat, t)} for t in names]
+    rel = folder.resolve().relative_to(cat.home.resolve()).as_posix()
+    _write(cat, {"namespace": ns, "name": title, "folder": rel, "root_id": root, "tables": made, "next_loaded": False})
     return state(cat)
 
 
 def load_next(cat: Catalog) -> ImportResult:
     """The shop exports its orders again: the same 3 orders and 1 new one. They replace the 3 rows of orders."""
     s = state(cat)
-    if not s["present"]:
+    if not s["present"] or not s["folder"]:
         raise LookupError("there is no sample; choose Try with sample orders first")
     data = resources.files("resink_catalog") / "sample_data"
     (Path(s["folder"]) / "orders.csv").write_bytes((data / NEXT).read_bytes())
     result = cat.import_source(s["sources"]["orders.csv"])
-    st = _read(cat.home) or {}
-    _write(cat.home, {**st, "next_loaded": True})
+    st = _read(cat) or {}
+    _write(cat, {**st, "next_loaded": True})
     return result
 
 
 def remove(cat: Catalog) -> dict[str, Any]:
-    """Remove what the sample made: its 2 data sets with their versions, its files and its folder entry. A data set
-    the person put into the sample's data set folder stays (`kept`), and so do the person's saved queries."""
-    s = _read(cat.home)
-    if s is None:
+    """Remove what the sample made: its 2 data sets with their versions, its files and its folder entry. A table is
+    removed only when it is still the one the sample made (the same Iceberg id): one the person renamed it to, or
+    made later under its name, stays (`kept`), and so does a data set the person put into the sample's folder. The
+    person's saved queries stay. Files are deleted only inside `<home>/sample`."""
+    st = _read(cat)
+    if st is None:
         return {"removed": [], "kept": []}
     removed = []
-    for name in s["tables"]:
-        try:
-            cat.iceberg.purge_table(split_name(name))
-            removed.append(name)
-        except NoSuchTableError:
-            pass
+    for t in st["tables"]:
+        if t.get("uuid") and _uuid(cat, t["name"]) == t["uuid"]:
+            cat.iceberg.purge_table(split_name(t["name"]))
+            removed.append(t["name"])
     with closing(cat._conn()) as conn, conn:
-        root = conn.execute("SELECT id FROM data_roots WHERE path = ?", (s["folder"],)).fetchone()
-        if root is not None:
-            conn.execute("DELETE FROM data_sources WHERE root_id = ?", (root["id"],))
-            conn.execute("DELETE FROM data_roots WHERE id = ?", (root["id"],))
-    ns = s["namespace"]
+        conn.execute("DELETE FROM data_sources WHERE root_id = ?", (st["root_id"],))
+        conn.execute("DELETE FROM data_roots WHERE id = ?", (st["root_id"],))
+    ns = st["namespace"]
     try:
-        kept = [".".join(t) for t in cat.iceberg.list_tables((ns,))]
+        kept = sorted(".".join(t) for t in cat.iceberg.list_tables((ns,)))
     except NoSuchNamespaceError:
         kept = []
     if not kept:
@@ -155,6 +207,8 @@ def remove(cat: Catalog) -> dict[str, Any]:
             cat.iceberg.drop_namespace((ns,))
         except NoSuchNamespaceError:
             pass
-    shutil.rmtree(s["folder"], ignore_errors=True)
-    _state_file(cat.home).unlink(missing_ok=True)
-    return {"removed": removed, "kept": kept, "name": s["name"]}
+    folder = _folder(cat, st)
+    if folder is not None:
+        shutil.rmtree(folder, ignore_errors=True)
+    _clear(cat)
+    return {"removed": removed, "kept": kept, "name": st["name"]}

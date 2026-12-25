@@ -15,8 +15,8 @@
   the value: `orders.csv, line 3: "abc" is not an amount (amount_usd). shop.orders is kept as it was. Correct the
   file and import again.` An unreadable file: `orders.csv could not be read as a CSV file.` (also Parquet and
   SQLite). The engine's own words follow after `\nDetails: `. No error advises dropping a data set any more.
-- **What an import replaces is known first.** `POST /api/v1/sources/replacements` (`{"root": ...}` or
-  `{"source_ids": [...]}`) lists the imports that would replace rows of a data set, each with the rows it replaces;
+- **What an import replaces is known first.** `POST /api/v1/sources/replacements` (`{"root": ...}`,
+  `{"source_ids": [...]}` or `{"file": ...}` for a file chosen or dropped on the page) lists the imports that would replace rows of a data set, each with the rows it replaces;
   the page shows them with Replace and Cancel. A file preview has `into` (`exists`, `mode`, `rows`): a new data set,
   or the rows it replaces or adds to.
 - **A preview with other column types saves nothing**: `POST /api/v1/sources/{id}/preview` with `column_types`
@@ -69,7 +69,9 @@
   query that ran, shown with its SQL and "Open in Queries". "Remove the sample" removes what the sample made, and
   only that. A person who has data finds the link in Folders. It works offline. Its tables say in `about` (table
   list and table info, also for AI tools) that they are sample data. `GET`, `POST` and `DELETE /api/v1/sample`,
-  `POST /api/v1/sample/next`.
+  `POST /api/v1/sample/next`. The sample's state is one row of catalog.db's `meta` table (its folder relative to the
+  data folder), so it survives a backup and a restore; its files are written again from the package when missing.
+  "Remove the sample" removes a table only while it is the one the sample made (the same Iceberg table id).
 - **The first screen says where the data is kept**: "Your data sets are kept in <folder> on this computer. Nothing
   is uploaded.", and, when Claude is connected, "What Claude reads goes to Anthropic."
 

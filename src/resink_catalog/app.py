@@ -100,6 +100,7 @@ class NoteBody(BaseModel):
 class ReplacementsBody(BaseModel):
     root: str | None = None
     source_ids: list[int] | None = None
+    file: str | None = None  # one file chosen or dropped on the page, imported at once
 
 
 class TypesBody(BaseModel):
@@ -400,8 +401,10 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
     @app.post("/api/v1/sources/replacements")
     def replacements(body: ReplacementsBody) -> list[dict]:
         """The imports of these sources (or of a folder's proposal) that would replace rows of a data set."""
-        if (body.root is None) == (body.source_ids is None):
-            raise HTTPException(400, "give exactly one of `root` or `source_ids`")
+        if sum(x is not None for x in (body.root, body.source_ids, body.file)) != 1:
+            raise HTTPException(400, "give exactly one of `root`, `source_ids` or `file`")
+        if body.file is not None:
+            return catalog().file_replacements(body.file)
         return catalog().replacements(body.source_ids, body.root)
 
     @app.post("/api/v1/tables/{name}/rename")

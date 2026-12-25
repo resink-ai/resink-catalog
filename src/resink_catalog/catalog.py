@@ -229,7 +229,7 @@ class Catalog:
     def list_tables(self) -> list[dict]:
         stale = self.superseded()
         unit_notes = self._unit_notes()
-        made_by_sample = sample_tables(self.home)  # they say so in `about`, also to an AI tool
+        made_by_sample = sample_tables(self)  # they say so in `about`, also to an AI tool
         tags: dict[str, list[dict]] = defaultdict(list)
         for t in self.list_tags():
             tags[t["table"]].append({"id": t["id"], "tag": t["tag"], "source": t["source"]})
@@ -611,7 +611,7 @@ class Catalog:
             ],
             # one per write: the step inside a replacement is not listed; each with the file(s) it came from
             "snapshots": versions(t, _version_files),
-            **({"about": SAMPLE_ABOUT} if f"{ns}.{tbl}" in sample_tables(self.home) else {}),
+            **({"about": SAMPLE_ABOUT} if f"{ns}.{tbl}" in sample_tables(self) else {}),
             "location": t.location(),
             "details": self.details(f"{ns}.{tbl}"),
         }
@@ -839,15 +839,58 @@ class Catalog:
             todo = [s for s in self.sources() if r is not None and s["root_id"] == r["id"] and s["status"] in PENDING]
         else:
             todo = [self.source(i) for i in source_ids or []]
-        out = []
+        return self._replacing(todo)
+
+    def _replacing(self, todo: list[dict]) -> list[dict]:
+        out, hashes = [], {}
         for s in todo:
             into = self.into(s)
-            if into["exists"] and into["mode"] != "append" and into["rows"] > 0:
-                out.append(
-                    {"source_id": s["id"], "path": s["path"], "member": s["member"], "table": into["table"]}
-                    | {"rows": into["rows"]}
-                )
+            if not (into["exists"] and into["mode"] != "append" and into["rows"] > 0):
+                continue
+            p = Path(s["path"])
+            if s.get("content_hash") and p.is_file():  # the same content again replaces nothing: no extra click
+                if s["path"] not in hashes:
+                    hashes[s["path"]] = file_hash(p)
+                if hashes[s["path"]] == s["content_hash"]:
+                    continue
+            out.append(
+                {"source_id": s["id"], "path": s["path"], "member": s["member"], "table": into["table"]}
+                | {"rows": into["rows"]}
+            )
         return out
+
+    def file_replacements(self, path: Path | str) -> list[dict]:
+        """`replacements` for one file chosen or dropped on the page, which is imported at once (`import_file`,
+        `import_database`, `import_workbook`): the data sets it would replace rows of. A new file whose data set
+        does not exist yet, or a file with the same content as at its last import, replaces nothing."""
+        p = Path(path).expanduser().resolve()
+        if not p.is_file():
+            return []
+        with closing(self._conn()) as conn:
+            known = [
+                _source_dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM data_sources WHERE path = ? AND status NOT IN ('skipped')", (str(p),)
+                )
+            ]
+        todo = list(known)
+        fmt = detect_format(p)
+        if not known and fmt in ("csv", "parquet"):
+            todo = [{"id": 0, "path": str(p), "member": "", "mode": "overwrite", "content_hash": None}]
+            todo[0]["target_table"] = f"{DEFAULT_NAMESPACE}.{slug(p.stem)}"
+        elif fmt == "sqlite":
+            members = {s["member"] for s in known}
+            try:
+                objects = [o for o in list_objects(p) if o.kind == "table" and o.name not in members]
+            except ReadError:
+                objects = []
+            ns = slug(p.stem, "imported")
+            todo += [
+                {"id": 0, "path": str(p), "member": o.name, "mode": "overwrite", "content_hash": None}
+                | {"target_table": f"{ns}.{slug(o.name)}"}
+                for o in objects
+            ]
+        return self._replacing(todo)
 
     def set_types(self, source_id: int, column_types: dict[str, str]) -> dict:
         """Save the user's column type choices for a source; they are used by every import of it."""
