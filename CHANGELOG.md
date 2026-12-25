@@ -111,7 +111,7 @@
   Folders it waits for another name, as files that want the same name always did.
 - **A file put back after a failed import is "Already up to date".** When a file that could not be imported (or had
   gone away) is back to the content its data set holds, importing it again makes no new version and its error is
-  over.
+  over; when its folder is looked at, it no longer needs attention.
 - **Rows that start with `#` are data.** DuckDB's sniffer could take `#` for a comment sign when many rows start with
   it (Shopify order names, `#1001`) and drop those rows without a word: an orders file whose Total row had an empty
   cell came back as the Total row alone. No line is a comment now, in CSV files and sheets.

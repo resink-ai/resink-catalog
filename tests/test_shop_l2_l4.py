@@ -74,6 +74,13 @@ def test_l2_preview_cancel_and_the_bad_files(shop, catalog):
     assert catalog.source(sid)["status"] == "imported" and not catalog.source(sid)["error"]
     assert len(catalog.table_info("shop.orders")["snapshots"]) == 1
 
+    write(root, ABC)  # and when the folder is looked at before any import: nothing needs attention any more
+    assert catalog.import_source(sid).outcome == "error"
+    write(root, A)
+    assert any("orders.csv" in str(x) for x in catalog.scan()["unchanged"])
+    assert catalog.source(sid)["status"] == "imported" and not catalog.source(sid)["error"]
+    assert len(catalog.table_info("shop.orders")["snapshots"]) == 1
+
 
 def test_l2_the_chain_missing_column_then_abc_then_the_good_file(shop, catalog):
     root, sid = shop

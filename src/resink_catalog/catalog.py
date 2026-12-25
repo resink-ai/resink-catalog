@@ -2685,6 +2685,11 @@ class Catalog:
             if s["status"] == "waiting":
                 report.setdefault("_waiting", []).append(s)
                 continue
+            if s["status"] == "error" and s["content_hash"] and self._back_as_imported(s):
+                # a file that failed, now back to the content its data set holds: nothing to fix, no new version
+                self._set_status(s["id"], "imported")
+                report["unchanged"].append(_label(s))
+                continue
             if s["status"] not in ("imported", "changed"):
                 continue
             path = Path(s["path"])
@@ -2987,6 +2992,13 @@ class Catalog:
         with closing(self._conn()) as conn, conn:
             conn.execute("UPDATE data_sources SET status = 'forgotten', error = NULL WHERE id = ?", (source_id,))
         return self.source(source_id) | {"was": src["status"]}
+
+    def _back_as_imported(self, s) -> bool:
+        """The file holds again the content of its last import, and that import's data set is still there."""
+        try:
+            return file_hash(Path(s["path"])) == s["content_hash"] and self._exists(s["target_table"])
+        except OSError:
+            return False
 
     def _set_status(self, source_id: int, status: str, error: str | None = None) -> None:
         with closing(self._conn()) as conn, conn:
