@@ -2428,7 +2428,13 @@ def main():
         except Exception as e:
             import traceback
 
-            record(name, False, f"check crashed: {type(e).__name__}: {e}", trace=traceback.format_exc()[-2000:])
+            said = ""
+            if isinstance(e, urllib.error.HTTPError):  # what the engine said, e.g. a refusal's sentence
+                try:
+                    said = f" ({e.read().decode(errors='replace')[:400]})"
+                except Exception:
+                    pass
+            record(name, False, f"check crashed: {type(e).__name__}: {e}{said}", trace=traceback.format_exc()[-2000:])
             kill_all()
     save()
     if log_dir().exists():  # desktop.log and engine.log: no token in them (checked above), useful as evidence
