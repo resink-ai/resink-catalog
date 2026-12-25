@@ -254,7 +254,7 @@ paths:
           content:
             application/problem+json:
               schema:
-                oneOf:
+                anyOf:  # a StorageCeilingProblem is a Problem too: oneOf could never accept one
                   - $ref: '#/components/schemas/StorageCeilingProblem'
                   - $ref: '#/components/schemas/Problem'
         '422': {$ref: '#/components/responses/Problem'}
