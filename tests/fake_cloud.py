@@ -105,6 +105,8 @@ class Session:
     state: str = "open"
     polls_left: int = 1
     result: dict | None = None
+    error: dict | None = None
+    committed_through: int | None = None
 
 
 @dataclass
@@ -150,6 +152,7 @@ class FakeCloud:
         self.faults: list[tuple[str, str, httpx2.Response]] = []  # (method, path regex, response), each used once
         self.kill_after_chunks: int | None = None
         self.over_included = False
+        self.commit_fails: dict | None = None  # the commit ends the session failed with this error (a Problem)
         self.end_new_sessions = 0
         # the limits answer (GET /push/v0/limits, agreed 2026-12-25) and the admission that follows it
         self.limits_path = True  # False: an older service without /limits (404)
@@ -544,6 +547,10 @@ class FakeCloud:
         }
         if s.state == "committed":
             view["result"] = s.result
+        if s.state == "failed":
+            view["committed_through"] = s.committed_through
+            if s.error is not None:
+                view["error"] = s.error
         return view
 
     def patch(self, s: Session, fid: str, req) -> httpx2.Response:
@@ -594,6 +601,9 @@ class FakeCloud:
             )
         if any(f["state"] not in ("complete", "present") for f in s.files.values()):
             return problem(422, "invalid_parquet", "Files missing", "not every file is uploaded")
+        if self.commit_fails is not None:  # admission checked again at the commit stops it: nothing is published
+            s.state, s.error = "failed", self.commit_fails
+            return _json(202, self._view(s))
         key = (s.workspace_id, cloud_name(s.table["namespace"], s.table["name"]))
         t = self.tables.setdefault(key, CloudTable(str(uuid.uuid4()), s.body["source_table_uuid"]))
         t.sent_from = t.sent_from or ".".join([*s.table["namespace"], s.table["name"]])

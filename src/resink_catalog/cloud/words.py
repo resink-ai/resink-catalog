@@ -175,6 +175,16 @@ def other_name(where: str) -> str:
     return "Send this one under another name." if where == "app" else "Send it under another name with --to NAME."
 
 
+def went_wrong(local: str) -> str:
+    """An error of this computer, not a refusal of the cloud: said plainly; the detail is in the log."""
+    return f"Not sent: something went wrong on this computer while sending {local}. Send again."
+
+
+def part_saved(why: str, local: str) -> str:
+    """A transfer the cloud stopped after it had saved part of it: never "Nothing changed in the cloud"."""
+    return f"{why} The cloud saved part of {local}; send again to send the rest."
+
+
 def refused(e: CloudError, *, where: str = "app", workspace: str = "", cloud: str = "", local: str = "") -> str:
     """The reason a data set was not sent, and what to do, in one or two sentences, without "Not sent" doubled."""
     p, code = e.problem or {}, e.code
@@ -203,6 +213,8 @@ def refused(e: CloudError, *, where: str = "app", workspace: str = "", cloud: st
         return (
             "Not sent: the cloud stopped waiting for this transfer. Send again; parts already sent are not sent twice."
         )
+    if code == "not_saved":
+        return f"Not sent: the cloud did not save {local or 'it'}."
     if code == "storage_ceiling":
         if isinstance(p.get("detail"), str) and p["detail"].strip():  # the service's own sentence, as it is
             return f"Not sent. {p['detail'].strip()}"

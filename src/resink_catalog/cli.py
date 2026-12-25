@@ -502,10 +502,9 @@ CLOUD_TRANSPORT = None  # tests put a fake cloud (an httpx transport) here; None
 def send_command(args, device, err) -> int:
     """Review, ask, send, say what happened: the app's steps, in the terminal. Exit 0 only when every data set was
     sent or was already in the cloud; a refusal, a cancel, "partly sent" and "not known" end with 1."""
-    from .cloud.http import CloudError
     from .cloud.push import Pusher
-    from .cloud.review import UNKNOWN, receipt, receipt_lines, review
-    from .cloud.words import CANCELLED, NOTHING_CHANGED, refused
+    from .cloud.review import receipt, receipt_lines, review, send_outcome
+    from .cloud.words import CANCELLED
 
     if args.to and len(args.table) > 1:
         err("error: --to names one data set in the cloud; send the others separately")
@@ -539,15 +538,18 @@ def send_command(args, device, err) -> int:
                 print(f"Sending {item.table}…", flush=True)
                 try:
                     pusher.send(item.plan)
-                except CloudError as e:
-                    if item.plan.report.commit_sent:
-                        results.append((item.table, "unknown", UNKNOWN.format(table=item.table)))
-                    else:
-                        why = refused(
-                            e, where="cli", workspace=rev.workspace_name or "", cloud=item.cloud_name, local=item.table
-                        )
-                        results.append((item.table, "not_sent", f"{why} {NOTHING_CHANGED}"))
-                    continue
+                except Exception as e:  # a refusal, a broken answer or an error here: said as what it means
+                    how, said = send_outcome(
+                        item.plan.report,
+                        e,
+                        where="cli",
+                        workspace=rev.workspace_name or "",
+                        cloud=item.cloud_name,
+                        local=item.table,
+                    )
+                    if how != "sent":
+                        results.append((item.table, how, said))
+                        continue
                 results.append((item.table, "sent", "\n".join(receipt_lines(receipt(pusher, item, rev)))))
         finally:
             pusher.close()

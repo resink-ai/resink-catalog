@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import sqlite3
 import time
@@ -62,6 +63,7 @@ MAX_STALLS = 3  # upload answers per file that bring it no further than it has a
 PUSH_ID = re.compile(r"^[A-Za-z0-9._~-]{1,128}$")
 FILE_ID = re.compile(r"^[0-9a-f]{64}$")  # the contract's FileId
 ENDED = ("expired", "aborted", "failed")
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -92,6 +94,9 @@ class PushReport:
     bytes_total: int = 0  # the bytes of the files to send (files the cloud has are skipped by the receiver)
     cloud_snapshot_id: object = None  # the cloud's id for the version, as the receiver gave it
     commit_sent: bool = False  # the commit was asked for: the cloud may have saved the version
+    committed: bool = False  # the cloud answered "committed": the version is saved there
+    refused: bool = False  # after the commit was asked for, the service itself said no: nothing (or part) saved
+    committed_through: int | None = None  # a failed session's last saved version: part of it is in the cloud
 
 
 def id_text(answer: dict, name: str) -> str | None:
@@ -326,7 +331,16 @@ def version_delta(table, snap, base, hasher: Hasher) -> tuple[dict, list[LocalFi
 # ----------------------------------------------------------------------------------------------- push_state cache
 
 
-def record_push_state(cat: Catalog, table: str, workspace: str, target: str, last: int | None, cloud_id: str | None):
+def record_push_state(
+    cat: Catalog,
+    table: str,
+    workspace: str,
+    target: str,
+    last: int | None,
+    cloud_id: str | None,
+    at: str | None = None,
+):
+    """`at`: when the cloud saved it, when known (a review that finds the version there); else now."""
     with closing(sqlite3.connect(cat.db_path)) as conn, conn:
         conn.execute(
             "INSERT INTO push_state (table_name, workspace_id, target, cloud_table_id, last_pushed_snapshot_id, "
@@ -336,8 +350,17 @@ def record_push_state(cat: Catalog, table: str, workspace: str, target: str, las
             # a push that sent nothing does not move "last pushed at"
             "pushed_at = CASE WHEN push_state.last_pushed_snapshot_id IS excluded.last_pushed_snapshot_id "
             "THEN push_state.pushed_at ELSE excluded.pushed_at END",
-            (table, workspace, target, cloud_id, last, datetime.now(timezone.utc).isoformat(timespec="seconds")),
+            (table, workspace, target, cloud_id, last, at or datetime.now(timezone.utc).isoformat(timespec="seconds")),
         )
+
+
+def note_push_state(cat: Catalog, *args, **kw) -> None:
+    """`record_push_state`, for a note that is only a cache: a catalog.db that cannot be written (locked, read-only)
+    never changes what the cloud did. The detail goes to the log."""
+    try:
+        record_push_state(cat, *args, **kw)
+    except Exception:  # noqa: BLE001 - the cloud is the truth; the next review reads it again
+        log.warning("could not note what the cloud has for %s", args[0] if args else "?", exc_info=True)
 
 
 def push_state(cat: Catalog, table: str | None = None) -> list[dict]:
@@ -540,7 +563,7 @@ class Pusher:
         local, ws = report.table, report.workspace_id
         if plan.delta is None:  # the cloud has this version
             if plan.state.get("exists"):
-                record_push_state(self.cat, local, ws, report.target, plan.cloud_last, report.cloud_table_id)
+                note_push_state(self.cat, local, ws, report.target, plan.cloud_last, report.cloud_table_id)
             report.last_pushed_snapshot_id = plan.cloud_last
             return report
         tns, tname = split_name(report.target)
@@ -559,11 +582,17 @@ class Pusher:
         report.sessions.append(session["push_id"])
         result = self._finish_session(session, {f.file_id: f for f in plan.files}, plan.caps, report)
         report.snapshots = 1
-        report.cloud_table_id = result.get("cloud_table_id")
-        mapped = [m for m in result.get("snapshots", []) if id_text(m, "source_snapshot_id") == str(snap.snapshot_id)]
-        report.cloud_snapshot_id = id_text(mapped[0], "cloud_snapshot_id") if mapped else None
         report.last_pushed_snapshot_id = snap.snapshot_id
-        record_push_state(self.cat, local, ws, report.target, snap.snapshot_id, report.cloud_table_id)
+        try:  # the cloud's ids, for the receipt; an answer without them does not change that it saved
+            report.cloud_table_id = result.get("cloud_table_id")
+            mapped = [
+                m for m in result.get("snapshots", []) if id_text(m, "source_snapshot_id") == str(snap.snapshot_id)
+            ]
+            report.cloud_snapshot_id = id_text(mapped[0], "cloud_snapshot_id") if mapped else None
+        except (AttributeError, TypeError):
+            log.warning("the cloud's result for %s cannot be read: %r", local, result)
+        report.last_pushed_snapshot_id = snap.snapshot_id
+        note_push_state(self.cat, local, ws, report.target, snap.snapshot_id, report.cloud_table_id)
         return report
 
     def _open_session(self, body: dict, report: PushReport) -> dict | None:
@@ -628,10 +657,13 @@ class Pusher:
                 if status["state"] in ("needed", "partial"):
                     self._upload(push_id, f, offset, chunk, report)
             report.commit_sent = True  # from here a broken connection leaves the outcome unknown until asked
-            r = self.api.request("POST", push_path(push_id, "commit"))
-            if r.status_code not in (200, 202):
-                raise fail(r)
-            session = r.json()
+            try:
+                r = self.api.request("POST", push_path(push_id, "commit"))
+            except CloudError as e:
+                if e.code in ("unauthenticated", "invalid_grant"):  # the sign-in ended: the cloud saved nothing
+                    report.refused = True
+                raise
+            session = self._commit_answer(push_id, r, report)
         deadline = self.clock() + COMMIT_WAIT_SECONDS
         while session["state"] in ("open", "committing"):
             if self.clock() > deadline:
@@ -639,17 +671,37 @@ class Pusher:
             self.sleep(POLL_SECONDS)
             session = self._get(push_path(push_id))
         if session["state"] == "committed":
+            report.committed = True
             return session.get("result") or {}
-        problem = session.get("error") or {"title": f"push {session['state']}"}
+        # the session ended without saving (failed, aborted, expired): the outcome is known, with the service's reason
+        report.refused = report.commit_sent
+        problem = session.get("error") or {"title": f"push {session['state']}", "code": "not_saved"}
         through = session.get("committed_through")
-        if through is not None:
-            record_push_state(self.cat, report.table, report.workspace_id, report.target, through, None)
-            problem = {
-                **problem,
-                "detail": f"{problem.get('detail', '')} Snapshots up to {through} are committed; "
-                "run push again to send the rest.".strip(),
-            }
+        if through is not None:  # part of it was saved: never "Nothing changed in the cloud"
+            report.committed_through = through
+            note_push_state(self.cat, report.table, report.workspace_id, report.target, through, None)
         raise CloudError(f"push {session['state']}", problem)
+
+    def _commit_answer(self, push_id: str, r, report: PushReport) -> dict:
+        """The session after the commit's answer. A problem from the service itself (a 4xx, or a 503 after its
+        wait) is a clear no: nothing was saved, the session is aborted while it is open and `report.refused` is
+        set. A session that ended meanwhile is read again. Any other answer leaves the outcome unknown."""
+        if r.status_code in (200, 202):
+            return r.json()
+        err = fail(r)
+        if err.code in ("session_not_open", "push_in_progress"):  # it ended, or is saving: its state says how
+            return self._get(push_path(push_id))
+        if 400 <= r.status_code < 500 or r.status_code == 503:
+            report.refused = True
+            self._abort(push_id)
+        raise err
+
+    def _abort(self, push_id: str) -> None:
+        """End the session so the cloud keeps nothing of it (the contract's abort: staged files are dropped)."""
+        try:
+            self.api.request("DELETE", push_path(push_id))
+        except CloudError:
+            pass  # the session expires by itself; nothing of it was committed
 
     def _upload(self, push_id: str, f: LocalFile, offset: int, chunk: int, report: PushReport) -> None:
         """Chunks from the receiver's offset. Memory stays at one chunk whatever the file size. Every offset the

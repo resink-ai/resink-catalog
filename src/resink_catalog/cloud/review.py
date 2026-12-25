@@ -7,12 +7,30 @@ the cloud has for another data set, a limit it would cross) is said here, and Se
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 
 from ..store import split_name
 from .http import CloudError, fail
-from .push import Plan, Pusher, cloud_table_name, id_text
-from .words import A_COPY, FREE, NOTHING_FIRST, PREVIEW, SAME, blocked, limits_line, refused, rows, size, when
+from .push import Plan, Pusher, PushReport, cloud_table_name, id_text, note_push_state
+from .words import (
+    A_COPY,
+    FREE,
+    NOTHING_CHANGED,
+    NOTHING_FIRST,
+    PREVIEW,
+    SAME,
+    blocked,
+    limits_line,
+    part_saved,
+    refused,
+    rows,
+    size,
+    went_wrong,
+    when,
+)
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -192,6 +210,9 @@ def review(
                 "rows": st.get("cloud_rows"),
                 "bytes": st.get("cloud_bytes"),
             }
+            if plan.cloud_last is not None:  # a version of this data set the cloud has: noted, for its page
+                at = st.get("cloud_snapshot_committed_at")
+                note_push_state(pusher.cat, r.table, ws, r.target, plan.cloud_last, r.cloud_table_id, at=at)
         if plan.delta is None:
             item.state = "same"
         elif r.cloud_name in taken:  # main.x and default.x both become x: the second is refused, before sending
@@ -213,6 +234,28 @@ def review(
 UNKNOWN = "We do not know yet whether the cloud saved {table}. Check again before you send."
 
 
+def send_outcome(
+    report: PushReport, e: BaseException, *, where: str = "app", workspace: str = "", cloud: str = "", local: str = ""
+) -> tuple[str, str | None]:
+    """(sent | not_sent | unknown, what to say) after a send that raised `e`. Sent when the cloud answered
+    "committed" (whatever failed after it here). Not known when the commit was asked for and no clear answer came.
+    Not sent only before the commit, or when the service itself said no. An error of this computer is said plainly,
+    never by its name or a path: its detail goes to the log."""
+    local = local or report.table
+    if not isinstance(e, CloudError):
+        log.error("sending %s failed", local, exc_info=e)
+    if report.committed:
+        return "sent", None
+    if report.commit_sent and not report.refused:
+        return "unknown", UNKNOWN.format(table=local)
+    if not isinstance(e, CloudError):
+        return "not_sent", f"{went_wrong(local)} {NOTHING_CHANGED}"
+    why = refused(e, where=where, workspace=workspace, cloud=cloud or report.cloud_name, local=local)
+    if report.committed_through is not None:
+        return "not_sent", part_saved(why, local)
+    return "not_sent", why if NOTHING_CHANGED in why else f"{why} {NOTHING_CHANGED}"
+
+
 def query_for(cloud_table: str) -> str:
     plain = cloud_table.replace("_", "a").isalnum() and not cloud_table[:1].isdigit()
     name = cloud_table if plain else '"' + cloud_table.replace('"', '""') + '"'
@@ -228,7 +271,11 @@ def receipt(pusher: Pusher, item: Item, rev: Review) -> dict:
         st = pusher._get(
             "/push/v0/table-state", params={"workspace_id": rev.workspace_id, "namespace": [tns], "name": tname}
         )
-    except CloudError:
+    except Exception as e:  # the data set is sent: the receipt says what is known without the cloud's figures
+        if not isinstance(e, CloudError):
+            log.warning("the cloud's table state after sending %s cannot be read", item.table, exc_info=e)
+        st = {}
+    if not isinstance(st, dict):
         st = {}
     cloud_table = st.get("cloud_table") or item.cloud_name
     out = {

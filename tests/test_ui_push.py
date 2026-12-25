@@ -105,7 +105,7 @@ def test_over_the_included_storage_is_not_sent_and_no_price_is_shown(web, cloud)
     assert j["state"] == "error" and "admission" not in j
     (said,) = j["error"]
     assert said.startswith("Not sent: this would go over the storage limit (1.1 TB, nothing used; this adds ")
-    assert said.endswith("). Delete data in the cloud to make room.")
+    assert said.endswith("). To free space, write to contact@resink.ai.")
     assert web.get("/api/v1/tables/shop.orders/push").json()["targets"] == [] and cloud.patch_bytes == 0
 
 
