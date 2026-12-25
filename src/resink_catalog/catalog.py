@@ -90,7 +90,7 @@ class ImportResult:
     source_id: int
     path: str
     table: str
-    outcome: str  # created | updated | unchanged | error | skipped | waiting
+    outcome: str  # created | updated | unchanged | kept | error | skipped | waiting
     rows: int | None = None
     error: str | None = None
     notes: list[str] = dc_field(default_factory=list)  # what was changed to make the file importable
@@ -1364,8 +1364,12 @@ class Catalog:
             before = list(data.schema.names)
             try:
                 data, column_notes = self._columns(src, data, decisions)
+                keep, lost_notes = self._lost_columns(src, data, decisions)
             except NeedsAnswer as e:  # the file waits; the table keeps its content, the other files still import
                 return self._finish(src, "waiting", error=str(e), status="waiting", question=e.question)
+            if keep:  # answered: the data set stays as it is, for this content of the file
+                return self._finish(src, "kept", rows=src["rows"], digest=digest, status="imported", notes=lost_notes)
+            column_notes = [*column_notes, *lost_notes]
             try:
                 data, retype_notes = self._change_types(src, data)
             except NeedsAnswer as e:  # the file waits; the table keeps its content, the other files still import
@@ -1566,6 +1570,51 @@ class Catalog:
             )
         return data, notes
 
+    def _lost_columns(self, src, data: pa.Table, decisions: Decisions) -> tuple[bool, list[str]]:
+        """A file that replaces its table (not a file of an export, which is appended) and no longer has a column the
+        table holds values in: the file waits, and the table stays as it is until the answer, which holds for this
+        content of the file only. `keep` leaves the table as it is; `empty` imports the file with the column empty.
+        Returns (keep, notes)."""
+        target, name = src["target_table"], _source_name(src)
+        if src["mode"] == "append" or not self._exists(target):
+            return False, []
+        schema = self.iceberg.load_table(split_name(target)).schema().as_arrow()
+        ours = added_columns(schema)
+        have = {c.casefold().strip() for c in data.schema.names}
+        gone = [
+            f.name
+            for f in schema
+            if f.name != SOURCE_COLUMN and f.name not in ours and f.name.casefold().strip() not in have
+        ]
+        gone = [c for c in gone if c not in self._empty_columns(target, gone)]  # an empty column loses nothing
+        if not gone:
+            return False, []
+        answer = decisions.answers.get(("lost_columns", ""))
+        cols = ", ".join(gone)
+        if answer == "keep":
+            return True, [f"{target} is kept as it was, as you answered: {name} no longer has {_column_words(gone)}"]
+        if answer == "empty":
+            words = _column_words(gone)
+            verb = "is" if len(gone) == 1 else "are"
+            return False, [
+                f"{words[0].upper()}{words[1:]} of {target} {verb} not in {name}: empty for its rows, as you answered"
+            ]
+        raise NeedsAnswer(
+            {
+                "kind": "lost_columns",
+                "column": None,
+                "text": f"{name} no longer has {_column_words(gone)}, which {target} has.",
+                "examples": [f"not in {name}: {cols}"],
+                "choices": [
+                    {"id": "keep", "label": "Keep the data set as it is"},
+                    {"id": "empty", "label": f"Import it; {cols} will be empty for these rows"},
+                ],
+                "recommended": None,
+                "why": f"importing it replaces the rows of {target}, and the values of {cols} would be gone from "
+                "its current version (earlier versions keep them)",
+            }
+        )
+
     def _empty_columns(self, target: str, names: list[str]) -> set[str]:
         """The columns of a table that have no value in any row."""
         if not names:
@@ -1636,7 +1685,9 @@ class Catalog:
         notes, needs, approx = [], [], []
         for f in differ:
             old = schema.field(f.name).type
-            empty = rows.column(f.name).null_count == rows.num_rows
+            # a column that is empty now but held values once keeps its type: only one that never had a value
+            # takes the type of the first values (a later file cannot change it by accident)
+            empty = rows.column(f.name).null_count == rows.num_rows and not _ever_valued(table, f.name)
             new = f.type if empty else _exact_type(old, f.type, rows.column(f.name), data.column(f.name))
             if new is None and pa.types.is_decimal(old) and pa.types.is_floating(f.type):
                 approx.append((f.name, old))  # never rounded into the decimal column: the file waits
@@ -2980,6 +3031,11 @@ def _columns_question(name, target, gone, new, tschema, fschema, tcols, fcols, c
     }
 
 
+def _column_words(cols: list[str]) -> str:
+    """`the column amount_usd`, `the columns a, b`."""
+    return f"the column {cols[0]}" if len(cols) == 1 else f"the columns {', '.join(cols)}"
+
+
 def _missing_key_question(name, target, key_gone, gone) -> dict:
     return {
         "kind": "columns",
@@ -3221,6 +3277,22 @@ def _exact_type(old: pa.DataType, new: pa.DataType, have, coming) -> pa.DataType
     if pa.types.is_decimal(old) and scale == old.scale and precision <= old.precision:
         return old
     return pa.decimal128(precision, scale)
+
+
+def _ever_valued(table, col: str) -> bool:
+    """Whether a column of a table held a value in any version: a data file of any snapshot counts more values than
+    nulls for it (Iceberg keeps both counts per file)."""
+    fid = table.schema().find_field(col).field_id
+    files = table.inspect.all_data_files()
+    if files.num_rows == 0:
+        return False
+    for values, nulls in zip(
+        files.column("value_counts").to_pylist(), files.column("null_value_counts").to_pylist(), strict=True
+    ):
+        v, n = dict(values or []), dict(nulls or [])
+        if v.get(fid, 0) > n.get(fid, 0):
+            return True
+    return False
 
 
 def _plain_timestamp(t: pa.DataType) -> bool:

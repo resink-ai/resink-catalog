@@ -61,10 +61,12 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
     const failed = results.filter((r) => r.outcome === "error");
     const waiting = results.filter((r) => r.outcome === "waiting");
     const skipped = results.filter((r) => r.outcome === "skipped");
+    const kept = results.filter((r) => r.outcome === "kept");
     const changed = results.flatMap((r) => (r.notes ?? []).map((n) => `${r.table}: ${n}`));
     const books = bookLines(results);
     setNotice(
-      `${results.length - failed.length - waiting.length - skipped.length} imported, ${failed.length} failed` +
+      `${results.length - failed.length - waiting.length - skipped.length - kept.length} imported, ${failed.length} failed` +
+        (kept.length ? `, ${kept.length} kept as ${kept.length === 1 ? "it was" : "they were"}` : "") +
         (waiting.length ? `, ${waiting.length} waiting for your answer (below)` : "") +
         (skipped.length ? `, ${skipped.length} left aside` : "") +
         "." +

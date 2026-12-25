@@ -4,6 +4,13 @@
 
 ### Changed for API users
 
+- **A replacement that loses a column waits.** A file that replaces its data set (not a month of an export) and no
+  longer has a column the data set holds values in waits with the question `lost_columns`: "orders.csv no longer
+  has the column amount_usd, which shop.orders has." The choices are `keep` (the data set stays as it is; the new
+  import outcome `kept`) and `empty` (imported, the column empty for its rows). The data set stays as it is until the
+  answer, and the answer holds for that content of the file only. CSV, Parquet, Excel sheets and SQLite tables alike.
+- **A column that held values keeps its type**, also when it is empty now: only a column that never had a value
+  takes the type of the first values that come.
 - **Amounts are exact decimals.** A number column with a fraction of at most 4 digits (`12.50`, `$1,234.50`) is now
   stored as `decimal(P,S)` instead of a double. Tables made by an earlier version keep their doubles.
 - **Query results name the column types.** `POST /api/v1/query`, the MCP tool `query_sql`, table samples
