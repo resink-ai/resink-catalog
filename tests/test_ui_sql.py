@@ -22,10 +22,15 @@ def api(home):
     return TestClient(create_app("t0k", home), base_url="http://127.0.0.1:8765", headers=H)
 
 
-def test_a_running_query_can_be_cancelled(api):
-    """What a person waits for is the time from Cancel to the answer: that is measured. Waiting for the query to be
-    registered (the app's first query also opens the catalog) is not part of it, and is allowed more time on a slow
-    machine."""
+def cancel_once_running(api) -> None:
+    """Start a long query, wait until it is registered, press Cancel once: what a person waits for is the time from
+    Cancel to the answer, and that is measured. Waiting for the registration (the app's first query also opens the
+    catalog) is not part of it, and is allowed more time on a slow machine. The test looks at the registry itself and
+    presses Cancel only then: a Cancel that arrives before the registration refuses the query (see
+    test_cancelling_before_the_query_starts_refuses_it), so pressing it again and again until it says "cancelled"
+    would end the query early and then wait for a registration that never comes."""
+    from resink_catalog import query
+
     out = {}
 
     def run():
@@ -37,11 +42,14 @@ def test_a_running_query_can_be_cancelled(api):
     t.start()
     while time.monotonic() - t0 < 30:  # the query is running once it is registered
         time.sleep(0.05)
-        pressed = time.monotonic()
-        if api.post("/api/v1/query/q1/cancel").json()["cancelled"]:
-            break
+        with query._registry:
+            if "q1" in query._running:
+                break
+        assert t.is_alive(), f"the query ended before it was registered: {out['r'].status_code} {out['r'].text}"
     else:
         pytest.fail("the query was not registered within 30 seconds")
+    pressed = time.monotonic()
+    assert api.post("/api/v1/query/q1/cancel").json()["cancelled"]
     t.join(10)
     assert not t.is_alive(), "the query did not stop"
     assert out["r"].status_code == 400 and "cancelled" in out["r"].json()["detail"]
@@ -49,6 +57,27 @@ def test_a_running_query_can_be_cancelled(api):
     assert waited < 3, f"Cancel took {waited:.2f} s to answer (registered after {pressed - t0:.2f} s)"
     # the server is fine afterwards
     assert api.post("/api/v1/query", json={"sql": "select 1 as x"}).json()["rows"] == [[1]]
+
+
+def test_a_running_query_can_be_cancelled(api):
+    cancel_once_running(api)
+
+
+def test_a_query_slow_to_start_can_be_cancelled_once_running(api, monkeypatch):
+    """On a busy machine the query reaches its registration later than the first look (CI, once: "not registered
+    within 30 seconds"). Here it is 0.3 s late every time."""
+    import duckdb
+
+    from resink_catalog import query
+
+    real = duckdb.connect
+
+    def slow_connect(*args, **kwargs):
+        time.sleep(0.3)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(query.duckdb, "connect", slow_connect)
+    cancel_once_running(api)
 
 
 def test_a_cancel_just_before_the_statement_starts_is_not_lost():
