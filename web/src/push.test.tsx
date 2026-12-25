@@ -52,7 +52,7 @@ test("signed in: Push starts the job, shows progress and then the pushed state",
     "GET /api/v1/tables/shop.orders/push": () => ({ ...idle, targets, job }),
     "POST /api/v1/tables/shop.orders/push": () => {
       job = done;
-      targets = [{ workspace_id: "ws_main", target: "shop.orders", last_pushed_snapshot_id: "5", pushed_at: "2026-12-02T10:00:00+00:00", behind: 0, up_to_date: true }];
+      targets = [{ workspace_id: "ws_main", target: "shop.orders", last_pushed_snapshot_id: "5", pushed_at: "2026-12-02T10:00:00+00:00", earlier: false, up_to_date: true }];
       return done;
     },
   });
@@ -65,13 +65,13 @@ test("signed in: Push starts the job, shows progress and then the pushed state",
   expect(f.mock.calls.some((c) => c[1]?.method === "POST" && String(c[0]).endsWith("/tables/shop.orders/push"))).toBe(true);
 });
 
-test("a data set that is behind says by how much", async () => {
+test("a data set whose cloud copy is an earlier version says so", async () => {
   routes({
     "GET /api/v1/cloud": signedIn,
-    "GET /api/v1/tables/shop.orders/push": { ...idle, targets: [{ workspace_id: "ws_main", target: "shop.orders", last_pushed_snapshot_id: "3", pushed_at: null, behind: 2, up_to_date: false }] },
+    "GET /api/v1/tables/shop.orders/push": { ...idle, targets: [{ workspace_id: "ws_main", target: "shop.orders", last_pushed_snapshot_id: "3", pushed_at: null, earlier: true, up_to_date: false }] },
   });
   render(<PushPanel name="shop.orders" blockers={[]} />);
-  expect(await screen.findByText("2 versions behind")).toBeInTheDocument();
+  expect(await screen.findByText("Earlier version")).toBeInTheDocument();
 });
 
 test("over the included storage: the price is shown and nothing is sent until the user answers", async () => {

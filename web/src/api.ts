@@ -102,7 +102,7 @@ export type PushJob = {
 export type PushState = {
   table: string;
   current_snapshot_id: string | null;
-  targets: { workspace_id: string; target: string; last_pushed_snapshot_id: string | null; pushed_at: string | null; behind: number | null; up_to_date: boolean }[];
+  targets: { workspace_id: string; target: string; last_pushed_snapshot_id: string | null; pushed_at: string | null; earlier: boolean; up_to_date: boolean }[];
   job: PushJob | null;
 };
 export type Problem = { kind: string; title: string; count: number; link: string; items: { id: number; path: string; member: string; table: string; why: string | null }[] };

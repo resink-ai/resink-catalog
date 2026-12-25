@@ -24,7 +24,7 @@ def test_a_name_collision_is_refused_before_the_table_is_scanned_or_hashed(cloud
     def must_not_run(*a, **kw):
         raise AssertionError("the local table was scanned")
 
-    for name in ("new_snapshots", "unsupported_features", "snapshot_delta", "Hasher"):
+    for name in ("check_follows", "unsupported_features", "version_delta", "live_files", "Hasher"):
         monkeypatch.setattr(push_mod, name, must_not_run)
     with pytest.raises(CloudError) as e:
         make_pusher(catalog, device, cloud).push(T)
@@ -74,7 +74,7 @@ def test_session_not_open_on_abort_counts_as_ended_and_the_push_goes_on(cloud, d
         clock=t.clock,
     ).push(T)
     assert ("DELETE", "/push/v0/pushes/push_1", 409) in cloud.log
-    assert rep.sessions == ["push_2"] and rep.snapshots == 2
+    assert rep.sessions == ["push_2"] and rep.snapshots == 1 and rep.rows == 310  # one version: the current one
 
 
 def test_the_cloud_table_name_follows_the_receiver():

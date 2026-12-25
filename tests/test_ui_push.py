@@ -77,7 +77,7 @@ def test_a_refused_sign_in_shows_why(web, cloud):
     assert "access_denied" in " ".join(s["login"]["error"]) and s["signed_in"] is False
 
 
-def test_push_shows_progress_then_the_pushed_state_and_then_behind(web, cloud):
+def test_push_shows_progress_then_the_pushed_state_and_then_an_earlier_version(web, cloud):
     sign_in(web, cloud)
     assert web.post("/api/v1/tables/shop.orders/push").json()["state"] in ("running", "done")
     j = job(web)
@@ -86,11 +86,12 @@ def test_push_shows_progress_then_the_pushed_state_and_then_behind(web, cloud):
     assert p["snapshots"] == 1 and p["files_uploaded"] >= 1 and p["bytes_uploaded"] > 0 and p["cloud_name"]
     st = web.get("/api/v1/tables/shop.orders/push").json()
     (t,) = st["targets"]
-    assert t["up_to_date"] is True and t["behind"] == 0 and t["last_pushed_snapshot_id"] == st["current_snapshot_id"]
+    assert t["up_to_date"] is True and t["earlier"] is False
+    assert t["last_pushed_snapshot_id"] == st["current_snapshot_id"]
     assert isinstance(st["current_snapshot_id"], str)
     web.cat.write_table("shop.orders", rows(5, start=100), mode="append")  # new local snapshot
     t = web.get("/api/v1/tables/shop.orders/push").json()["targets"][0]
-    assert t["up_to_date"] is False and t["behind"] == 1
+    assert t["up_to_date"] is False and t["earlier"] is True  # the cloud has an earlier version
     web.post("/api/v1/tables/shop.orders/push")
     wait(lambda: web.get("/api/v1/tables/shop.orders/push").json()["targets"][0]["up_to_date"], "catching up")
 

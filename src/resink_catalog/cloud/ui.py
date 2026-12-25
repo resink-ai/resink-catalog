@@ -17,7 +17,7 @@ from ..catalog import Catalog
 from ..store import split_name
 from .http import CloudError
 from .invitation import invited_address, remove_invitation, require_invitation, save_invitation
-from .push import Pusher, new_snapshots, push_state
+from .push import Pusher, earlier_versions, push_state
 from .signin import Device, cloud_urls, login, logout
 
 CLOUD_TRANSPORT = None  # tests put a fake cloud (an httpx transport) here; None is the network
@@ -200,17 +200,15 @@ class CloudUi:
         out = []
         for r in rows:
             last = r["last_pushed_snapshot_id"]
-            try:
-                behind = len(new_snapshots(t, last)) if last is not None else None
-            except CloudError:
-                behind = None  # history expired or diverged: a push would explain it
+            # the cloud has an earlier version of this one: a send would replace it with the current one
+            earlier = current is not None and last != current.snapshot_id and last in earlier_versions(current, t)
             out.append(
                 {
                     "workspace_id": r["workspace_id"],
                     "target": r["target"],
                     "last_pushed_snapshot_id": last,
                     "pushed_at": r["pushed_at"],
-                    "behind": behind,
+                    "earlier": earlier,
                     "up_to_date": current is not None and last == current.snapshot_id,
                 }
             )

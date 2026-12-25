@@ -235,7 +235,7 @@ def follow(catalog, device, cloud, text: str, new_name: str) -> None:
     assert not [b for b in catalog.push_blockers(local) if new_name in b]
 
 
-def test_a_first_push_after_a_replaced_column_starts_at_the_change(cloud, device, catalog, tmp_path):
+def test_a_first_send_after_a_replaced_column_is_the_current_version_only(cloud, device, catalog, tmp_path):
     d = tmp_path / "pay"
     pq_file(d, "pay_2026-08.parquet", [1, 2], [10, 25], pa.int64())
     pq_file(d, "pay_2026-09.parquet", [3, 4], [11, 26], pa.int64())
@@ -249,7 +249,7 @@ def test_a_first_push_after_a_replaced_column_starts_at_the_change(cloud, device
     history = list(local.snapshots())
     assert catalog.push_blockers(table) == []  # never pushed: the push starts after the change
     rep = make_pusher(catalog, device, cloud).push(table)
-    assert rep.history_from is not None and rep.snapshots < len(history)
+    assert rep.snapshots == 1 and len(history) > 1 and rep.version_id == history[-1].snapshot_id
     view = cloud.table_view("ws_main", *table.split("."))
     live = {t.file.file_path for t in local.scan().plan_files()}
     assert len(view["live"]) == len(live)  # the cloud has every row of the table

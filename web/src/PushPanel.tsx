@@ -101,7 +101,7 @@ export function PushPanel({ name, blockers }: { name: string; blockers: string[]
       <h3>Push</h3>
       {target ? (
         <p>
-          {target.up_to_date ? <Badge tone="ok">Up to date</Badge> : <Badge tone="warn">{target.behind === null ? "Behind" : `${target.behind} version${target.behind === 1 ? "" : "s"} behind`}</Badge>}{" "}
+          {target.up_to_date ? <Badge tone="ok">Up to date</Badge> : <Badge tone="warn">{target.earlier ? "Earlier version" : "Different version"}</Badge>}{" "}
           Last pushed to <code>{target.target}</code> in workspace{" "}
           <code>{target.workspace_id}</code>
           {target.pushed_at ? `, ${new Date(target.pushed_at).toLocaleString()}` : ""}.
