@@ -547,9 +547,10 @@ components:
         pause_reason: {type: string, enum: [billing, admin], description: 'Set on workspace_paused.'}
         reason:
           type: string
-          enum: [role, device_revoked, workspace, disk_space, maintenance]
+          enum: [role, device_revoked, workspace, blocked, disk_space, maintenance]
           description: >-
-            Set on forbidden: role, device_revoked, workspace. Set on unavailable: disk_space (not enough disk space
+            Set on forbidden: role, device_revoked, workspace, or blocked (the operator has ended the person's access
+            to the preview; the organisation and its data are kept). Set on unavailable: disk_space (not enough disk space
             on our side; createPush only; Retry-After 3600) or maintenance (the nightly backup; every write; Retry-After
             60; safe to retry).
         limit_bytes: {type: integer, format: int64, description: 'Set on daily_limit and push_too_large.'}

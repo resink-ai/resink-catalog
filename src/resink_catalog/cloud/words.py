@@ -20,6 +20,10 @@ DISK_SPACE = (
     "Not sent: the cloud is short of disk space right now, so a new upload cannot start. Nothing changed in the "
     "cloud, and the data set is safe here. Send again in an hour."
 )
+BLOCKED = (
+    "Your access to the preview has been ended. Your organisation and its data are kept. To ask about it, write to "
+    "contact@resink.ai."
+)
 FREE_SPACE = "To free space, write to contact@resink.ai."
 TOO_LATE = "Too late to cancel: the cloud had already saved this version."
 SAME = "Already in the cloud: nothing to send."
@@ -190,6 +194,8 @@ def refused(e: CloudError, *, where: str = "app", workspace: str = "", cloud: st
             )
         if p.get("reason") == "device_revoked":
             return f"Not sent: the cloud refused this computer. {sign_in_again(where)}."
+        if p.get("reason") == "blocked":
+            return f"Not sent. {BLOCKED}"
         return neutral
     if code in ("unauthenticated", "invalid_grant") or "not signed in" in str(e):
         return f"Not sent: your sign-in has expired. {sign_in_again(where)}, then send again."

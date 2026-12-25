@@ -260,3 +260,20 @@ def test_the_storage_refusal_at_send_shows_the_services_sentence_and_offers_no_a
         pusher.send(rev.items[0].plan)
     assert refused(e.value) == "Not sent. Your workspace is full (5 GB). To free space, write to contact@resink.ai."
     assert cloud.patch_bytes == 0 and not cloud.tables
+
+
+def test_access_ended_by_the_operator_says_so_and_where_to_ask(cloud, device, catalog):
+    catalog.write_table(T, rows(30))
+    cloud.faults.append(("POST", r"/pushes$", problem(403, "forbidden", "Forbidden", "", reason="blocked")))
+    pusher = make_pusher(catalog, device, cloud)
+    rev = review(pusher, [T])
+    from resink_catalog.cloud.http import CloudError
+    from resink_catalog.cloud.words import refused
+
+    with pytest.raises(CloudError) as e:
+        pusher.send(rev.items[0].plan)
+    assert refused(e.value) == (
+        "Not sent. Your access to the preview has been ended. Your organisation and its data are kept. To ask about "
+        "it, write to contact@resink.ai."
+    )
+    assert cloud.patch_bytes == 0 and not cloud.tables
