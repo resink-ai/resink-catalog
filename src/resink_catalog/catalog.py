@@ -439,14 +439,15 @@ class Catalog:
         local = ".".join(split_name(name))
         for ws, cloud, since in self._left_behind(local):
             blockers.append(
-                f"kept on this computer only since {since}: its cloud copy {cloud} (workspace {ws}) is no longer "
-                f"updated; {push_under_new_name(local)}"
+                f"kept on this computer only since {since}: its copy in the cloud, {cloud} (workspace {ws}), is no "
+                f"longer updated; {push_under_new_name(local)}"
             )
         blockers += self._pushed_conflicts(t, local)
         return blockers
 
     def _pushed_conflicts(self, t, name: str) -> list[str]:
-        """A change since a push that the cloud refuses (a first push starts after such a change instead)."""
+        """A change since the version the cloud has that the cloud refuses (a first send is the current version only,
+        so it is never refused for this)."""
         from .schema_rules import last_refused
 
         history, snap = [], t.current_snapshot()
@@ -459,7 +460,7 @@ class Catalog:
         for _, cloud, last in self._cloud_copies(name):
             if last in ids and (refused := last_refused(t, history[ids.index(last) :])):
                 out.append(
-                    f"since the last push to {cloud}, {refused[1]}, which the cloud refuses; "
+                    f"since it was last sent to the cloud as {cloud}, {refused[1]}, which the cloud refuses; "
                     + push_under_new_name(name)
                 )
         return sorted(set(out))
@@ -1285,7 +1286,7 @@ class Catalog:
                 pushed = self._pushed(target)
                 text_columns = {
                     c: (
-                        f"{target} (which has no value in it yet, but was pushed to the cloud, and the cloud would "
+                        f"{target} (which has no value in it yet, but was sent to the cloud, and the cloud would "
                         "refuse a type change)"
                         if c in empty
                         else target
@@ -1876,7 +1877,7 @@ class Catalog:
                     data = data.set_column(i, pa.field(f.name, pa.string()), data.column(i).cast(pa.string()))
                     notes.append(
                         f"column {f.name}: kept as text, as it is in the table {target}, which has no value in it yet "
-                        f"but was pushed to the cloud, and the cloud would refuse a type change; its values are "
+                        f"but was sent to the cloud, and the cloud would refuse a type change; its values are "
                         f"{type_name(f.type)} values"
                     )
                     continue
@@ -3579,20 +3580,20 @@ def _type_question(name: str, target: str, needs: list) -> dict:
     return {
         "kind": "type_change",
         "column": needs[0][0],
-        "text": f"{name} needs {what}, to keep every value exactly. {target} was pushed to the cloud, which refuses "
+        "text": f"{name} needs {what}, to keep every value exactly. {target} was sent to the cloud, which refuses "
         "that change (only more digits in all, with the same digits after the point, are accepted). Which is it?",
         "examples": [f"{c}: {_type_text(o)} in {target}, {_type_text(n)} needed" for c, o, n in needs][:3],
         "choices": [
             {"id": "own_table", "label": f"a table of its own: do not add {name} to {target}"},
             {
                 "id": "local_only",
-                "label": f"keep {target} on this computer only from now on: its cloud copy stays as it was at the "
-                "last push and is no longer updated, and push refuses it. To push the table again later, push it "
-                f"under a new name (resink-catalog push {target} --to NAMESPACE.NAME): a new cloud copy",
+                "label": f"keep {target} on this computer only from now on: its copy in the cloud stays as it was "
+                "when last sent and is no longer updated, and sending it again is refused. To send it later, send it "
+                "under a new name: a new copy in the cloud",
             },
         ],
         "recommended": None,
-        "why": "values are never rounded, and a change the cloud refuses would only fail at the next push",
+        "why": "values are never rounded, and a change the cloud refuses would only fail the next time it is sent",
     }
 
 

@@ -4,8 +4,8 @@ Sign-in is the CLI's: authorization code with PKCE and a loopback redirect. The 
 address to the page (which opens it in a new tab), listens on 127.0.0.1 for the redirect, exchanges the code and keeps
 the tokens where the CLI keeps them (the OS credential store and device.json). Tokens never reach the page.
 
-A push runs in a background thread; the page polls its state. When the cloud says a push goes over the organization's
-included storage, the job stops at `needs_confirmation` with the price, as the CLI asks, until the page answers."""
+A send runs in a background thread; the page polls its state. The preview is free with fixed limits: nothing is
+ever asked about a price."""
 
 from __future__ import annotations
 
@@ -19,42 +19,30 @@ from .http import CloudError
 from .invitation import invited_address, remove_invitation, require_invitation, save_invitation
 from .push import Pusher, earlier_versions, push_state
 from .signin import Device, cloud_urls, login, logout
+from .words import refused
 
 CLOUD_TRANSPORT = None  # tests put a fake cloud (an httpx transport) here; None is the network
 STORE = None  # tests put a file-based token store here; None is the OS credential store
-CONFIRM_SECONDS = 600  # a push waiting for the price answer gives up after this long
-
-
-def _words(line: str) -> str:
-    """The CLI's lines, said for a page: no `error:` prefix, no `--yes`."""
-    line = line.removeprefix("error: ")
-    return line.replace(
-        "; rerun with --yes to accept", ". Nothing was sent; push again and continue to accept the price"
-    )
 
 
 def _problem_lines(e: CloudError) -> list[str]:
-    return [_words(line) for line in e.lines()]
+    return [line.removeprefix("error: ") for line in e.lines()]
 
 
 @dataclass
 class PushJob:
     table: str
-    state: str = "running"  # running | needs_confirmation | done | error
+    state: str = "running"  # running | done | error
     started: float = field(default_factory=time.time)
-    admission: dict | None = None
     error: list[str] | None = None
     report: object | None = None
     lines: list[str] = field(default_factory=list)
-    answer: bool | None = None
-    event: threading.Event = field(default_factory=threading.Event)
 
     def view(self) -> dict:
         r = self.report
         return {
             "table": self.table,
             "state": self.state,
-            "admission": self.admission if self.state == "needs_confirmation" else None,
             "error": self.error,
             "lines": self.lines[-20:],
             "progress": None
@@ -227,21 +215,13 @@ class CloudUi:
         name = f"{ns}.{tbl}"
         with self._lock:
             old = self.jobs.get(name)
-            if old and old.state in ("running", "needs_confirmation"):
+            if old and old.state == "running":
                 raise CloudError(f"a push of {name} is already running")
             device = Device.load(
                 store=STORE, transport=CLOUD_TRANSPORT
             )  # not signed in: refused before a thread starts
             job = PushJob(name)
             self.jobs[name] = job
-
-        def confirm(admission: dict) -> bool:
-            job.admission = admission
-            job.state = "needs_confirmation"
-            job.event.wait(CONFIRM_SECONDS)
-            ok = bool(job.answer)
-            job.state = "running"
-            return ok
 
         def run() -> None:
             pusher = None
@@ -250,14 +230,13 @@ class CloudUi:
                     cat,
                     device,
                     transport=CLOUD_TRANSPORT,
-                    confirm=confirm,
                     out=job.lines.append,
                     on_report=lambda r: setattr(job, "report", r),
                 )
                 job.report = pusher.push(name, workspace=workspace, target=target)
                 job.state = "done"
             except CloudError as e:
-                job.error = _problem_lines(e)
+                job.error = [refused(e, where="app", workspace=workspace or "", cloud=name, local=name)]
                 job.state = "error"
             except Exception as e:
                 job.error = [f"{type(e).__name__}: {e}"]
@@ -267,14 +246,4 @@ class CloudUi:
                     pusher.close()
 
         threading.Thread(target=run, daemon=True, name=f"ui-push-{name}").start()
-        return job.view()
-
-    def answer(self, table: str, accept: bool) -> dict:
-        require_invitation()
-        ns, tbl = split_name(table)
-        job = self.jobs.get(f"{ns}.{tbl}")
-        if job is None or job.state != "needs_confirmation":
-            raise CloudError("this push is not waiting for an answer")
-        job.answer = accept
-        job.event.set()
         return job.view()

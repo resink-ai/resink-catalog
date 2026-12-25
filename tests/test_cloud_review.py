@@ -1,0 +1,215 @@
+"""The review before sending, in the command line: what, where, how big, the use of the limits; nothing is sent
+before Send, and what the review knows will be refused turns Send off."""
+
+import re
+
+import pytest
+from fake_cloud import problem
+from push_helpers import Sleeps, make_pusher, rows
+
+from resink_catalog.cli import main
+from resink_catalog.cloud.review import review
+from resink_catalog.cloud.words import limits_line, size, size_like
+
+T = "shop.orders"
+
+
+@pytest.fixture
+def cli(cloud, device, catalog, monkeypatch, invited, home):
+    monkeypatch.setattr("resink_catalog.cli.CLOUD_TRANSPORT", cloud.transport())
+    monkeypatch.setattr("resink_catalog.cloud.signin._open_store", lambda: device.store)
+
+    def run(*argv):
+        catalog.close()
+        return main(["push", *argv, "--home", str(home)])
+
+    return run
+
+
+def nothing_sent(cloud):
+    return cloud.calls("POST", r"/pushes$") == [] and cloud.patch_bytes == 0
+
+
+def test_sizes_are_decimal_and_compare_like_with_like():
+    assert [size(n) for n in (1, 800, 12_000_000, 1_200_000_000, 5 * 10**9)] == [
+        "1 byte",
+        "800 bytes",
+        "12 MB",
+        "1.2 GB",
+        "5 GB",
+    ]
+    assert size_like(900_000_000, 10**9) == "0.9 GB" and size(None) == "not known"
+    assert limits_line(12 * 10**6, None) == "Uses 12 MB. Storage: not known. Sending per day: not known."
+    full = {
+        "storage": {"limit_bytes": 5 * 10**9, "used_bytes": 1_200_000_000},
+        "daily_push": {"limit_bytes": 10**9, "received_today_bytes": 0},
+    }
+    assert limits_line(12 * 10**6, full) == "Uses 12 MB. 5 GB storage, 1.2 GB used. 1 GB a day, nothing used today."
+
+
+def test_the_review_says_what_where_how_big_and_the_limits_and_sends_nothing(cloud, device, catalog):
+    catalog.write_table(T, rows(300))
+    cloud.storage_used_before = 1_200_000_000
+    rev = review(make_pusher(catalog, device, cloud), [T], where="cli")
+    (item,) = rev.items
+    assert item.state == "send" and item.rows == 300 and item.size_bytes > 0 and item.cloud_name == "shop__orders"
+    lines = rev.lines()
+    assert lines[0] == "Check what will be sent. Nothing is sent before you press Send."
+    assert re.match(
+        r"shop\.orders · version of \d+ \w{3} \d{4}, \d\d:\d\d · 300 rows · [\d.]+ KB · in the cloud as shop__orders$",
+        lines[2],
+    )
+    assert "A copy goes to the cloud. Later changes are not sent unless you send again." in lines
+    assert "To: organisation North Tea, workspace Main." in lines
+    assert f"Uses {size(item.size_bytes)}. 5 GB storage, 1.2 GB used. 1 GB a day, nothing used today." in lines
+    assert lines[-1] == "Free during the preview."
+    assert rev.can_send and nothing_sent(cloud)
+
+
+def test_an_older_service_without_figures_says_not_known_never_0(cloud, device, catalog):
+    catalog.write_table(T, rows(30))
+    cloud.limits_path = False
+    rev = review(make_pusher(catalog, device, cloud), [T], where="cli")
+    text = "\n".join(rev.lines())
+    assert "To: organisation not known, workspace Main." in text
+    assert "Storage: not known. Sending per day: not known." in text
+    assert not re.search(r"\b0 (bytes|KB|MB|GB)", text) and rev.can_send
+
+
+def test_a_figure_the_service_does_not_measure_is_not_known(cloud, device, catalog, monkeypatch):
+    catalog.write_table(T, rows(30))
+    real = cloud.limits
+
+    def unmeasured(req):
+        r = real(req)
+        import json
+
+        body = json.loads(r.content)
+        body["storage"]["used_bytes"] = body["storage"]["free_bytes"] = None
+        return type(r)(200, json=body)
+
+    monkeypatch.setattr(cloud, "limits", unmeasured)
+    rev = review(make_pusher(catalog, device, cloud), [T], where="cli")
+    assert "5 GB storage, use not known." in rev.limits_line() and rev.can_send
+
+
+def test_the_same_version_says_so_and_there_is_nothing_to_send(cloud, device, catalog, cli, capsys):
+    catalog.write_table(T, rows(30))
+    make_pusher(catalog, device, cloud).push(T)
+    sessions = len(cloud.sessions)
+    assert cli(T) == 0
+    assert "· Already in the cloud: nothing to send." in capsys.readouterr().out
+    assert len(cloud.sessions) == sessions
+
+
+@pytest.mark.parametrize(
+    "setup, said",
+    [
+        (
+            dict(storage_limit=5 * 10**9, storage_used_before=5 * 10**9 - 100),
+            r"Not sent: this would go over the storage limit \(5 GB, 5 GB used; this adds [\d.]+ KB\)\. "
+            r"Delete data in the cloud to make room\.",
+        ),
+        (
+            dict(daily_limit=10**9, received_today=10**9 - 100),
+            r"Not sent: this would go over today's sending limit \(1 GB, 1 GB sent today\)\. "
+            r"Try again after 2\d Dec 2026, \d\d:\d\d\.",
+        ),
+        (
+            dict(daily_limit=1000),
+            r"Not sent: this data set is larger than the daily limit of 1 KB, so it cannot be sent in the preview\.",
+        ),
+    ],
+)
+def test_what_the_review_knows_will_be_refused_is_said_there_and_send_is_off(cloud, catalog, cli, capsys, setup, said):
+    catalog.write_table(T, rows(300))
+    for k, v in setup.items():
+        setattr(cloud, k, v)
+    assert cli(T, "--yes") == 1  # even with --yes: nothing is tried
+    out = capsys.readouterr().out
+    assert re.search(said, out), out
+    assert "Free during the preview." in out and nothing_sent(cloud)
+
+
+def test_main_x_and_default_x_in_one_review_the_second_is_refused_there(cloud, device, catalog):
+    catalog.write_table("main.x", rows(20))
+    catalog.write_table("default.x", rows(20, 20))
+    rev = review(make_pusher(catalog, device, cloud), ["main.x", "default.x"], where="app")
+    a, b = rev.items
+    assert a.state == "send" and b.state == "refused"
+    assert b.reason == (
+        "Not sent: main.x already has the name x in the cloud. It was not overwritten. Send this one under another name."
+    )
+    assert rev.can_send and nothing_sent(cloud)
+
+
+def test_without_a_terminal_and_without_yes_nothing_is_sent_and_it_ends_with_an_error(cloud, catalog, cli, capsys):
+    catalog.write_table(T, rows(30))
+    assert cli(T) == 1
+    assert "Not sent: run again with --yes to send without asking." in capsys.readouterr().err
+    assert nothing_sent(cloud)
+
+
+def test_sent_with_a_receipt(cloud, catalog, cli, capsys):
+    catalog.write_table(T, rows(30))
+    assert cli(T, "--yes") == 0
+    out = capsys.readouterr().out
+    assert "Sent shop.orders to workspace Main, organisation North Tea." in out
+    assert "  Name in the cloud: shop__orders" in out
+    assert re.search(r"  Version here: .+\. Version in the cloud: 25 Dec 2026, \d\d:\d\d\.", out)
+    assert re.search(r"  Rows: 30\. Size: [\d.]+ KB\.", out)
+    assert "  Query: SELECT * FROM shop__orders LIMIT 100" in out
+    assert "  Query page: https://cloud.test/query" in out
+    assert out.rstrip().endswith("Sent.")
+
+
+def test_partly_sent_names_which_and_ends_with_an_error(cloud, catalog, cli, capsys):
+    catalog.write_table("shop.orders", rows(30))
+    catalog.write_table("shop.items", rows(30))
+    cloud.faults.append(("POST", r"/pushes$", problem(403, "forbidden", "Forbidden", "role", reason="role")))
+    assert cli("shop.orders", "shop.items", "--yes") == 1
+    out = capsys.readouterr().out
+    assert (
+        "Not sent: your role in this organisation may not send data. Ask an owner of the organisation for that right."
+        in out
+    )
+    assert out.rstrip().endswith("Partly sent: 1 of 2 data sets. Sent: shop.items. Not sent: shop.orders.")
+    assert "Sent shop.items to workspace Main" in out
+
+
+def test_a_daily_limit_at_send_ends_at_once_and_is_never_retried(cloud, device, catalog):
+    catalog.write_table(T, rows(30))
+    cloud.daily_limit, cloud.received_today = 10**9, 0
+    refuse = problem(
+        429,
+        "daily_limit",
+        "Daily limit",
+        "reached",
+        limit_bytes=10**9,
+        received_today_bytes=10**9 - 10,
+        retry_after=3600,
+    )
+    cloud.faults.append(("POST", r"/pushes$", refuse))
+    sleeps = Sleeps()
+    pusher = make_pusher(catalog, device, cloud, sleeps=sleeps)
+    rev = review(pusher, [T])
+    from resink_catalog.cloud.http import CloudError
+    from resink_catalog.cloud.words import refused
+
+    with pytest.raises(CloudError) as e:
+        pusher.send(rev.items[0].plan)
+    assert len(cloud.calls("POST", r"/pushes$")) == 1 and sleeps == []
+    assert refused(e.value).startswith(
+        "Not sent: this would go over today's sending limit (1 GB, 1 GB sent today). Try again after "
+    )
+    assert cloud.patch_bytes == 0
+
+
+def test_no_price_payment_or_engine_words_in_the_command_line(cli, capsys):
+    with pytest.raises(SystemExit):
+        main(["push", "--help"])
+    with pytest.raises(SystemExit):
+        main(["--help"])
+    text = capsys.readouterr().out
+    text = re.sub(r"resink-catalog push|\bpush\b(?= \{|,| *\n)|\{[^}]*\}", "", text)  # the command's own name
+    assert not re.search(r"price|cost|pay|credit|billing|snapshot", text, re.I), text

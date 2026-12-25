@@ -89,12 +89,10 @@ def test_without_an_invitation_the_app_says_nothing_of_the_cloud_and_connects_no
     for method, path in [
         ("GET", f"/api/v1/tables/{T}/push"),
         ("POST", f"/api/v1/tables/{T}/push"),
-        ("POST", f"/api/v1/tables/{T}/push/confirm"),
         ("POST", "/api/v1/cloud/login"),
         ("POST", "/api/v1/cloud/logout"),
     ]:
-        body = {"accept": True} if path.endswith("confirm") else None
-        r = web.request(method, path, json=body)
+        r = web.request(method, path)
         assert r.status_code == 404, (path, r.text)
         assert r.json()["detail"] == NO_INVITATION
     for path in ("/api/v1/tables", f"/api/v1/tables/{T}", "/api/v1/sources", "/api/v1/questions", "/api/v1/meta"):

@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { PushPanel } from "./PushPanel";
 import { routes } from "./test-utils";
@@ -9,7 +9,7 @@ const out = { state: "idle" } as const;
 const signedIn = { signed_in: true, device_id: "dev_1", workspaces: [{ id: "ws_main", name: "Main" }], target_workspace_id: "ws_main", login: out };
 const signedOut = { signed_in: false, reason: "not signed in: run `resink-catalog login` first", login: out };
 const idle = { table: "shop.orders", current_snapshot_id: "5", targets: [], job: null };
-const done = { state: "done", admission: null, error: null, lines: [], progress: { planned_snapshots: 1, snapshots: 1, files_uploaded: 2, bytes_uploaded: 2048, workspace_id: "ws_main", cloud_name: "orders", last_pushed_snapshot_id: "5" } };
+const done = { state: "done", error: null, lines: [], progress: { planned_snapshots: 1, snapshots: 1, files_uploaded: 2, bytes_uploaded: 2048, workspace_id: "ws_main", cloud_name: "orders", last_pushed_snapshot_id: "5" } };
 
 test("signed out: the push button waits for a sign-in, and Sign in gives an ordinary link to the address the server gave", async () => {
   const open = vi.fn();
@@ -74,45 +74,11 @@ test("a data set whose cloud copy is an earlier version says so", async () => {
   expect(await screen.findByText("Earlier version")).toBeInTheDocument();
 });
 
-test("over the included storage: the price is shown and nothing is sent until the user answers", async () => {
-  let job: unknown = { state: "needs_confirmation", admission: { over_included_bytes: 5000, estimated_extra_monthly_cost: { amount: "0.02", currency: "USD" } }, error: null, lines: [], progress: null };
-  const f = routes({
-    "GET /api/v1/cloud": signedIn,
-    "GET /api/v1/tables/shop.orders/push": () => ({ ...idle, job }),
-    "POST /api/v1/tables/shop.orders/push/confirm": (_u: string, init?: RequestInit) => {
-      job = JSON.parse(String(init?.body)).accept ? done : { ...done, state: "error", error: ["error: push declined"], progress: null };
-      return job;
-    },
-  });
-  render(<PushPanel name="shop.orders" blockers={[]} />);
-  const dlg = await screen.findByRole("alertdialog", { name: "Confirm the price" });
-  expect(dlg).toHaveTextContent("5,000 bytes");
-  expect(dlg).toHaveTextContent("0.02 USD per month");
-  expect(dlg).toHaveTextContent("Nothing has been sent yet");
-  expect(screen.getByRole("button", { name: "Push this data set" })).toBeDisabled();
-  await userEvent.click(screen.getByRole("button", { name: "Cancel the push" }));
-  expect(await screen.findByRole("alert")).toHaveTextContent("push declined");
-  const body = JSON.parse(String(f.mock.calls.find((c) => String(c[0]).endsWith("/confirm"))![1]!.body));
-  expect(body).toEqual({ accept: false });
-});
-
-test("accepting the price continues the push", async () => {
-  let job: unknown = { state: "needs_confirmation", admission: { over_included_bytes: 1, estimated_extra_monthly_cost: { amount: "1", currency: "EUR" } }, error: null, lines: [], progress: null };
-  routes({
-    "GET /api/v1/cloud": signedIn,
-    "GET /api/v1/tables/shop.orders/push": () => ({ ...idle, job }),
-    "POST /api/v1/tables/shop.orders/push/confirm": () => (job = done),
-  });
-  render(<PushPanel name="shop.orders" blockers={[]} />);
-  await userEvent.click(await screen.findByRole("button", { name: "Continue and pay" }));
-  await waitFor(() => expect(screen.getByText(/Pushed 1 version/)).toBeInTheDocument());
-});
-
 test("a failed push shows the cloud's reason, and sign out works", async () => {
   let status: unknown = signedIn;
   const f = routes({
     "GET /api/v1/cloud": () => status,
-    "GET /api/v1/tables/shop.orders/push": { ...idle, job: { state: "error", admission: null, lines: [], progress: null, error: ["error: Workspace not allowed (forbidden)", "choose another workspace"] } },
+    "GET /api/v1/tables/shop.orders/push": { ...idle, job: { state: "error", lines: [], progress: null, error: ["error: Workspace not allowed (forbidden)", "choose another workspace"] } },
     "POST /api/v1/cloud/logout": () => ((status = signedOut), { signed_out: true }),
   });
   render(<PushPanel name="shop.orders" blockers={[]} />);

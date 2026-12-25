@@ -139,10 +139,6 @@ class PushBody(BaseModel):
     target: str | None = None  # 'namespace.name' in the cloud workspace (default: the same name)
 
 
-class ConfirmBody(BaseModel):
-    accept: bool
-
-
 class SaveQueryBody(BaseModel):
     name: str
     sql: str
@@ -348,10 +344,6 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
         return snapshot_ids_as_text(
             cloud.start_push(name, body.workspace if body else None, body.target if body else None)
         )
-
-    @app.post("/api/v1/tables/{name}/push/confirm")
-    def push_confirm(name: str, body: ConfirmBody) -> dict:
-        return snapshot_ids_as_text(cloud.answer(name, body.accept))
 
     @app.get("/api/v1/sources")
     def sources(status: str | None = None) -> list[dict]:

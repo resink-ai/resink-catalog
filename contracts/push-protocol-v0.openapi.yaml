@@ -173,6 +173,38 @@ paths:
         '403': {$ref: '#/components/responses/Problem'}
         '404': {$ref: '#/components/responses/Problem'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /push/v0/limits:
+    get:
+      tags: [push]
+      operationId: getLimits
+      summary: Names, storage, today's sending and per-session limits of a workspace, before anything is sent.
+      description: |
+        Agreed 2026-12-25 for the app's review before sending. Answers only for workspaces of the token's org; any
+        other workspace is `404 not_found`. A figure the service does not measure is null (the app shows "not
+        known", never 0). Bytes are counted as sent, 1 GB = 10^9 bytes. A send fits when its size is at most
+        `storage.free_bytes` and `daily_push.free_bytes`; one larger than `daily_push.limit_bytes` never fits.
+        Not measured (null): `storage.used_bytes`, `free_bytes`, `stream_bytes`, `org_used_bytes`; `measured_at` is
+        then the last good measurement, or null. Names and `query_page_url` can be null. `404 not_found` also for an
+        unmanaged workspace. An older service has no such path: its 404 means "not known" too.
+      parameters:
+        - {name: workspace_id, in: query, required: true, schema: {type: string}}
+        - name: push_id
+          in: query
+          required: false
+          schema: {$ref: '#/components/schemas/PushId'}
+          description: >-
+            The caller's own open session: its reserved bytes are taken out of the figures and given as
+            `own_reserved_bytes`. The whole sending is then compared with `free_bytes`.
+      responses:
+        '200':
+          description: The limits.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Limits'}
+        '401': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /push/v0/pushes:
     post:
       tags: [push]
@@ -207,13 +239,18 @@ paths:
         '403': {$ref: '#/components/responses/Problem'}
         '409':
           description: >-
-            `push_in_progress` (another session for this table, or too many open sessions; carries `push_id`),
-            `idempotency_conflict`, `history_diverged`, `schema_conflict` or `table_exists`.
+            `push_in_progress` (another session for this table, or for another data set with the same cloud name,
+            or too many open sessions; carries `push_id` when the session is the caller's), `idempotency_conflict`,
+            `history_diverged`, `schema_conflict`, `table_exists`, or `name_taken` (another local data set already
+            has this cloud name, for example `main.x` and `default.x` both become `x`; carries `first` and
+            `cloud_table`).
           content:
             application/problem+json:
               schema: {$ref: '#/components/schemas/Problem'}
         '413':
-          description: '`storage_ceiling` (org or workspace; see `StorageCeilingProblem`) or `file_too_large`.'
+          description: >-
+            `storage_ceiling` (org or workspace; see `StorageCeilingProblem`), `file_too_large`, or `push_too_large`
+            (larger than the whole daily limit: it can never be accepted).
           content:
             application/problem+json:
               schema:
@@ -421,7 +458,10 @@ components:
         application/problem+json:
           schema: {$ref: '#/components/schemas/Problem'}
     RateLimited:
-      description: '`rate_limited`, or `staging_full` when the org''s staged bytes are at their limit.'
+      description: >-
+        `rate_limited`, or `staging_full` when the org's staged bytes are at their limit: both retried. Or, on
+        createPush, `daily_limit`: the push would fit in an empty day but not in what is left of today (UTC); it is
+        final and never retried, and Retry-After is the time to the reset.
       headers:
         Retry-After: {$ref: '#/components/headers/RetryAfter'}
       content:
@@ -470,6 +510,9 @@ components:
         - workspace_deleted
         - rate_limited
         - unavailable
+        - daily_limit
+        - push_too_large
+        - name_taken
     Problem:
       type: object
       required: [type, title, status, code]
@@ -486,6 +529,14 @@ components:
         estimated_extra_monthly_cost:
           $ref: '#/components/schemas/Money'
         pause_reason: {type: string, enum: [billing, admin], description: 'Set on workspace_paused.'}
+        reason:
+          type: string
+          enum: [role, device_revoked, workspace]
+          description: 'Set on forbidden (agreed 2026-12-25): the role may not push, the device is revoked, or the workspace is not one the device may push to.'
+        limit_bytes: {type: integer, format: int64, description: 'Set on daily_limit and push_too_large.'}
+        first: {type: string, description: 'Set on name_taken: the data set that has the cloud name, for example main.x.'}
+        cloud_table: {type: string, description: 'Set on name_taken: the cloud name both would get, for example x.'}
+        received_today_bytes: {type: integer, format: int64, description: 'Set on daily_limit.'}
         resolution:
           type: array
           items: {$ref: '#/components/schemas/Resolution'}
@@ -586,6 +637,45 @@ components:
       properties:
         namespace: {type: array, items: {type: string}, minItems: 1}
         name: {type: string}
+    NullableBytes: {type: [integer, 'null'], format: int64, minimum: 0}
+    IdText:
+      type: [string, 'null']
+      pattern: '^-?[0-9]+$'
+      description: 'Agreed 2026-12-25: the id beside it as text, so a reader in any language keeps every digit. Read this one.'
+
+    Limits:
+      type: object
+      required: [workspace_id]
+      properties:
+        workspace_id: {type: string}
+        workspace_name: {type: [string, 'null']}
+        organisation_id: {type: [string, 'null']}
+        organisation_name: {type: [string, 'null']}
+        measured_at: {type: [string, 'null'], format: date-time}
+        own_reserved_bytes: {$ref: '#/components/schemas/NullableBytes'}
+        query_page_url: {type: [string, 'null'], format: uri, description: The cloud's query page for this workspace.}
+        storage:
+          type: [object, 'null']
+          properties:
+            limit_bytes: {$ref: '#/components/schemas/NullableBytes'}
+            used_bytes: {$ref: '#/components/schemas/NullableBytes'}
+            free_bytes: {$ref: '#/components/schemas/NullableBytes'}
+            pushed_bytes: {$ref: '#/components/schemas/NullableBytes'}
+            stream_bytes: {$ref: '#/components/schemas/NullableBytes'}
+            org_limit_bytes: {$ref: '#/components/schemas/NullableBytes'}
+            org_used_bytes: {$ref: '#/components/schemas/NullableBytes'}
+        daily_push:
+          type: [object, 'null']
+          properties:
+            limit_bytes: {$ref: '#/components/schemas/NullableBytes'}
+            received_today_bytes: {$ref: '#/components/schemas/NullableBytes'}
+            free_bytes: {$ref: '#/components/schemas/NullableBytes'}
+            resets_at: {type: [string, 'null'], format: date-time}
+        per_session:
+          type: [object, 'null']
+          properties:
+            max_snapshots: {type: [integer, 'null']}
+            max_files: {type: [integer, 'null']}
     TableState:
       type: object
       required: [exists, push_managed]
@@ -598,7 +688,13 @@ components:
           type: [integer, 'null']
           format: int64
         cloud_snapshot_id: {type: [integer, 'null'], format: int64}
+        last_pushed_source_snapshot_id_text: {$ref: '#/components/schemas/IdText'}
+        cloud_snapshot_id_text: {$ref: '#/components/schemas/IdText'}
         last_pushed_at: {type: [string, 'null'], format: date-time}
+        cloud_table: {type: [string, 'null'], description: 'Agreed 2026-12-25: the name to query the table by, as it is (for example `shop__orders`).'}
+        cloud_rows: {type: [integer, 'null'], format: int64, description: Rows of the cloud's version; null when not measured.}
+        cloud_bytes: {type: [integer, 'null'], format: int64, description: Bytes of the cloud's version; null when not measured.}
+        cloud_snapshot_committed_at: {type: [string, 'null'], format: date-time, description: When the cloud saved its version.}
     FileRef:
       type: object
       additionalProperties: false
@@ -718,6 +814,7 @@ components:
         state: {type: string, const: up_to_date}
         table: {$ref: '#/components/schemas/TableRef'}
         last_pushed_source_snapshot_id: {type: [integer, 'null'], format: int64}
+        last_pushed_source_snapshot_id_text: {$ref: '#/components/schemas/IdText'}
     StorageUse:
       type: object
       description: One org's or one workspace's counters in bytes (design section 6, storage accounting).
@@ -808,3 +905,5 @@ components:
             properties:
               source_snapshot_id: {type: integer, format: int64}
               cloud_snapshot_id: {type: integer, format: int64}
+              source_snapshot_id_text: {$ref: '#/components/schemas/IdText'}
+              cloud_snapshot_id_text: {$ref: '#/components/schemas/IdText'}

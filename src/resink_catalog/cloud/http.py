@@ -19,6 +19,7 @@ import httpcore2
 import httpx2
 
 RETRY_STATUSES = (429, 503)
+FINAL_CODES = ("daily_limit",)  # a 429 that waiting a few minutes does not change: decided by code, never retried
 RETRY_BUDGET_SECONDS = 300.0
 MAX_DELAY_SECONDS = 60.0
 TIMEOUT = httpx2.Timeout(60.0, connect=15.0)
@@ -78,6 +79,14 @@ def problem_of(r: httpx2.Response) -> dict:
 def fail(r: httpx2.Response, context: str = "") -> CloudError:
     p = problem_of(r)
     return CloudError(f"{context}{p.get('title')}: {p.get('detail', '')}", p, r.status_code)
+
+
+def is_final(r: httpx2.Response) -> bool:
+    try:
+        body = r.json()
+    except ValueError:
+        return False
+    return isinstance(body, dict) and body.get("code") in FINAL_CODES
 
 
 def retry_after(r: httpx2.Response) -> float | None:
@@ -358,7 +367,7 @@ class Api:
                 if not once and backoff.wait(None):
                     continue
                 raise RequestMaybeSent(f"lost the connection to {self.base_url}: {e}") from e
-            if not once and r.status_code in RETRY_STATUSES and backoff.wait(retry_after(r)):
+            if not once and r.status_code in RETRY_STATUSES and not is_final(r) and backoff.wait(retry_after(r)):
                 continue
             if r.status_code == 401 and self.refresh is not None and not refreshed:
                 refreshed = True

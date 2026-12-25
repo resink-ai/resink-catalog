@@ -294,7 +294,7 @@ export function ForDevelopers({ info }: { info: TableInfo }) {
             <div><dt>Data files</dt><dd>{d.data_files.toLocaleString()}</dd></div>
           </>
         )}
-        <div><dt>Snapshots</dt><dd>{info.snapshots.length.toLocaleString()}</dd></div>
+        <div><dt>Versions</dt><dd>{info.snapshots.length.toLocaleString()}</dd></div>
       </dl>
       <DataTable caption="Schema" columns={["column", "type", "required"]} rows={info.schema.map((f) => [f.name, f.type, f.required ? "yes" : "no"])} />
     </details>

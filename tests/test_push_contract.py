@@ -26,12 +26,13 @@ DOC_ERRORS = {
         "table_exists",
         "confirmation_required",  # added after the design text: commit of an over_included session without confirmation
         "session_not_open",  # added after the design text: abort of a committed or failed session (TASK-23, finding 4)
+        "name_taken",  # agreed 2026-12-25: main.x and default.x would both be x in the cloud
     },
     410: {"session_expired", "workspace_deleted"},  # workspace_deleted: a push to a deleted workspace
-    413: {"file_too_large", "storage_ceiling"},
+    413: {"file_too_large", "storage_ceiling", "push_too_large"},  # push_too_large: above the whole daily limit
     422: {"checksum_mismatch", "unsupported_table_feature", "invalid_parquet"},
     423: {"workspace_paused"},
-    429: {"rate_limited", "staging_full"},
+    429: {"rate_limited", "staging_full", "daily_limit"},  # daily_limit (agreed 2026-12-25): final, never retried
     503: {"unavailable"},
 }
 DOC_ERROR_CODES = set().union(*DOC_ERRORS.values())

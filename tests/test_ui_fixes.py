@@ -1,6 +1,7 @@
 """Fixes from the TASK-53 verification: abandoned sign-ins, wording, "last pushed at", changed-file marking."""
 
 import os
+import re
 import socket
 import sqlite3
 import threading
@@ -95,16 +96,14 @@ def test_the_sign_in_callback_page_does_not_send_the_user_to_a_terminal():
     assert "terminal" not in got["r"].text and "close this tab" in got["r"].text
 
 
-def test_declining_the_price_is_worded_for_a_page_not_for_the_cli(web, cloud):  # noqa: F811
+def test_a_refusal_is_worded_for_a_page_not_for_the_cli(web, cloud):  # noqa: F811
     cloud.over_included = True
     sign_in(web, cloud)
     web.post("/api/v1/tables/shop.orders/push")
-    job(web)
-    web.post("/api/v1/tables/shop.orders/push/confirm", json={"accept": False})
     j = job(web, states=("error",))
     text = " ".join(j["error"])
-    assert "--yes" not in text and not j["error"][0].startswith("error:")
-    assert "push cancelled" in text and "Nothing was sent" in text
+    assert "--yes" not in text and "--to" not in text and not j["error"][0].startswith("error:")
+    assert text.startswith("Not sent:") and not re.search(r"price|cost|pay|credit|USD", text)
 
 
 # ---- L9

@@ -1,6 +1,7 @@
 """Sign in and push from the web UI, against the fake cloud (no network): the CLI's flows run by the local server."""
 
 import json
+import threading
 import time
 
 import pytest
@@ -46,7 +47,7 @@ def sign_in(web, cloud):
     return wait(lambda: (s := web.get("/api/v1/cloud").json())["signed_in"] and s, "sign-in")
 
 
-def job(web, table="shop.orders", states=("done", "error", "needs_confirmation")):
+def job(web, table="shop.orders", states=("done", "error")):
     return wait(
         lambda: (j := web.get(f"/api/v1/tables/{table}/push").json()["job"]) and j["state"] in states and j, "the push"
     )
@@ -96,34 +97,16 @@ def test_push_shows_progress_then_the_pushed_state_and_then_an_earlier_version(w
     wait(lambda: web.get("/api/v1/tables/shop.orders/push").json()["targets"][0]["up_to_date"], "catching up")
 
 
-def test_a_push_over_the_included_storage_waits_for_the_price_answer(web, cloud):
+def test_over_the_included_storage_is_not_sent_and_no_price_is_shown(web, cloud):
     cloud.over_included = True
     sign_in(web, cloud)
     web.post("/api/v1/tables/shop.orders/push")
-    j = job(web, states=("needs_confirmation", "done", "error"))
-    assert j["state"] == "needs_confirmation"
-    assert j["admission"]["estimated_extra_monthly_cost"] == {"amount": "0.02", "currency": "USD"}
-    assert j["admission"]["over_included_bytes"] > 0
-    assert web.get("/api/v1/tables/shop.orders/push").json()["targets"] == []  # nothing sent yet
-    web.post("/api/v1/tables/shop.orders/push/confirm", json={"accept": True})
     j = job(web, states=("done", "error"))
-    assert j["state"] == "done" and j["progress"]["snapshots"] == 1
-
-
-def test_declining_the_price_sends_nothing_and_says_so(web, cloud):
-    cloud.over_included = True
-    sign_in(web, cloud)
-    web.post("/api/v1/tables/shop.orders/push")
-    job(web)
-    web.post("/api/v1/tables/shop.orders/push/confirm", json={"accept": False})
-    j = job(web, states=("done", "error"))
-    assert j["state"] == "error" and j["error"]
-    assert web.get("/api/v1/tables/shop.orders/push").json()["targets"] == []
-
-
-def test_answering_when_nothing_waits_is_refused(web, cloud):
-    sign_in(web, cloud)
-    assert web.post("/api/v1/tables/shop.orders/push/confirm", json={"accept": True}).status_code == 400
+    assert j["state"] == "error" and "admission" not in j
+    (said,) = j["error"]
+    assert said.startswith("Not sent: this would go over the storage limit (1.1 TB, nothing used; this adds ")
+    assert said.endswith("). Delete data in the cloud to make room.")
+    assert web.get("/api/v1/tables/shop.orders/push").json()["targets"] == [] and cloud.patch_bytes == 0
 
 
 def test_a_failed_push_shows_the_clouds_reason(web, cloud):
@@ -133,14 +116,24 @@ def test_a_failed_push_shows_the_clouds_reason(web, cloud):
     assert j["state"] == "error" and j["error"]
 
 
-def test_only_one_push_of_a_table_at_a_time(web, cloud):
-    cloud.over_included = True
+def test_only_one_push_of_a_table_at_a_time(web, cloud, monkeypatch):
+    from resink_catalog.cloud.push import Pusher
+
+    go, inside = threading.Event(), threading.Event()
+    real = Pusher.send
+
+    def held(self, plan):
+        inside.set()
+        go.wait(10)
+        return real(self, plan)
+
+    monkeypatch.setattr(Pusher, "send", held)
     sign_in(web, cloud)
     web.post("/api/v1/tables/shop.orders/push")
-    job(web)
+    assert inside.wait(10)
     r = web.post("/api/v1/tables/shop.orders/push")
     assert r.status_code == 400 and "already running" in r.json()["detail"]
-    web.post("/api/v1/tables/shop.orders/push/confirm", json={"accept": False})
+    go.set()
     job(web, states=("error", "done"))
 
 

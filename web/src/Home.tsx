@@ -14,8 +14,8 @@ const PROBLEM_TONE: Record<string, "bad" | "warn"> = { error: "bad", missing: "b
 
 /**
  * The first page, calm on purpose: one line that says whether everything is fine, what needs attention (the same count
- * as the sidebar, waiting files first), what is here, and the last imports with what they noted. Pushes show only for
- * people who use the cloud.
+ * as the sidebar, waiting files first), what is here, and the last imports with what they noted. What was sent to the
+ * cloud shows only for people who use it.
  */
 export function Home({ go }: { go: (to: string) => void }) {
   const [ov, setOv] = useState<Overview | null>(null);
@@ -171,10 +171,10 @@ export function Home({ go }: { go: (to: string) => void }) {
             </div>
           )}
         </section>
-        {pushes && <section aria-label="Recent pushes">
-          <h3>Recent pushes</h3>
+        {pushes && <section aria-label="Sent to cloud">
+          <h3>Sent to cloud</h3>
           {ov.recent_pushes.length === 0 ? (
-            <p className="muted">Nothing pushed yet.</p>
+            <p className="muted">Nothing sent yet.</p>
           ) : (
             <div className="table-wrap">
               <table>
@@ -182,7 +182,7 @@ export function Home({ go }: { go: (to: string) => void }) {
                   <tr>
                     <th scope="col">Data set</th>
                     <th scope="col">To</th>
-                    <th scope="col">Pushed</th>
+                    <th scope="col">Sent</th>
                   </tr>
                 </thead>
                 <tbody>

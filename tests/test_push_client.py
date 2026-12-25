@@ -215,7 +215,7 @@ def test_p7_a_real_process_killed_mid_upload_then_rerun(tmp_path, catalog, home)
             out=lambda s: None,
             path=tmp_path / "cred" / "device.json",
         )
-        cmd = [sys.executable, "-m", "resink_catalog.cli", "push", T, "--home", str(home)]
+        cmd = [sys.executable, "-m", "resink_catalog.cli", "push", T, "--home", str(home), "--yes"]
         proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         deadline = time.time() + 60
         while cloud.patch_bytes < 3000 and time.time() < deadline and proc.poll() is None:
@@ -363,29 +363,26 @@ def test_other_4xx_are_never_retried_and_the_problem_is_printed_verbatim(
     cloud.faults.append(("POST", r"/pushes$", paused))
     monkeypatch.setattr("resink_catalog.cli.CLOUD_TRANSPORT", cloud.transport())
     monkeypatch.setattr("resink_catalog.cloud.signin._open_store", lambda: device.store)
-    assert main(["push", T, "--home", str(catalog.home)]) == 1
-    err = capsys.readouterr().err.splitlines()
-    assert err == [
-        "error: Workspace paused (workspace_paused)",
-        "Workspace ws_main is paused for billing.",
-        "resolution: buy_credits Add credits. https://console.example/billing",
-    ]
+    assert main(["push", T, "--home", str(catalog.home), "--yes"]) == 1
+    out = capsys.readouterr().out
+    assert (
+        "Not sent: the workspace Main is paused. Ask an owner of the organisation. Nothing changed in the cloud." in out
+    )
+    assert not re.search(r"credit|billing|pay|price", out, re.I)  # the preview names no payment
     assert len(cloud.calls("POST", r"/pushes$")) == 1
 
 
 # ---------------------------------------------------------------- sessions, admission, batching, history
 
 
-def test_an_over_included_push_needs_confirmation(cloud, device, catalog):
+def test_over_the_included_storage_is_never_accepted_and_nothing_is_sent(cloud, device, catalog):
     catalog.write_table(T, rows(50))
     cloud.over_included = True
-    with pytest.raises(CloudError, match="cancelled"):
+    with pytest.raises(CloudError) as e:
         make_pusher(catalog, device, cloud).push(T)
+    assert e.value.code == "storage_ceiling" and e.value.problem["incoming_bytes"] > 0
+    assert "estimated_extra_monthly_cost" not in e.value.problem
     assert cloud.calls("PATCH") == [] and cloud.sessions["push_1"].state == "aborted"
-    rep = make_pusher(
-        catalog, device, cloud, confirm=lambda a: a["estimated_extra_monthly_cost"]["amount"] == "0.02"
-    ).push(T)
-    assert rep.snapshots == 1  # the commit carried confirm_over_included (else 409 confirmation_required)
 
 
 def test_many_local_versions_are_one_version_in_one_session(device, catalog, store, tmp_path):
@@ -448,13 +445,13 @@ def test_cli_login_push_logout(cloud, catalog, capsys, monkeypatch, store, home,
     monkeypatch.setenv("RESINK_ACCOUNTS_URL", ACCOUNTS)
     monkeypatch.setenv("RESINK_PUSH_URL", PUSH)
     assert main(["login"]) == 0
-    assert "signed in as device dev_1; pushes go to workspace Main" in capsys.readouterr().out
-    assert main(["push", "orders", "--home", str(home)]) == 1  # main.orders does not exist
-    assert "no such table: main.orders" in capsys.readouterr().err
-    assert main(["push", T, "--home", str(home)]) == 0
-    assert "1 snapshot(s)" in capsys.readouterr().out
-    assert main(["push", T, "--home", str(home)]) == 0
-    assert "up to date" in capsys.readouterr().out
+    assert "Signed in. Data sets are sent to the workspace Main." in capsys.readouterr().out
+    assert main(["push", "orders", "--home", str(home), "--yes"]) == 1  # main.orders does not exist
+    assert "Not sent: there is no data set main.orders here." in capsys.readouterr().out
+    assert main(["push", T, "--home", str(home), "--yes"]) == 0
+    assert capsys.readouterr().out.rstrip().endswith("Sent.")
+    assert main(["push", T, "--home", str(home), "--yes"]) == 0
+    assert "Already in the cloud" in capsys.readouterr().out
     assert main(["logout"]) == 0
     assert cloud.devices["dev_1"].revoked and store.get("refresh_token") is None
     assert main(["push", T, "--home", str(home)]) == 1

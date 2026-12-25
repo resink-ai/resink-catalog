@@ -145,12 +145,12 @@ def build_parser() -> argparse.ArgumentParser:
     li.add_argument("--no-browser", action="store_true", help="only print the sign-in URL")
     lo = sub.add_parser("logout", help="revoke this computer's sign-in and delete the local tokens")
     lo.add_argument("--local", action="store_true", help="only delete the local tokens (when accounts is unreachable)")
-    pu = sub.add_parser("push", help="send a table's new snapshots to Resink cloud")
-    pu.add_argument("table", help="local table, 'name' or 'namespace.name'")
+    pu = sub.add_parser("push", help="send the current version of data sets to the cloud preview, after a review")
+    pu.add_argument("table", nargs="+", help="data set, 'name' or 'folder.name'")
     pu.add_argument("--home", type=Path, default=None, help="data directory")
-    pu.add_argument("--workspace", help="target cloud workspace id (default: chosen at sign-in)")
-    pu.add_argument("--to", metavar="NAMESPACE.NAME", help="cloud table name (default: the local one)")
-    pu.add_argument("--yes", action="store_true", help="accept extra storage cost without asking")
+    pu.add_argument("--workspace", help="cloud workspace id (default: chosen at sign-in)")
+    pu.add_argument("--to", metavar="FOLDER.NAME", help="name in the cloud, for one data set (default: its own)")
+    pu.add_argument("--yes", action="store_true", help="send without asking after the review")
     for name, help_ in (
         ("import", "import a file, or apply the proposal for a folder added with add-folder"),
         ("add-folder", "find data files in a folder and propose tables; imports nothing"),
@@ -499,16 +499,92 @@ def run_command(args) -> int:
 CLOUD_TRANSPORT = None  # tests put a fake cloud (an httpx transport) here; None is the network
 
 
-def _confirm_cost(admission: dict) -> bool:
-    cost = admission.get("estimated_extra_monthly_cost") or {}
-    print(
-        f"This push exceeds your organization's included storage by {admission.get('over_included_bytes', '?')} bytes; "
-        f"estimated extra cost {cost.get('amount', '?')} {cost.get('currency', '')} per month.",
-        file=sys.stderr,
-    )
-    if not sys.stdin.isatty():
-        return False
-    return input("Continue? [y/N] ").strip().lower() in ("y", "yes")
+def send_command(args, device, err) -> int:
+    """Review, ask, send, say what happened: the app's steps, in the terminal. Exit 0 only when every data set was
+    sent or was already in the cloud; a refusal, a cancel, "partly sent" and "not known" end with 1."""
+    from .cloud.http import CloudError
+    from .cloud.push import Pusher
+    from .cloud.review import UNKNOWN, receipt, receipt_lines, review
+    from .cloud.words import CANCELLED, NOTHING_CHANGED, refused
+
+    if args.to and len(args.table) > 1:
+        err("error: --to names one data set in the cloud; send the others separately")
+        return 2
+    with Catalog(args.home or default_home()) as cat:
+        pusher = Pusher(cat, device, transport=CLOUD_TRANSPORT, out=err)
+        try:
+            rev = review(
+                pusher,
+                args.table,
+                workspace=args.workspace,
+                targets={args.table[0]: args.to} if args.to else None,
+                where="cli",
+            )
+            for line in rev.lines():
+                print(line)
+            if not rev.to_send:
+                same = all(i.state == "same" for i in rev.items)
+                return 0 if same else 1
+            if not rev.can_send:
+                return 1
+            if not args.yes:
+                if not sys.stdin.isatty():
+                    err("Not sent: run again with --yes to send without asking.")
+                    return 1
+                if input("Send? [y/N] ").strip().lower() not in ("y", "yes"):
+                    print(CANCELLED)
+                    return 1
+            results: list[tuple[str, str, str]] = []  # (data set, sent | not_sent | unknown, what to say)
+            for item in rev.to_send:
+                print(f"Sending {item.table}…", flush=True)
+                try:
+                    pusher.send(item.plan)
+                except CloudError as e:
+                    if item.plan.report.commit_sent:
+                        results.append((item.table, "unknown", UNKNOWN.format(table=item.table)))
+                    else:
+                        why = refused(
+                            e, where="cli", workspace=rev.workspace_name or "", cloud=item.cloud_name, local=item.table
+                        )
+                        results.append((item.table, "not_sent", f"{why} {NOTHING_CHANGED}"))
+                    continue
+                results.append((item.table, "sent", "\n".join(receipt_lines(receipt(pusher, item, rev)))))
+        finally:
+            pusher.close()
+    for i in rev.items:
+        if i.state == "same":
+            results.append((i.table, "same", f"{i.table}: already in the cloud, nothing was sent."))
+        elif i.state == "refused":
+            results.append((i.table, "not_sent", f"{i.table}: {i.reason}"))
+    print()
+    for _, _, said in results:
+        print(said)
+    sent = [t for t, how, _ in results if how in ("sent", "same")]
+    print()
+    print(summary(results))
+    return 0 if len(sent) == len(results) else 1
+
+
+def summary(results: list[tuple[str, str, str]]) -> str:
+    """Sent / Partly sent: 1 of 2 data sets / Not sent, naming which."""
+    sent = [t for t, how, _ in results if how == "sent"]
+    ok = [t for t, how, _ in results if how in ("sent", "same")]
+    unknown = [t for t, how, _ in results if how == "unknown"]
+    failed = [t for t, how, _ in results if how == "not_sent"]
+    if len(ok) == len(results):
+        if not sent:
+            return "Already in the cloud: nothing was sent."
+        return "Sent." if len(results) == 1 else f"Sent: {len(sent)} data sets."
+    if not ok and not unknown:
+        return "Not sent." if len(results) == 1 else f"Not sent: none of {len(results)} data sets."
+    parts = [f"Partly sent: {len(ok)} of {len(results)} data sets."] if ok else []
+    if ok:
+        parts.append(f"Sent: {', '.join(ok)}.")
+    if failed:
+        parts.append(f"Not sent: {', '.join(failed)}.")
+    if unknown:
+        parts.append(f"Not known yet: {', '.join(unknown)}.")
+    return " ".join(parts)
 
 
 def invitation_command(args) -> int:
@@ -564,32 +640,14 @@ def cloud_command(args) -> int:
             )
             names = {w["id"]: w["name"] for w in d.info["workspaces"]}
             ws = d.info["target_workspace_id"]
-            print(f"signed in as device {d.info['device_id']}; pushes go to workspace {names.get(ws, ws) or 'none'}")
+            print(f"Signed in. Data sets are sent to the workspace {names.get(ws, ws) or 'not chosen'}.")
             return 0
         device = Device.load(transport=CLOUD_TRANSPORT)
         if args.command == "logout":
             logout(device, local_only=args.local)
-            print("signed out: " + ("local tokens deleted" if args.local else "device revoked, local tokens deleted"))
+            print("Signed out." + (" This computer's sign-in was deleted here only." if args.local else ""))
             return 0
-        from .cloud.push import Pusher
-
-        with Catalog(args.home or default_home()) as cat:
-            pusher = Pusher(
-                cat, device, transport=CLOUD_TRANSPORT, out=err, confirm=(lambda a: True) if args.yes else _confirm_cost
-            )
-            try:
-                rep = pusher.push(args.table, workspace=args.workspace, target=args.to)
-            finally:
-                pusher.close()
-        where = f"workspace {rep.workspace_id}, cloud table {rep.cloud_name}"
-        if rep.snapshots == 0:
-            print(f"{rep.table} is up to date in {where}; nothing sent")
-        else:
-            print(
-                f"pushed {rep.table} to {where}: {rep.snapshots} snapshot(s), "
-                f"{rep.files_uploaded} file(s), {rep.bytes_uploaded} bytes uploaded"
-            )
-        return 0
+        return send_command(args, device, err)
     except CloudError as e:
         for line in e.lines():
             err(line)

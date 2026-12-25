@@ -56,6 +56,6 @@ def last_refused(table, snapshots: list) -> tuple[int, str] | None:
 
 
 def push_under_new_name(local: str) -> str:
-    """The advice that works when a cloud copy cannot follow the table: a push under a new name is a first push, and a
-    first push starts at the last change the cloud refuses (`last_refused`)."""
-    return f"to push the table, push it under a new name: resink-catalog push {local} --to NAMESPACE.NAME"
+    """The advice that works when a cloud copy cannot follow the table: sending under a new name is a first send, of
+    the current version only."""
+    return "to send it to the cloud again, send it under a new name"

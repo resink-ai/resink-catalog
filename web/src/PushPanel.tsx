@@ -5,7 +5,7 @@ import { bytes } from "./format";
 
 const POLL_MS = 700;
 
-/** Sign in, push the table (asking before anything that costs money), show progress and the pushed state. */
+/** Sign in, send the data set's current version, show progress and what the cloud has. */
 export function PushPanel({ name, blockers }: { name: string; blockers: string[] }) {
   const [cloud, setCloud] = useState<CloudStatus | null>(null);
   const [state, setState] = useState<PushState | null>(null);
@@ -110,29 +110,6 @@ export function PushPanel({ name, blockers }: { name: string; blockers: string[]
         <p className="muted">Never pushed.</p>
       )}
 
-      {job?.state === "needs_confirmation" && (
-        <div role="alertdialog" aria-label="Confirm the price" className="confirm">
-          <p>
-            This push goes over your organization's included storage by <strong>{(job.admission?.over_included_bytes ?? 0).toLocaleString()} bytes</strong>
-            {job.admission?.estimated_extra_monthly_cost && (
-              <>
-                ; the estimated extra cost is{" "}
-                <strong>
-                  {job.admission.estimated_extra_monthly_cost.amount} {job.admission.estimated_extra_monthly_cost.currency}
-                </strong>{" "}
-                per month
-              </>
-            )}
-            . Nothing has been sent yet.
-          </p>
-          <div className="row">
-            <button className="primary" onClick={() => void run(() => api.pushAnswer(name, true))}>
-              Continue and pay
-            </button>
-            <button onClick={() => void run(() => api.pushAnswer(name, false))}>Cancel the push</button>
-          </div>
-        </div>
-      )}
       {job?.state === "running" && (
         <p role="status">
           Pushing… {job.progress ? `${job.progress.snapshots} of ${job.progress.planned_snapshots} versions, ${job.progress.files_uploaded} files, ${bytes(job.progress.bytes_uploaded)} uploaded` : "starting"}
@@ -155,7 +132,7 @@ export function PushPanel({ name, blockers }: { name: string; blockers: string[]
       )}
       <button
         className="primary"
-        disabled={!cloud.signed_in || blockers.length > 0 || job?.state === "running" || job?.state === "needs_confirmation"}
+        disabled={!cloud.signed_in || blockers.length > 0 || job?.state === "running"}
         onClick={() => void run(() => api.push(name))}
       >
         Push this data set

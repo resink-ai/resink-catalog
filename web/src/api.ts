@@ -85,8 +85,7 @@ export type CloudStatus = {
 };
 export type PushJob = {
   table: string;
-  state: "running" | "needs_confirmation" | "done" | "error";
-  admission: { over_included_bytes?: number; estimated_extra_monthly_cost?: { amount?: string; currency?: string } } | null;
+  state: "running" | "done" | "error";
   error: string[] | null;
   lines: string[];
   progress: null | {
@@ -298,7 +297,6 @@ export const api = {
   cloudLogout: (local = false) => call<{ signed_out: boolean }>("POST", "/api/v1/cloud/logout", { local }),
   pushState: (name: string) => call<PushState>("GET", `/api/v1/tables/${enc(name)}/push`),
   push: (name: string, body: { workspace?: string; target?: string } = {}) => call<PushJob>("POST", `/api/v1/tables/${enc(name)}/push`, body),
-  pushAnswer: (name: string, accept: boolean) => call<PushJob>("POST", `/api/v1/tables/${enc(name)}/push/confirm`, { accept }),
   overview: () => call<Overview>("GET", "/api/v1/overview"),
   profile: (name: string, sample?: number) => call<Profile>("GET", `/api/v1/tables/${enc(name)}/profile${sample ? `?sample=${sample}` : ""}`),
   sampleAt: (name: string, snapshotId: string) => call<Sample & { snapshot_id: string }>("GET", `/api/v1/tables/${enc(name)}/sample?limit=20&snapshot_id=${snapshotId}`),
