@@ -45,19 +45,51 @@ fn ms() -> u128 {
     T0.get().map(|t| t.elapsed().as_millis()).unwrap_or(0)
 }
 
-/// desktop.log: timings and lifecycle, never a URL or the token.
+/// What a log line may say about a place: every absolute path (`/a/b/c`, `C:\\a\\b`, `C:/a/b`, `\\\\server\\x`)
+/// becomes `…/c`. The log keeps the name, never where a person keeps their files or what their user name is.
+fn redact(s: &str) -> String {
+    let b: Vec<char> = s.chars().collect();
+    let edge = |i: usize| i == 0 || matches!(b[i - 1], ' ' | '\'' | '"' | '(' | '=' | '[' | ',' | '\t');
+    let end = |c: char| matches!(c, ' ' | '\'' | '"' | ')' | ',' | '\t' | ']');
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        let posix = b[i] == '/' && b.get(i + 1).is_some_and(|c| !matches!(c, '/' | ' ') && !end(*c));
+        let drive = b[i].is_ascii_alphabetic() && b.get(i + 1) == Some(&':') && matches!(b.get(i + 2), Some('\\') | Some('/'));
+        let unc = b[i] == '\\' && b.get(i + 1) == Some(&'\\');
+        if edge(i) && (posix || drive || unc) {
+            // In quotes a path may hold spaces: it runs to the closing quote.
+            let quote = if i > 0 && matches!(b[i - 1], '\'' | '"') { Some(b[i - 1]) } else { None };
+            let mut j = i;
+            while j < b.len() && (if let Some(q) = quote { b[j] != q } else { !end(b[j]) }) {
+                j += 1;
+            }
+            let path: String = b[i..j].iter().collect();
+            out.push_str("…/");
+            out.push_str(path.rsplit(['/', '\\']).next().unwrap_or(""));
+            i = j;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+/// desktop.log: timings and lifecycle, never a URL, the token or a full path.
 fn log(msg: &str) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let line = format!("{now} +{}ms {msg}\n", ms());
+    let line = format!("{now} +{}ms {}\n", ms(), redact(msg));
     if let Some(f) = LOG.get() {
         let _ = f.lock().map(|mut f| f.write_all(line.as_bytes()));
     }
     eprint!("{line}");
 }
 
+/// engine.log: what the engine prints, with its paths shortened as in desktop.log.
 fn engine_log(line: &str) {
     if let Some(f) = ENGINE_LOG.get() {
-        let _ = f.lock().map(|mut f| writeln!(f, "{line}"));
+        let _ = f.lock().map(|mut f| writeln!(f, "{}", redact(line)));
     }
 }
 
@@ -957,6 +989,25 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    /// The log folder holds no full path: what a person's folders and user name are stays out of it.
+    #[test]
+    fn log_lines_keep_names_but_never_full_paths() {
+        use super::redact;
+        assert_eq!(
+            redact("shell 0.0.3 starting, logs in /home/ann/.local/share/ai.resink.catalog/logs"),
+            "shell 0.0.3 starting, logs in …/logs"
+        );
+        assert_eq!(
+            redact("FileExistsError: [Errno 17] File exists: '/Users/ann/My Data/home-is-a-file'"),
+            "FileExistsError: [Errno 17] File exists: '…/home-is-a-file'"
+        );
+        assert_eq!(redact(r#"cannot read "C:\Users\Ann Ström\orders.csv" now"#), r#"cannot read "…/orders.csv" now"#);
+        assert_eq!(redact(r"open C:/Users/ann/x.csv"), "open …/x.csv");
+        assert_eq!(redact(r"at \\server\share\x.csv"), "at …/x.csv");
+        assert_eq!(redact("GET http://127.0.0.1:8765/api/v1/tables 200, 1/3 done, a / b"), "GET http://127.0.0.1:8765/api/v1/tables 200, 1/3 done, a / b");
+        assert_eq!(redact("pick_path folder: a path chosen"), "pick_path folder: a path chosen");
+    }
+
     /// The file window offers exactly the endings the engine reads: readers.py's *_SUFFIXES sets (build-app.sh
     /// passes its path; without it, only the list itself is checked).
     #[test]

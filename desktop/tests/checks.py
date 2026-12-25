@@ -2021,8 +2021,8 @@ def import_a(app: App, folder: Path) -> None:
 def check_backup_elsewhere():
     """Back up in the installed app, restore into a second place (another folder, its name with a space, as on
     another computer): the A and B totals are the same, now and in the earlier version (ticket E07)."""
-    folder = Path(ARGS.scratch) / "A files"
-    shutil.rmtree(folder, ignore_errors=True)
+    folder = Path(ARGS.scratch) / "A files" / "a"  # the folder's name is the namespace: a.orders
+    shutil.rmtree(folder.parent, ignore_errors=True)
     shutil.copytree(Path(ARGS.fixtures) / "a", folder)
     home_a = fresh_home("backup-a")
     home_b = Path(ARGS.scratch) / "another place" / "Resink data"
@@ -2117,8 +2117,8 @@ def check_offline():
         reach.append("github.com resolves")
     except OSError:
         pass
-    folder = Path(ARGS.scratch) / "A files offline"
-    shutil.rmtree(folder, ignore_errors=True)
+    folder = Path(ARGS.scratch) / "A files offline" / "a"
+    shutil.rmtree(folder.parent, ignore_errors=True)
     shutil.copytree(Path(ARGS.fixtures) / "a", folder)
     wipe_webview_data()  # the very first start: no webview cache either
     app = App(fresh_home("offline"), "offline")
