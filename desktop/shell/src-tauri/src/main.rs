@@ -78,8 +78,13 @@ fn redact(s: &str) -> String {
 
 /// desktop.log: timings and lifecycle, never a URL, the token or a full path.
 fn log(msg: &str) {
+    log_whole(&redact(msg));
+}
+
+/// A line as it is: only for what has no path of a person's in it (the test probe's injected answers).
+fn log_whole(msg: &str) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let line = format!("{now} +{}ms {}\n", ms(), redact(msg));
+    let line = format!("{now} +{}ms {msg}\n", ms());
     if let Some(f) = LOG.get() {
         let _ = f.lock().map(|mut f| f.write_all(line.as_bytes()));
     }
@@ -611,7 +616,8 @@ fn open_ui_window(app: &AppHandle, port: u16, token: &str) -> Result<(), Failure
         })
         .on_document_title_changed(|_w, title| {
             if std::env::var("RESINK_DESKTOP_TEST_PROBE").is_ok() && (title.starts_with("rc-probe:") || title.starts_with("rc-dropped:")) {
-                log(&format!("page title: {title}"));
+                // Test builds only: the probe reports the injected paths whole, so the check can compare them.
+                log_whole(&format!("page title: {title}"));
             }
         })
         .on_page_load(|_w, p| {

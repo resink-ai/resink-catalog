@@ -2087,6 +2087,8 @@ def check_logs_clean():
             if name in text:
                 found["value"].append(f"{f.name}: {name}")
         for line in text.splitlines():
+            if "page title: rc-" in line:  # the test probe's own lines (RESINK_DESKTOP_TEST_PROBE builds only)
+                continue
             for p in paths:
                 if p in line or p.replace("\\", "/") in line:
                     found["path"].append(f"{f.name}: {line.strip()[:160]}")
