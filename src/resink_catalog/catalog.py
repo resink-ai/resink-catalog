@@ -222,7 +222,7 @@ class Catalog:
 
     def list_tables(self) -> list[dict]:
         stale = self.superseded()
-        units = self._units()
+        unit_notes = self._unit_notes()
         tags: dict[str, list[dict]] = defaultdict(list)
         for t in self.list_tags():
             tags[t["table"]].append({"id": t["id"], "tag": t["tag"], "source": t["source"]})
@@ -236,7 +236,7 @@ class Catalog:
                         "name": ".".join(ident),
                         "columns": [f.name for f in t.schema().fields],
                         # what the import found a column's amounts are in: {"Total": "$"} (the numbers are plain)
-                        "units": _units_of(units.get(".".join(ident).lower(), {}), t),
+                        "units": self._column_units(t, unit_notes.get(".".join(ident).lower(), [])),
                         "snapshots": len(t.metadata.snapshots),
                         "current_snapshot_id": snap.snapshot_id if snap else None,
                         "rows": int(snap.summary["total-records"]) if snap and snap.summary else 0,
@@ -280,25 +280,63 @@ class Catalog:
             spaces.append({"name": ".".join(ns), "tables": tables})
         return {"namespaces": spaces}
 
-    def _units(self) -> dict[str, dict[str, str]]:
-        """Per table, the unit the import found for a column (from the notes of each file's last import, so also for
-        tables imported before units were shown): {'shop.orders': {'total': '$'}}. A column whose files disagree has
-        none."""
-        found: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    def _unit_notes(self) -> dict[str, list[tuple[str, str, dict[str, str]]]]:
+        """Per table, each file's name (as in `_source_file`), last import and the units its last import's notes name
+        ({column in lower case: unit}). Skipped and forgotten files are left out."""
+        out: dict[str, list[tuple[str, str, dict[str, str]]]] = defaultdict(list)
         with closing(self._conn()) as conn:
             rows = conn.execute(
-                "SELECT target_table, last_notes FROM data_sources WHERE last_notes IS NOT NULL "
-                "AND status NOT IN ('skipped', 'forgotten')"
+                "SELECT target_table, path, member, last_import, last_notes FROM data_sources "
+                "WHERE last_import IS NOT NULL AND status NOT IN ('skipped', 'forgotten')"
             ).fetchall()
-        for table, notes in rows:
-            for note in json.loads(notes):
+        for table, path, member, at, notes in rows:
+            units = {}
+            for note in json.loads(notes) if notes else []:
                 m = UNIT_NOTE.match(note)
                 if m:
-                    unit = (
-                        m.group("cell") or m.group("csv") or ("fraction (0.25 means 25%)" if m.group("pct") else None)
-                    )
-                    found[str(table).lower()][m.group("col").lower()].add(unit)
-        return {t: {c: next(iter(u)) for c, u in cols.items() if len(u) == 1} for t, cols in found.items()}
+                    pct = "fraction (0.25 means 25%)" if m.group("pct") else None
+                    units[m.group("col").lower()] = m.group("cell") or m.group("csv") or pct
+            out[str(table).lower()].append((_source_name({"path": path, "member": member}), at, units))
+        return out
+
+    def _column_units(self, t, sources: list[tuple[str, str, dict[str, str]]]) -> dict[str, str]:
+        """The unit of each column whose import found one, counted over the files whose rows are in the table now and
+        that fill this column: "$" when every one of them gave "$"; otherwise what is known ("$ in 2 of 3 files; not
+        stated in the others", "$ in 2 files, € in 1"), never a guess."""
+        noted = {c for _, _, units in sources for c in units}
+        columns = [f.name for f in t.schema().fields if f.name.lower() in noted]
+        if not columns:
+            return {}
+        latest = {}  # a file's name -> its units, from its last import (two folders may hold a file of one name)
+        for name, _at, units in sorted(sources, key=lambda s: s[1]):
+            latest[name] = units
+        names = [f.name for f in t.schema().fields]
+        snap = t.current_snapshot()
+        if SOURCE_COLUMN in names and snap is not None:
+            key = (t.metadata_location, tuple(columns))
+            cache = self.__dict__.setdefault("_filled_by_file", {})
+            if key not in cache:
+                if len(cache) > 256:  # one entry per table version read: keep it small
+                    cache.clear()
+                data = t.scan(selected_fields=(SOURCE_COLUMN, *columns)).to_arrow()
+                cache[key] = {
+                    c: set(pc.unique(pc.filter(data.column(SOURCE_COLUMN), pc.is_valid(data.column(c)))).to_pylist())
+                    for c in columns
+                }
+            files_of = cache[key]
+        else:  # one file at a time: the table holds the last imported file's rows
+            last = max(sources, key=lambda s: s[1])[0]
+            files_of = {c: {last} for c in columns}
+        out = {}
+        for c in columns:
+            files = sorted(f for f in files_of[c] if f is not None)
+            if not files:
+                continue
+            given = [latest.get(f, {}).get(c.lower()) for f in files]
+            text = _unit_text(given)
+            if text:
+                out[c] = text
+        return out
 
     def _first_line_columns(self, table: str, columns: list[str]) -> dict[str, str]:
         """The columns the last import of every file of this table found filled only on the first line of each
@@ -541,7 +579,7 @@ class Catalog:
         ns, tbl = split_name(name)
         t = self.iceberg.load_table((ns, tbl))
         blockers = self.push_blockers(name)
-        units = _units_of(self._units().get(f"{ns}.{tbl}".lower(), {}), t)
+        units = self._column_units(t, self._unit_notes().get(f"{ns}.{tbl}".lower(), []))
         firsts = self._first_line_columns(f"{ns}.{tbl}", [f.name for f in t.schema().fields])
         return {
             "tags": [{"id": t["id"], "tag": t["tag"], "source": t["source"]} for t in self.list_tags(f"{ns}.{tbl}")],
@@ -3077,9 +3115,21 @@ UNIT_NOTE = re.compile(
 )
 
 
-def _units_of(units: dict[str, str], t) -> dict[str, str]:
-    """`units` (lower-case column names) with the table's own column names."""
-    return {f.name: units[f.name.lower()] for f in t.schema().fields if f.name.lower() in units}
+def _unit_text(given: list[str | None]) -> str | None:
+    """What the files say a column's unit is, one entry per file (None: not stated): "$" when all agree,
+    "$ in 2 of 3 files; not stated in the others", or "$ in 2 files, € in 1" when they name different units."""
+    stated = Counter(u for u in given if u)
+    if not stated:
+        return None
+    missing = len(given) - sum(stated.values())
+    if len(stated) == 1:
+        [(unit, n)] = stated.items()
+        return unit if not missing else f"{unit} in {n} of {len(given)} files; not stated in the others"
+    parts = [
+        f"{u} in {n} file{'s' if n > 1 else ''}" if i == 0 else f"{u} in {n}"
+        for i, (u, n) in enumerate(stated.most_common())
+    ]
+    return ", ".join(parts) + (f"; not stated in {missing}" if missing else "")
 
 
 def _version_files(snapshot) -> dict:

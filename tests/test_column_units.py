@@ -11,7 +11,7 @@ from mcp import Client
 from xlsx_book import Book, F, rows
 
 from resink_catalog import Catalog
-from resink_catalog.catalog import UNIT_NOTE
+from resink_catalog.catalog import UNIT_NOTE, _unit_text
 from resink_catalog.mcp_server import build_server
 
 pytestmark = pytest.mark.anyio
@@ -68,22 +68,64 @@ def test_a_table_imported_before_shows_its_unit_from_the_kept_notes(home, tmp_pa
     assert units_of(cat, "bank.fees") == {"fee": "€"}
 
 
-def test_files_of_one_table_that_disagree_give_no_unit(home, tmp_path):
+def monthly(cat, root, fees: dict[str, list[str]]):
+    """A folder of monthly exports, one table fed by every file (`_source_file` says which file a row came from)."""
+    root.mkdir(parents=True, exist_ok=True)
+    for month, values in fees.items():
+        rows = "".join(f"2026-{month}-{i + 1:02d},{v}\n" for i, v in enumerate(values))
+        (root / f"fees_2026-{month}.csv").write_text("day,fee\n" + rows, encoding="utf-8")
+    cat.add_folder(root)
+    results = cat.import_folder(root)
+    assert {r.outcome for r in results} <= {"created", "updated"}, results
+    [table] = {r.table for r in results}
+    return table
+
+
+def test_every_file_with_the_sign_gives_the_unit(home, tmp_path):
     cat = Catalog(home)
-    f = tmp_path / "a.csv"
-    f.write_text("day,fee\n2026-08-01,$1.00\n")
-    cat.import_file(f, "bank.fees")
-    usd = "column fee: read as numbers (decimal point; the currency $ removed), for example '$1.00'"
+    table = monthly(cat, tmp_path / "bank", {"08": ["$1.00", "$2.50"], "09": ["$3.00"], "10": ["$4.00"]})
+    assert units_of(cat, table) == {"fee": "$"}
+
+
+def test_some_files_without_a_sign_are_not_guessed(home, tmp_path):
+    cat = Catalog(home)
+    table = monthly(cat, tmp_path / "bank", {"08": ["$1.00", "$2.50"], "09": ["$3.00"], "10": ["4.00"]})
+    assert units_of(cat, table) == {"fee": "$ in 2 of 3 files; not stated in the others"}
+
+
+def test_files_that_name_different_units_say_so(home, tmp_path):
+    cat = Catalog(home)
+    table = monthly(cat, tmp_path / "bank", {"08": ["$1.00"], "09": ["$3.00"], "10": ["€4.00"], "11": ["5.00"]})
+    assert units_of(cat, table) == {"fee": "$ in 2 files, € in 1; not stated in 1"}
+
+
+def test_one_file_with_the_sign_gives_the_unit(home, tmp_path):
+    cat = Catalog(home)
+    table = monthly(cat, tmp_path / "bank", {"08": ["$1.00", "$2.50"]})
+    assert units_of(cat, table) == {"fee": "$"}
+
+
+def test_a_file_whose_rows_left_the_table_does_not_count(home, tmp_path):
+    """Only files whose rows are in the table now count: an earlier file of one name replaced in place, or a file
+    without its rows, says nothing about the rows that are there."""
+    cat = Catalog(home)
+    table = monthly(cat, tmp_path / "bank", {"08": ["$1.00"], "09": ["$3.00"]})
     eur = "column fee: read as numbers (decimal point; the currency € removed), for example '€1.00'"
-    with closing(cat._conn()) as conn, conn:
-        [(path, fmt, target, mode)] = conn.execute("SELECT path, format, target_table, mode FROM data_sources")
+    with closing(cat._conn()) as conn, conn:  # a source that once named this table and has no rows in it now
         conn.execute(
-            "INSERT INTO data_sources (path, member, format, target_table, mode, status, last_notes) "
-            "VALUES (?, 'x', ?, ?, ?, 'imported', ?)",
-            (path, fmt, target, mode, json.dumps([eur])),
+            "INSERT INTO data_sources (path, member, format, target_table, mode, status, last_import, last_notes) "
+            "VALUES ('/x/old.csv', '', 'csv', ?, 'append', 'imported', '2026-01-01T00:00:00', ?)",
+            (table, json.dumps([eur])),
         )
-        conn.execute("UPDATE data_sources SET last_notes = ? WHERE member = ''", (json.dumps([usd]),))
-    assert units_of(cat, "bank.fees") == {}
+    assert units_of(cat, table) == {"fee": "$"}
+
+
+def test_unit_text():
+    assert _unit_text(["$", "$"]) == "$"
+    assert _unit_text(["$", None, "$"]) == "$ in 2 of 3 files; not stated in the others"
+    assert _unit_text(["$", "€", "$"]) == "$ in 2 files, € in 1"
+    assert _unit_text(["€", "$"]) == "€ in 1 file, $ in 1" or _unit_text(["€", "$"]) == "$ in 1 file, € in 1"
+    assert _unit_text([None, None]) is None
 
 
 @pytest.mark.parametrize(

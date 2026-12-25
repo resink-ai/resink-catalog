@@ -27,6 +27,8 @@
 - **A column's unit is shown with the column.** When an import found one currency for a column (`$4.10`, or an
   Excel currency format) or percentages, `list_tables` (`units`), `describe_table` and the table's Columns tab show it
   (`unit`). Tables imported before get it too, from the notes their last import kept. The numbers do not change.
+  A table fed by several files shows the plain unit only when every file whose rows are in it gave that unit;
+  otherwise it says what is known ("$ in 2 of 3 files; not stated in the others", "$ in 2 files, € in 1").
 - **Columns filled only on the first line of each order.** An export with one line per item (a Shopify order
   export) fills an order's own fields (`Created at`, `Total`) on its first line only. The import now says so in a note
   ("... are filled only on the first line of each Name; ... Use Name to join the lines."), and `describe_table` names
