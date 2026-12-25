@@ -188,7 +188,7 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
           ))}
         {tab === "columns" && (
           <>
-            <DataTable caption="Columns" columns={["Column", "Holds", "About"]} rows={info.schema.map((f) => [f.name, typeWords(f.type), f.about ?? ""])} />
+            <DataTable caption="Columns" columns={["Column", "Holds", "About"]} rows={info.schema.map((f) => [f.name, typeWords(f.type), [f.unit && `Unit: ${f.unit}`, f.about].filter(Boolean).join(". ")])} />
             <ForDevelopers info={info} />
           </>
         )}

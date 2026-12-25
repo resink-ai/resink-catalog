@@ -26,6 +26,7 @@ from pyiceberg.exceptions import NamespaceAlreadyExistsError, NoSuchNamespaceErr
 from pyiceberg.expressions import And, EqualTo, In, NotEqualTo, NotIn
 
 from . import columns as cm
+from . import first_lines
 from . import repeats as rp
 from .home import default_home, ensure_home, init_db
 from .lock import CatalogLock
@@ -54,6 +55,7 @@ from .store import DEFAULT_NAMESPACE, open_iceberg, slug, split_name
 
 log = logging.getLogger(__name__)
 
+FILES_PROPERTY = "resink.files"  # a snapshot property: the file (or sheet) whose import made this version, as JSON
 SOURCE_COLUMN = "_source_file"  # present in tables built from several export files of one source
 SOURCE_FIELDS = (
     *"id root_id path member format content_hash target_table mode last_import status error rows".split(),
@@ -220,6 +222,7 @@ class Catalog:
 
     def list_tables(self) -> list[dict]:
         stale = self.superseded()
+        units = self._units()
         tags: dict[str, list[dict]] = defaultdict(list)
         for t in self.list_tags():
             tags[t["table"]].append({"id": t["id"], "tag": t["tag"], "source": t["source"]})
@@ -232,6 +235,8 @@ class Catalog:
                     {
                         "name": ".".join(ident),
                         "columns": [f.name for f in t.schema().fields],
+                        # what the import found a column's amounts are in: {"Total": "$"} (the numbers are plain)
+                        "units": _units_of(units.get(".".join(ident).lower(), {}), t),
                         "snapshots": len(t.metadata.snapshots),
                         "current_snapshot_id": snap.snapshot_id if snap else None,
                         "rows": int(snap.summary["total-records"]) if snap and snap.summary else 0,
@@ -274,6 +279,45 @@ class Catalog:
                 )
             spaces.append({"name": ".".join(ns), "tables": tables})
         return {"namespaces": spaces}
+
+    def _units(self) -> dict[str, dict[str, str]]:
+        """Per table, the unit the import found for a column (from the notes of each file's last import, so also for
+        tables imported before units were shown): {'shop.orders': {'total': '$'}}. A column whose files disagree has
+        none."""
+        found: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+        with closing(self._conn()) as conn:
+            rows = conn.execute(
+                "SELECT target_table, last_notes FROM data_sources WHERE last_notes IS NOT NULL "
+                "AND status NOT IN ('skipped', 'forgotten')"
+            ).fetchall()
+        for table, notes in rows:
+            for note in json.loads(notes):
+                m = UNIT_NOTE.match(note)
+                if m:
+                    unit = (
+                        m.group("cell") or m.group("csv") or ("fraction (0.25 means 25%)" if m.group("pct") else None)
+                    )
+                    found[str(table).lower()][m.group("col").lower()].add(unit)
+        return {t: {c: next(iter(u)) for c, u in cols.items() if len(u) == 1} for t, cols in found.items()}
+
+    def _first_line_columns(self, table: str, columns: list[str]) -> dict[str, str]:
+        """The columns the last import of every file of this table found filled only on the first line of each
+        group, with the key: {'Created at': 'Name'}. Files whose notes name such columns must agree (a file of
+        one-line orders names none, and proves nothing either way)."""
+        with closing(self._conn()) as conn:
+            kept = [
+                json.loads(r[0])
+                for r in conn.execute(
+                    "SELECT last_notes FROM data_sources WHERE target_table = ? AND last_notes IS NOT NULL "
+                    "AND status NOT IN ('skipped', 'forgotten')",
+                    (table,),
+                )
+            ]
+        per_file = [{k: v for n in notes for k, v in first_lines.read_note(n, columns).items()} for notes in kept]
+        per_file = [f for f in per_file if f]
+        if not per_file:
+            return {}
+        return {c: k for c, k in per_file[0].items() if all(f.get(c) == k for f in per_file[1:])}
 
     def _all_notes(self) -> list[dict]:
         with closing(self._conn()) as conn:
@@ -497,6 +541,8 @@ class Catalog:
         ns, tbl = split_name(name)
         t = self.iceberg.load_table((ns, tbl))
         blockers = self.push_blockers(name)
+        units = _units_of(self._units().get(f"{ns}.{tbl}".lower(), {}), t)
+        firsts = self._first_line_columns(f"{ns}.{tbl}", [f.name for f in t.schema().fields])
         return {
             "tags": [{"id": t["id"], "tag": t["tag"], "source": t["source"]} for t in self.list_tags(f"{ns}.{tbl}")],
             "notes": (page := self.list_notes(f"{ns}.{tbl}", notes_after, notes_limit)),
@@ -506,7 +552,15 @@ class Catalog:
             "push_blockers": blockers,
             "name": f"{ns}.{tbl}",
             "schema": [
-                {"name": f.name, "type": str(f.field_type), "required": f.required, "about": _about(f.doc)}
+                {
+                    "name": f.name,
+                    "type": str(f.field_type),
+                    "required": f.required,
+                    "about": _about(f.doc),
+                    **({"unit": units[f.name]} if f.name in units else {}),
+                    # filled only on the first line of each `Name` (the other lines of that Name leave it empty)
+                    **({"only_on_first_line_of": firsts[f.name]} if f.name in firsts else {}),
+                }
                 for f in t.schema().fields
             ],
             "snapshots": [
@@ -515,6 +569,7 @@ class Catalog:
                     "timestamp_ms": s.timestamp_ms,
                     "operation": s.summary.operation.value,
                     **_counts(s),
+                    **_version_files(s),
                 }
                 for s in t.metadata.snapshots
             ],
@@ -522,8 +577,12 @@ class Catalog:
             "details": self.details(f"{ns}.{tbl}"),
         }
 
-    def _write(self, name: str, data: pa.Table, mode: str, source_file: str | None = None) -> tuple[bool, int]:
-        """Write an Arrow table. Returns (created, rows). `source_file` replaces only that file's rows."""
+    def _write(
+        self, name: str, data: pa.Table, mode: str, source_file: str | None = None, files: list[str] | None = None
+    ) -> tuple[bool, int]:
+        """Write an Arrow table. Returns (created, rows). `source_file` replaces only that file's rows; `files` names
+        the file(s) the new version comes from (describe shows them with the version)."""
+        props = {FILES_PROPERTY: json.dumps(files)} if files else {}
         ns, tbl = split_name(name)
         self._ensure_namespace(ns)
         created = False
@@ -539,11 +598,11 @@ class Catalog:
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="Delete operation did not match any records")
             if source_file is not None:
-                table.overwrite(data, overwrite_filter=EqualTo(SOURCE_COLUMN, source_file))
+                table.overwrite(data, overwrite_filter=EqualTo(SOURCE_COLUMN, source_file), snapshot_properties=props)
             elif mode == "append":
-                table.append(data)
+                table.append(data, snapshot_properties=props)
             else:
-                table.overwrite(data)
+                table.overwrite(data, snapshot_properties=props)
         return created, data.num_rows
 
     def write_table(self, name: str, data: Any, mode: str = "overwrite") -> None:
@@ -1276,6 +1335,8 @@ class Catalog:
             notes = [*notes, *column_notes, *retype_notes]
             data, time_notes, fills = self._times(src, data, dict(zip(before, data.schema.names, strict=True)), moments)
             notes = [*notes, *time_notes]
+            if found := first_lines.first_line_columns(data):  # only a note: no value is filled in or changed
+                notes = [*notes, first_lines.note(*found)]
             if self._exists(target):
                 data = _empty_as_table(data, self.iceberg.load_table(split_name(target)).schema().as_arrow())
             if src["format"] in ("sqlite", "xlsx"):
@@ -1294,7 +1355,7 @@ class Catalog:
             if fills:
                 self._fill_local(target, fills)
             if plan is None:
-                created, rows = self._write(target, data, src["mode"], source_file)
+                created, rows = self._write(target, data, src["mode"], source_file, [_source_name(src)])
             else:
                 created, rows = False, self._write_plan(target, plan)
                 notes = [*notes, *plan.notes]
@@ -2296,20 +2357,21 @@ class Catalog:
         target = table.schema().as_arrow()
         keep = _align(plan.keep, table)
         mine = EqualTo(SOURCE_COLUMN, plan.file)
+        props = {FILES_PROPERTY: json.dumps([plan.file])}
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="Delete operation did not match any records")
             with table.transaction() as tx:
                 for f in plan.delete_all:
-                    tx.delete(EqualTo(SOURCE_COLUMN, f))
+                    tx.delete(EqualTo(SOURCE_COLUMN, f), snapshot_properties=props)
                 for f, keys in plan.delete.items():
-                    tx.delete(And(EqualTo(SOURCE_COLUMN, f), In(plan.key, keys)))
+                    tx.delete(And(EqualTo(SOURCE_COLUMN, f), In(plan.key, keys)), snapshot_properties=props)
                 if plan.keep_old:
                     mine = And(mine, NotIn(plan.key, plan.keep_old))
-                tx.delete(mine)
+                tx.delete(mine, snapshot_properties=props)
                 if keep.num_rows:
-                    tx.append(keep)
+                    tx.append(keep, snapshot_properties=props)
                 if plan.restore:
-                    tx.append(pa.Table.from_pylist(plan.restore, schema=target))
+                    tx.append(pa.Table.from_pylist(plan.restore, schema=target), snapshot_properties=props)
         with closing(self._conn()) as conn, conn:
             for sid, state in plan.states.items():
                 conn.execute("UPDATE data_sources SET repeats = ? WHERE id = ?", (json.dumps(state), sid))
@@ -3004,6 +3066,30 @@ def _counts(snapshot) -> dict:
         "deleted_records": int(props.get("deleted-records", 0)),
         "total_records": int(props.get("total-records", 0)),
     }
+
+
+# The import's notes that say a column's unit: one currency from the cell format (Excel), a currency sign removed
+# from the text (CSV), or percentages stored as fractions (Excel).
+UNIT_NOTE = re.compile(
+    r"column (?P<col>.+?): (?:amounts in (?P<cell>[^,]+?), from the cell format$"
+    r"|read as numbers \((?:[^)]*; )?the currency (?P<csv>\S+) removed[;)]"
+    r"|(?P<pct>percentages), stored as fractions)"
+)
+
+
+def _units_of(units: dict[str, str], t) -> dict[str, str]:
+    """`units` (lower-case column names) with the table's own column names."""
+    return {f.name: units[f.name.lower()] for f in t.schema().fields if f.name.lower() in units}
+
+
+def _version_files(snapshot) -> dict:
+    """The file(s) whose import wrote this version, when the import recorded them (older versions have none)."""
+    props = snapshot.summary.additional_properties if snapshot.summary else {}
+    try:
+        files = json.loads(props[FILES_PROPERTY])
+    except (KeyError, ValueError):
+        return {}
+    return {"files": files} if isinstance(files, list) else {}
 
 
 def _source_dict(row) -> dict:
