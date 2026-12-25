@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type Author, type Details, type Explore, type Note, type Sample, type TableInfo } from "./api";
-import { Badge, DataTable, ErrorNote, statusTone, statusWords, typeWords } from "./components";
+import { Badge, DataTable, EMPTY_TABLE, ErrorNote, statusTone, statusWords, typeWords } from "./components";
 import { bytes, fileName, partName, plural } from "./format";
 import { Icon } from "./icons";
 import { importNotes } from "./importNotes";
@@ -175,7 +175,7 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
         {tab === "rows" &&
           (sample ? (
             <>
-              <DataTable caption="Rows" columns={sample.columns} types={sample.types} rows={sample.rows} />
+              <DataTable caption="Rows" columns={sample.columns} types={sample.types} rows={sample.rows} empty={EMPTY_TABLE} />
               <p className="muted small">
                 Showing {plural(sample.rows.length, "row")}
                 {current ? ` of ${current.total_records.toLocaleString()}` : ""}. To see, filter or add up all rows, {link(`/queries?table=${encodeURIComponent(info.name)}`, "open it in Queries")}.

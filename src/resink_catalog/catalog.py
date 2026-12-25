@@ -32,6 +32,8 @@ from .home import default_home, ensure_home, init_db
 from .lock import CatalogLock
 from .query import cancel_query, column_types, json_value, query_arrow, run_query
 from .readers import (
+    DETAILS,
+    INTO_NEW,
     PACKAGE_SUFFIXES,
     XLSX_SUFFIXES,
     Decisions,
@@ -668,9 +670,11 @@ class Catalog:
         as_of: dict[str, int] | None = None,
         timeout: float | None = None,
         memory_limit: str | None = None,
+        with_empty: bool = False,
     ) -> dict:
         """`as_of` maps 'namespace.table' to a snapshot id: the query then reads that table as it was then.
-        `timeout` and `memory_limit` bound a query from an AI tool (see query.py)."""
+        `timeout` and `memory_limit` bound a query from an AI tool (see query.py). `with_empty` adds
+        `empty_tables`, the data sets read that have no rows at all."""
         return run_query(
             self.iceberg,
             sql,
@@ -680,6 +684,7 @@ class Catalog:
             as_of=as_of,
             timeout=timeout,
             memory_limit=memory_limit,
+            with_empty=with_empty,
         )
 
     def query_csv(
@@ -1254,12 +1259,12 @@ class Catalog:
         if choice not in ("day_first", "month_first"):
             raise ImportErrorForUser(
                 "choose day_first or month_first; a column cannot change between text and dates in a table that "
-                "exists: drop the table and import again to choose differently"
+                f"exists; to choose differently, {INTO_NEW}"
             )
         if answered[column]["order"] == "text":
             raise ImportErrorForUser(
                 f"column {column} is kept as text; a column cannot change between text and dates in a table that "
-                "exists: drop the table and import again to choose differently"
+                f"exists; to choose differently, {INTO_NEW}"
             )
         for s in self._scope_sources(src):  # the data outranks an answer
             u = (s["date_basis"] or {}).get(column) or {}
@@ -1404,10 +1409,12 @@ class Catalog:
         except ReadError as e:
             return self._finish(src, "error", error=str(e))
         except Exception as e:  # a schema clash or Iceberg refusal: report it on the source, keep going
-            hint = ""
-            if "type" in str(e).lower() and self._exists(target):
-                hint = " (a column type cannot change on a table that already exists: drop the table and import again)"
-            return self._finish(src, "error", error=f"{type(e).__name__}: {e}{hint}")
+            kept = f" {target} is kept as it was." if self._exists(target) else ""
+            return self._finish(
+                src,
+                "error",
+                error=f"{_source_name(src)} could not be imported.{kept}{DETAILS}{type(e).__name__}: {e}",
+            )
         result = self._finish(
             src,
             "created" if created else "updated",
@@ -1692,6 +1699,8 @@ class Catalog:
             if new is None and pa.types.is_decimal(old) and pa.types.is_floating(f.type):
                 approx.append((f.name, old))  # never rounded into the decimal column: the file waits
                 continue
+            if new is None and _is_text(f.type) and not _is_text(old):
+                raise ReadError(_misfit(src, f.name, data.column(f.name), old, target))
             if new is None:
                 continue  # no type keeps every value: as before (text stays text, with a note)
             i = data.schema.get_field_index(f.name)
@@ -1811,8 +1820,7 @@ class Catalog:
                 data = data.set_column(i, pa.field(col, pa.string()), text)
                 notes.append(
                     f"column {col}: kept as text, as it is in the table {target}, although its values are times "
-                    f"with a UTC offset (for example {text[0].as_py()!r}); to store the times, drop the table and "
-                    "import again"
+                    f"with a UTC offset (for example {text[0].as_py()!r}); to store the times, {INTO_NEW}"
                 )
                 continue
             moment = theirs.get(col) or free_name(f"{col} (UTC)", taken)
@@ -3293,6 +3301,66 @@ def _ever_valued(table, col: str) -> bool:
         if v.get(fid, 0) > n.get(fid, 0):
             return True
     return False
+
+
+def _is_text(t: pa.DataType) -> bool:
+    return pa.types.is_string(t) or pa.types.is_large_string(t)
+
+
+TYPE_AS_WORDS = (
+    (pa.types.is_decimal, "an amount"),
+    (pa.types.is_integer, "a whole number"),
+    (pa.types.is_floating, "a number"),
+    (pa.types.is_date, "a date"),
+    (pa.types.is_timestamp, "a date and time"),
+    (pa.types.is_boolean, "yes or no"),
+)
+
+
+def _fits(value: str, t: pa.DataType) -> bool:
+    try:
+        cast = pa.array([value.strip()]).cast(t)
+    except (pa.ArrowInvalid, pa.ArrowNotImplementedError, ValueError):
+        return False
+    return cast.null_count == 0
+
+
+def _misfit(src, col: str, values, t: pa.DataType, target: str) -> str:
+    """The plain sentence for a file whose column holds a value the data set's type cannot take: the first such
+    value and where it is (the line of a CSV file, otherwise its row among the data)."""
+    name = _source_name(src)
+    what = next((w for test, w in TYPE_AS_WORDS if test(t)), type_name(t))
+    for i, v in enumerate(values.to_pylist()):
+        if v is not None and not _fits(v, t):
+            where = _csv_line(Path(src["path"]), col, v) if src["format"] == "csv" else None
+            at = f"line {where}" if where else f"row {i + 1} of its data"
+            return (
+                f'{name}, {at}: "{v}" is not {what} ({col}). {target} is kept as it was. '
+                "Correct the file and import again."
+            )
+    return f"{name}: column {col} does not fit {target}, which is kept as it was. Correct the file and import again."
+
+
+def _csv_line(path: Path, col: str, value: str) -> int | None:
+    """The line of a CSV file where the column `col` holds `value` first (None when it cannot be told)."""
+    import csv
+
+    try:
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|")
+    except (OSError, csv.Error):
+        dialect = csv.excel
+    reader = csv.reader(text.splitlines(), dialect)
+    idx = None
+    for row in reader:
+        cells = [c.strip() for c in row]
+        if idx is None:
+            if col in cells:
+                idx = cells.index(col)
+            continue
+        if idx < len(cells) and cells[idx] == value.strip():
+            return reader.line_num
+    return None
 
 
 def _plain_timestamp(t: pa.DataType) -> bool:

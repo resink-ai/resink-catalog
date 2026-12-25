@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, type Explore, type QueryResult, type SavedQuery } from "./api";
 import { Chart } from "./Chart";
 import { plural } from "./format";
-import { DataTable, ErrorNote } from "./components";
+import { DataTable, EMPTY_TABLE, ErrorNote } from "./components";
 import { Editor, type EditorHandle } from "./Editor";
 import { addHistory, clearHistory, ident, loadHistory, loadTabs, newTab, qualified, saveTabs, type HistoryItem, type Tab } from "./sqlStore";
 import { groupSaved, starters } from "./starters";
@@ -407,8 +407,23 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
           </button>
         )}
         {result && showChart && result.rows.length > 0 && <Chart result={result} />}
-        {result && <DataTable caption="Query result" columns={result.columns} types={result.types} rows={result.rows} />}
+        {result && (
+          <DataTable
+            caption="Query result"
+            columns={result.columns}
+            types={result.types}
+            rows={result.rows}
+            empty={emptyWords(result.empty_tables ?? [])}
+          />
+        )}
       </div>
     </div>
   );
+}
+
+/** No row from a data set with rows is a filter without a hit; from an empty data set it is that data set's state. */
+export function emptyWords(empty: string[]): string {
+  if (empty.length === 0) return "No row matches.";
+  if (empty.length === 1) return EMPTY_TABLE.replace("This data set", empty[0]);
+  return `${empty.join(", ")} have no rows. Their files had only column names.`;
 }

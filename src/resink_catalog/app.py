@@ -288,7 +288,7 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
 
     @app.post("/api/v1/query")
     def query(body: QueryBody) -> dict:
-        return catalog().query_json(body.sql, body.limit, body.namespace, body.query_id, body.as_of)
+        return catalog().query_json(body.sql, body.limit, body.namespace, body.query_id, body.as_of, with_empty=True)
 
     @app.post("/api/v1/query/csv")
     def query_csv(body: QueryBody) -> Response:

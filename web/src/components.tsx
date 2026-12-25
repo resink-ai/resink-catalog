@@ -21,7 +21,11 @@ export function columnKinds(columns: string[], rows: unknown[][]): ("num" | "dat
 
 /** A table of rows. A cell is right aligned when it is a number or a date, or when `types` says its column is a number
  * (an exact amount comes as text). */
-export function DataTable({ columns, rows, caption, types }: { columns: string[]; rows: unknown[][]; caption?: string; types?: string[] }) {
+/** What an empty data set says: its rows are not lost, its file had none. */
+export const EMPTY_TABLE = "This data set has no rows. Its file had only column names.";
+
+/** `empty` says why there are no rows: an empty data set, or a filter without a hit. */
+export function DataTable({ columns, rows, caption, types, empty = "No rows." }: { columns: string[]; rows: unknown[][]; caption?: string; types?: string[]; empty?: string }) {
   if (columns.length === 0) return <p className="muted">No columns.</p>;
   const kinds = columnKinds(columns, rows);
   return (
@@ -49,16 +53,38 @@ export function DataTable({ columns, rows, caption, types }: { columns: string[]
           ))}
         </tbody>
       </table>
-      {rows.length === 0 && <p className="muted pad">No rows.</p>}
+      {rows.length === 0 && <p className="muted pad">{empty}</p>}
     </div>
+  );
+}
+
+/** The engine's errors say it in a plain sentence first; its own words (for a question to support) follow `DETAILS`. */
+const DETAILS = "\nDetails: ";
+
+/** An error in plain words; the engine's own words, when it gave them, under Details. */
+export function ErrorText({ text }: { text: string }) {
+  const at = text.indexOf(DETAILS);
+  if (at < 0) return <>{text}</>;
+  return (
+    <>
+      {text.slice(0, at)}
+      <details className="small">
+        <summary>Details</summary>
+        {text.slice(at + DETAILS.length)}
+      </details>
+    </>
   );
 }
 
 export function ErrorNote({ error }: { error: string | null }) {
   return error ? (
-    <p role="alert" className="error">
-      {error}
-    </p>
+    <div role="alert" className="error">
+      {error.split("\n\n").map((part, i) => (
+        <p key={i}>
+          <ErrorText text={part} />
+        </p>
+      ))}
+    </div>
   ) : null;
 }
 
@@ -80,7 +106,7 @@ const STATUS_WORDS: Record<string, string> = {
   imported: "Imported",
   proposed: "Not imported yet",
   waiting: "Waiting for you",
-  error: "Couldn't read",
+  error: "Not imported",
   clash: "Name taken twice",
   changed: "Changed",
   skipped: "Left aside",

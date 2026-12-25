@@ -8,12 +8,14 @@ import threading
 import time
 from contextlib import closing
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import duckdb
 import pyarrow as pa
 
 from .query import column_types, json_value
+from .readers import file_hash
 from .store import split_name
 
 if TYPE_CHECKING:
@@ -41,15 +43,34 @@ def _now() -> str:
 
 
 def modified_since_import(s: dict) -> bool:
-    """An imported file whose modification time is later than its import: the table does not reflect it any more."""
-    if s["status"] != "imported" or not s["last_import"]:
+    """An imported file whose content is no longer what was imported: the table does not reflect it any more. A file
+    saved again with the same content is not changed; one saved within the second it was imported is (its time is
+    the same to the second, so its content decides). Only a file whose time is not before the import is read; its
+    hash is kept for its size and time, so it is read once."""
+    if s["status"] != "imported" or not s["last_import"] or not s.get("content_hash"):
         return False
     try:
-        modified = datetime.fromtimestamp(os.stat(s["path"]).st_mtime, timezone.utc)
+        st = os.stat(s["path"])
     except OSError:
         return False
-    # last_import is stored to the second: a file written in the second it was imported is not "changed since"
-    return modified.replace(microsecond=0) > datetime.fromisoformat(s["last_import"])
+    modified = datetime.fromtimestamp(st.st_mtime, timezone.utc).replace(microsecond=0)
+    if modified < datetime.fromisoformat(s["last_import"]):
+        return False
+    key = (s["path"], st.st_size, st.st_mtime_ns)
+    with _hash_lock:
+        digest = _hashes.get(key)
+    if digest is None:
+        try:
+            digest = file_hash(Path(s["path"]))
+        except OSError:
+            return False
+        with _hash_lock:
+            _hashes[key] = digest
+    return digest != s["content_hash"]
+
+
+_hashes: dict[tuple[str, int, int], str] = {}
+_hash_lock = threading.Lock()
 
 
 def annotate_sources(sources: list[dict]) -> list[dict]:

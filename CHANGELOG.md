@@ -11,6 +11,14 @@
   answer, and the answer holds for that content of the file only. CSV, Parquet, Excel sheets and SQLite tables alike.
 - **A column that held values keeps its type**, also when it is empty now: only a column that never had a value
   takes the type of the first values that come.
+- **Errors say it in a plain sentence first.** A value that does not fit its column names the file, the line and
+  the value: `orders.csv, line 3: "abc" is not an amount (amount_usd). shop.orders is kept as it was. Correct the
+  file and import again.` An unreadable file: `orders.csv could not be read as a CSV file.` (also Parquet and
+  SQLite). The engine's own words follow after `\nDetails: `. No error advises dropping a data set any more.
+- **Query results name the data sets that have no rows at all**: `empty_tables` in `POST /api/v1/query` (not in
+  the MCP tool `query_sql`).
+- **A file is "changed" only when its content is**: a file saved again with the same content is no longer marked
+  changed, and one written in the second it was imported is compared by its content.
 - **Amounts are exact decimals.** A number column with a fraction of at most 4 digits (`12.50`, `$1,234.50`) is now
   stored as `decimal(P,S)` instead of a double. Tables made by an earlier version keep their doubles.
 - **Query results name the column types.** `POST /api/v1/query`, the MCP tool `query_sql`, table samples

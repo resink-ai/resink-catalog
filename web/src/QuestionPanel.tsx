@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type ImportResult, type Question, type Source } from "./api";
-import { Badge, ErrorNote } from "./components";
+import { Badge, ErrorNote, ErrorText } from "./components";
 import { bookLines, plural, sourceName } from "./format";
 import { dataChanged } from "./Health";
 import { splitName } from "./TablesView";
@@ -33,7 +33,11 @@ export function AnswerResults({ results, go }: { results: ImportResult[]; go: (t
                 </a>
               </>
             )}
-            {r.error && <div className="muted small">{r.error}</div>}
+            {r.error && (
+              <div className="muted small">
+                <ErrorText text={r.error} />
+              </div>
+            )}
             {r.outcome === "waiting" && (
               <div>
                 <a href={questionLink(r.source_id)} onClick={(e) => { e.preventDefault(); go(questionLink(r.source_id)); }}>

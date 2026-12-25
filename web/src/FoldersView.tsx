@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, changedTypes, TYPE_NAMES, type ImportResult, type Preview, type Question, type Root, type Source } from "./api";
-import { Badge, DataTable, ErrorNote, statusTone, statusWords, typeWords } from "./components";
+import { Badge, DataTable, ErrorNote, ErrorText, statusTone, statusWords, typeWords } from "./components";
 import { bookLines, fileName, isWorkbook, memberWords, partsWords, plural, sourceName } from "./format";
 import { addPlace, useDroppedPaths } from "./desktop";
 import { dataChanged } from "./Health";
@@ -42,12 +42,14 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [loaded, setLoaded] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
       const [r, s] = await Promise.all([api.roots(), api.sources()]);
       setRoots(r);
       setSources(s);
+      setLoaded(true);
       dataChanged();
     } catch (e) {
       setError((e as Error).message);
@@ -62,10 +64,17 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
     const waiting = results.filter((r) => r.outcome === "waiting");
     const skipped = results.filter((r) => r.outcome === "skipped");
     const kept = results.filter((r) => r.outcome === "kept");
+    const same = results.filter((r) => r.outcome === "unchanged");
     const changed = results.flatMap((r) => (r.notes ?? []).map((n) => `${r.table}: ${n}`));
     const books = bookLines(results);
+    const imported = results.length - failed.length - waiting.length - skipped.length - kept.length - same.length;
+    // the same content again is no import and no failure: say only that, once
+    const head =
+      same.length === results.length
+        ? "Already up to date"
+        : `${imported} imported, ${failed.length} failed` + (same.length ? `, ${same.length} already up to date` : "");
     setNotice(
-      `${results.length - failed.length - waiting.length - skipped.length - kept.length} imported, ${failed.length} failed` +
+      head +
         (kept.length ? `, ${kept.length} kept as ${kept.length === 1 ? "it was" : "they were"}` : "") +
         (waiting.length ? `, ${waiting.length} waiting for your answer (below)` : "") +
         (skipped.length ? `, ${skipped.length} left aside` : "") +
@@ -73,7 +82,8 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
         (books.length ? `\n${books.join("\n")}` : "") +
         (changed.length ? `\n${changed.join("\n")}` : ""),
     );
-    setError(failed.length ? failed.map((f) => `${sourceName(f.path, f.member)}: ${f.error}`).join("\n") : null);
+    // the engine's sentence names the file; each error is its own paragraph, its engine words under Details
+    setError(failed.length ? failed.map((f) => (f.error?.includes(fileName(f.path)) ? f.error : `${sourceName(f.path, f.member)}: ${f.error}`)).join("\n\n") : null);
   };
 
   const guard = async (fn: () => Promise<void>) => {
@@ -118,7 +128,8 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
       <PathChooser onPath={(p, kind) => addPaths([p], kind)} busy={busy} label="Folder on this computer" placeholder="/home/me/exports" submit="Find files" />
       {notice && <p role="status" className="notice" style={{ whiteSpace: "pre-line" }}>{notice}</p>}
       <ErrorNote error={error} />
-      {roots.length === 0 && <p className="muted">No folders added yet. Add a folder of Excel, CSV, Parquet or SQLite files.</p>}
+      {!loaded && !error && <p className="muted">Loading…</p>}
+      {loaded && roots.length === 0 && <p className="muted">No folders added yet. Add a folder of Excel, CSV, Parquet or SQLite files.</p>}
       {roots.map((root) => {
         const all = sources.filter((s) => inFolder(s, root));
         const mine = all.filter((s) => s.status !== "skipped");
@@ -176,7 +187,11 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
               {s.status === "waiting" && s.question ? (
                 <AnswerQuestion source={s} question={s.question} disabled={busy} onAnswer={(choice) => void guard(async () => summarize(await api.answer(s.id, choice)))} />
               ) : (
-                s.error && <div className="muted small">{s.error}</div>
+                s.error && (
+                  <div className="muted small">
+                    <ErrorText text={s.error} />
+                  </div>
+                )
               )}
             </td>
             <td>
@@ -285,7 +300,7 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
                           {g.rows.map((s) => (
                             <li key={s.id} className={s.id === focus ? "focused" : undefined}>
                               {isWorkbook(s.path) ? "Sheet" : "Table"} {memberWords(s.member ?? "")}
-                              {s.error && <span className="muted small">: {s.error}</span>}
+                              {s.error && <span className="muted small">: <ErrorText text={s.error} /></span>}
                             </li>
                           ))}
                         </ul>
@@ -294,7 +309,7 @@ export function FoldersView({ go, search = "" }: { go: (to: string) => void; sea
                       g.rows.map((s) => (
                         <li key={s.id} className={s.id === focus ? "focused" : undefined}>
                           <code>{s.path.slice(root.path.length + 1)}</code>
-                          {s.error && <span className="muted small">: {s.error}</span>}
+                          {s.error && <span className="muted small">: <ErrorText text={s.error} /></span>}
                         </li>
                       ))
                     ),

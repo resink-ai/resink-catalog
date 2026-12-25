@@ -150,7 +150,9 @@ def test_sources_say_which_files_changed_since_the_import(home, tmp_path):
     cat.import_folder(d)
     cat.close()
     later = time.time() + 3600
+    (d / "b.csv").write_text("x\n2\n")
     os.utime(d / "b.csv", (later, later))
+    os.utime(d / "a.csv", (later, later))  # saved again with the same content: not changed
     api = TestClient(create_app("t0k", home), base_url="http://127.0.0.1:8765", headers=H)
     by = {Path(s["path"]).name: s for s in api.get("/api/v1/sources").json()}
     assert by["a.csv"]["changed_since_import"] is False and by["b.csv"]["changed_since_import"] is True
@@ -159,9 +161,9 @@ def test_sources_say_which_files_changed_since_the_import(home, tmp_path):
     assert item["id"] == by["b.csv"]["id"]  # the overview and Folders agree on which file
 
 
-def test_a_file_written_in_the_second_it_was_imported_is_not_reported_as_changed(home, tmp_path):
-    """The import time is kept to the second; the file's time is not. Without care a file imported right after it was
-    written looks modified (found when the sources test failed one run in three)."""
+def test_a_file_written_in_the_second_it_was_imported_is_changed_only_when_its_content_is(home, tmp_path):
+    """The import time is kept to the second; the file's time is not. So the content decides: a file imported right
+    after it was written is not changed, and one saved again within that second with other content is."""
     d = tmp_path / "d"
     d.mkdir()
     (d / "a.csv").write_text("x\n1\n")
@@ -176,6 +178,9 @@ def test_a_file_written_in_the_second_it_was_imported_is_not_reported_as_changed
     os.utime(d / "a.csv", (stamp + 0.9, stamp + 0.9))
     assert flag() is False
     os.utime(d / "a.csv", (stamp + 2, stamp + 2))
+    assert flag() is False  # the same content, saved again
+    (d / "a.csv").write_text("x\n2\n")
+    os.utime(d / "a.csv", (stamp + 0.5, stamp + 0.5))  # other content within the same second
     assert flag() is True
 
 

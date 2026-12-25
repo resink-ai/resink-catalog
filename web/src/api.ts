@@ -210,7 +210,8 @@ export type BackupCheck = { created_at: string; data_sets: number | null; files:
 export type Restored = { restored: BackupCheck; moved_aside: SetAside | null };
 /** `types` names each column's type (`long`, `double`, `decimal(18,2)`, `string`, ...). An exact amount (a decimal)
  * comes as text, such as "19.99", so it stays exact; its type says it is a number. */
-export type QueryResult = { columns: string[]; types?: string[]; rows: unknown[][]; truncated: boolean };
+/** `empty_tables`: the data sets the query read that have no rows at all (so no row is not a filter without a hit). */
+export type QueryResult = { columns: string[]; types?: string[]; rows: unknown[][]; truncated: boolean; empty_tables?: string[] };
 
 export const TYPE_NAMES = ["string", "long", "double", "boolean", "date", "timestamp"] as const;
 

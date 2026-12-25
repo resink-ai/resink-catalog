@@ -479,6 +479,7 @@ def query_arrow(
         refs, ctes = _table_refs(con, sql)
         needed, unqualified = _resolve(catalog, refs, ctes, namespace)
         stop_if_cancelled()
+        empty: list[str] = []  # the tables the query read that have no rows: "no rows at all", not "no row matches"
         for i, ident in enumerate(needed):  # only the tables the query names are read
             stop_if_cancelled()
             ns, name = ident
@@ -486,9 +487,10 @@ def query_arrow(
             tbl = catalog.load_table(ident)
             if snapshot is not None and tbl.snapshot_by_id(int(snapshot)) is None:
                 raise QueryError(f"{ns}.{name} has no snapshot {snapshot}")
-            con.register(
-                f"_src{i}", (tbl.scan(snapshot_id=int(snapshot)) if snapshot is not None else tbl.scan()).to_arrow()
-            )
+            rows = (tbl.scan(snapshot_id=int(snapshot)) if snapshot is not None else tbl.scan()).to_arrow()
+            if rows.num_rows == 0:
+                empty.append(f"{ns}.{name}")
+            con.register(f"_src{i}", rows)
             con.execute(f'CREATE SCHEMA IF NOT EXISTS "{ns}"')
             con.execute(f'CREATE VIEW "{ns}"."{name}" AS SELECT * FROM _src{i}')
         stop_if_cancelled()  # the last table may have loaded while the cancel arrived
@@ -501,7 +503,7 @@ def query_arrow(
             stop_if_cancelled()
             result = con.sql(text).to_arrow_table()
             stop_if_cancelled()  # a cancel that landed between the last check and the start is still reported
-            return result
+            return result.replace_schema_metadata({**(result.schema.metadata or {}), EMPTY_KEY: json.dumps(empty)})
         except duckdb.InterruptException as e:
             raise QueryError(timeout_text(timeout) if timed_out.is_set() else "query cancelled") from e
         except duckdb.OutOfMemoryException as e:
@@ -571,6 +573,9 @@ def column_types(schema: pa.Schema) -> list[str]:
     return out
 
 
+EMPTY_KEY = b"resink.empty_tables"
+
+
 def run_query(
     catalog: IcebergCatalog,
     sql: str,
@@ -580,8 +585,10 @@ def run_query(
     as_of: dict[str, int] | None = None,
     timeout: float | None = None,
     memory_limit: str | None = None,
+    with_empty: bool = False,
 ) -> dict[str, Any]:
-    """JSON-friendly result for the HTTP API: at most `limit` rows, `truncated` says if there were more."""
+    """JSON-friendly result for the HTTP API: at most `limit` rows, `truncated` says if there were more;
+    `with_empty` adds `empty_tables`."""
     as_of = {k.lower(): v for k, v in (as_of or {}).items()}
     table = query_arrow(catalog, sql, limit + 1, namespace, query_id, as_of, timeout, memory_limit)
     rows = table.to_pylist()
@@ -591,4 +598,6 @@ def run_query(
         # decimals as text ("19.99"): a JSON number would be a double, and exact amounts would not stay exact
         "rows": jsonable_encoder([[json_value(v) for v in r.values()] for r in rows[:limit]]),
         "truncated": len(rows) > limit,
+        # for the page: the data sets the query read that have no rows at all (no row is then not "no row matches")
+        **({"empty_tables": json.loads((table.schema.metadata or {}).get(EMPTY_KEY, b"[]"))} if with_empty else {}),
     }
