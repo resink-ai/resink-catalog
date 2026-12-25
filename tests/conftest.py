@@ -78,6 +78,16 @@ def cred_dir(tmp_path, monkeypatch):
 
 
 @pytest.fixture
+def invited(cred_dir):
+    """An invitation to the cloud preview, as Settings or `resink-catalog invitation` adds it."""
+    from fake_cloud import INVITED
+
+    from resink_catalog.cloud.invitation import save_invitation
+
+    return save_invitation(INVITED)
+
+
+@pytest.fixture
 def store(cred_dir) -> FileStore:
     return FileStore(cred_dir)
 

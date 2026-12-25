@@ -124,11 +124,15 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
   const [sample, setSample] = useState<Sample | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [sampleError, setSampleError] = useState<string | null>(null); // the rows could not be read: the rest of the page still works
+  const [invited, setInvited] = useState(false); // the Cloud tab exists only in an app with a cloud invitation
   const reload = () => api.table(name).then(setInfo).catch((e) => setError(e.message));
 
   useEffect(() => {
     api.table(name).then(setInfo).catch((e) => setError(e.message));
   }, [name]);
+  useEffect(() => {
+    api.cloud().then((c) => setInvited(c.invited), () => setInvited(false));
+  }, []);
   useEffect(() => {
     if (tab === "rows" && !sample && !sampleError) api.sample(name).then(setSample).catch((e) => setSampleError(e.message));
   }, [tab, sample, sampleError, name]);
@@ -165,7 +169,7 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
       <div className="obj-body">
       <div className="obj-main">
       <div role="tablist" aria-label="Data set views" className="tabs">
-        {TABS.map(([t, label]) => (
+        {TABS.filter(([t]) => t !== "cloud" || invited).map(([t, label]) => (
           <button key={t} role="tab" aria-selected={tab === t} onClick={() => setTab(t)}>
             {t === "notes" ? `${label} (${info.notes_total})` : label}
           </button>
@@ -193,7 +197,7 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
             <ForDevelopers info={info} />
           </>
         )}
-        {tab === "cloud" && <PushPanel name={info.name} blockers={info.push_blockers} />}
+        {tab === "cloud" && invited && <PushPanel name={info.name} blockers={info.push_blockers} />}
         {tab === "profile" && <ProfilePanel name={info.name} />}
         {tab === "versions" && <Versions name={info.name} snapshots={info.snapshots} go={go} />}
         {tab === "notes" && <Annotations info={info} onChange={() => void reload()} />}

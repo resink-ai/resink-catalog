@@ -16,7 +16,7 @@ H = {"Authorization": "Bearer t0k"}
 
 
 @pytest.fixture
-def web(home, cloud, store, cred_dir, monkeypatch):
+def web(home, cloud, store, cred_dir, invited, monkeypatch):
     monkeypatch.setenv("RESINK_ACCOUNTS_URL", ACCOUNTS)
     monkeypatch.setenv("RESINK_PUSH_URL", PUSH)
     monkeypatch.setattr(cloud_ui, "CLOUD_TRANSPORT", cloud.transport())

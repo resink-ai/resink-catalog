@@ -135,9 +135,12 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--home", type=Path, default=None, help="data directory")
     c.add_argument("--min-age-hours", type=float, default=24, help="leave younger files alone (default 24)")
     c.add_argument("--dry-run", action="store_true", help="only list the files")
-    li = sub.add_parser("login", help="sign this computer in to Resink cloud (opens the browser)")
-    li.add_argument("--accounts-url", help="accounts service (default $RESINK_ACCOUNTS_URL, else production)")
-    li.add_argument("--push-url", help="push receiver (default $RESINK_PUSH_URL, else production)")
+    inv = sub.add_parser("invitation", help="add the address from a cloud preview invitation (https)")
+    inv.add_argument("url", nargs="?", help="the invited address")
+    inv.add_argument("--remove", action="store_true", help="remove the invitation (sign out first)")
+    li = sub.add_parser("login", help="sign this computer in to the cloud preview (opens the browser)")
+    li.add_argument("--accounts-url", help="sign-in address (default $RESINK_ACCOUNTS_URL, else the invited address)")
+    li.add_argument("--push-url", help="sending address (default $RESINK_PUSH_URL, else the invited address)")
     li.add_argument("--workspace", help="target cloud workspace id (default: the one chosen in the browser)")
     li.add_argument("--no-browser", action="store_true", help="only print the sign-in URL")
     lo = sub.add_parser("logout", help="revoke this computer's sign-in and delete the local tokens")
@@ -508,14 +511,48 @@ def _confirm_cost(admission: dict) -> bool:
     return input("Continue? [y/N] ").strip().lower() in ("y", "yes")
 
 
+def invitation_command(args) -> int:
+    from .cloud.invitation import invited_address, remove_invitation, save_invitation
+    from .cloud.signin import Device
+
+    def signed_in() -> bool:
+        try:
+            Device.load()
+        except Exception:
+            return False
+        return True
+
+    if args.remove or not args.url:
+        current = invited_address()
+        if not args.remove:
+            print(f"invitation: {current}" if current else "no invitation")
+            return 0
+        if current and signed_in():
+            print("Sign out before you remove the invitation: resink-catalog logout", file=sys.stderr)
+            return 1
+        remove_invitation()
+        print("invitation removed")
+        return 0
+    if invited_address() and signed_in():
+        print("Sign out before you change the invitation: resink-catalog logout", file=sys.stderr)
+        return 1
+    url = save_invitation(args.url)
+    print(f"invitation added for {url}; sign in with: resink-catalog login")
+    return 0
+
+
 def cloud_command(args) -> int:
     from .cloud.http import CloudError
+    from .cloud.invitation import require_invitation
     from .cloud.signin import Device, login, logout
 
     def err(line: str) -> None:
         print(line, file=sys.stderr, flush=True)
 
     try:
+        if args.command == "invitation":
+            return invitation_command(args)
+        require_invitation()
         if args.command == "login":
             d = login(
                 args.accounts_url,
@@ -591,7 +628,7 @@ def connect_command(args: argparse.Namespace) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.command in ("login", "logout", "push"):
+    if args.command in ("invitation", "login", "logout", "push"):
         return cloud_command(args)
     if args.command == "agent-kit":
         from . import agent_kit

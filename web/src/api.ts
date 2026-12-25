@@ -66,12 +66,17 @@ export type Details = {
   superseded?: string | null; // "no longer updated since ...; its files now go to ..."
   last_import_notes?: { source_id: number; file: string; at: string | null; notes: string[] }[]; // kept in catalog.db
 };
+/** Without an invitation the app says only `{ invited: false, signed_in: false }`: the cloud is off, and nothing
+ * below is sent. */
 export type CloudStatus = {
+  invited: boolean;
+  invitation?: string;
   signed_in: boolean;
   reason?: string;
   problem?: string | null;
   device_id?: string;
   org_id?: string;
+  organisation_name?: string | null; // from the service's limits answer; absent from an older service
   workspaces?: { id: string; name: string; default?: boolean }[];
   target_workspace_id?: string | null;
   accounts_url?: string | null;
@@ -287,6 +292,8 @@ export const api = {
   aiActivity: () => call<AiActivity>("GET", "/api/v1/ai/activity?limit=20"),
   tables: () => call<TableSummary[]>("GET", "/api/v1/tables"),
   cloud: () => call<CloudStatus>("GET", "/api/v1/cloud"),
+  invite: (url: string) => call<CloudStatus>("POST", "/api/v1/cloud/invitation", { url }),
+  uninvite: () => call<CloudStatus>("DELETE", "/api/v1/cloud/invitation"),
   cloudLogin: (workspace?: string) => call<CloudStatus["login"]>("POST", "/api/v1/cloud/login", workspace ? { workspace } : undefined),
   cloudLogout: (local = false) => call<{ signed_out: boolean }>("POST", "/api/v1/cloud/logout", { local }),
   pushState: (name: string) => call<PushState>("GET", `/api/v1/tables/${enc(name)}/push`),

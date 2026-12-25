@@ -44,7 +44,7 @@ test("a data set's page shows rows first, then columns in words, notes and versi
   });
   const { container } = render(<TableDetail name="shop.orders" />);
   expect(await screen.findByRole("heading", { name: "orders" })).toBeInTheDocument();
-  expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["Rows", "Columns", "Notes (0)", "Versions", "Data profile", "Cloud"]);
+  expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["Rows", "Columns", "Notes (0)", "Versions", "Data profile"]); // no invitation: no Cloud tab
   expect(await screen.findByRole("cell", { name: "ann" })).toBeInTheDocument(); // Rows is the first tab
   expect(container.querySelector(".obj-facts")).toHaveTextContent("4 rows");
   await userEvent.click(screen.getByRole("tab", { name: "Columns" }));
@@ -92,7 +92,7 @@ test("a column's unit shows where the column is listed", async () => {
 test("a data set that cannot be pushed says why under Cloud", async () => {
   routes({
     "GET /api/v1/tables/t": { ...info, push_ready: false, push_blockers: ["delete files"] },
-    "GET /api/v1/cloud": { signed_in: false, login: { state: "idle" } },
+    "GET /api/v1/cloud": { invited: true, invitation: "https://cloud.test", signed_in: false, login: { state: "idle" } },
     "GET /api/v1/tables/shop.orders/push": { table: "shop.orders", current_snapshot_id: "5", targets: [], job: null },
   });
   render(<TableDetail name="t" />);
@@ -615,4 +615,16 @@ test("an exact number is told apart from a number in the words for a type", asyn
   expect(typeWords("decimal(18,1)")).toBe("exact number, 1 decimal");
   expect(typeWords("decimal(38,0)")).toBe("exact whole number");
   expect(typeWords("double")).toBe("number");
+});
+
+test("without a cloud invitation a data set's page has no Cloud tab and no cloud words", async () => {
+  routes({
+    "GET /api/v1/cloud": { invited: false, signed_in: false },
+    "GET /api/v1/tables/shop.orders": info,
+    "GET /api/v1/tables/shop.orders/sample": { columns: ["id", "name"], rows: [[1, "ann"]] },
+  });
+  const { container } = render(<TableDetail name="shop.orders" />);
+  expect(await screen.findByRole("cell", { name: "ann" })).toBeInTheDocument();
+  await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(5));
+  expect(container.textContent).not.toMatch(/cloud|push|send/i);
 });

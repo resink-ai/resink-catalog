@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 import duckdb
 import pyarrow as pa
 
+from .cloud.invitation import invited_address
 from .query import column_types, json_value
 from .readers import file_hash
 from .store import split_name
@@ -105,7 +106,8 @@ def overview(cat: Catalog) -> dict:
     recent = sorted((s for s in sources if s["last_import"]), key=lambda s: s["last_import"], reverse=True)[:8]
     from .cloud.push import push_state
 
-    pushes = sorted(push_state(cat), key=lambda r: r["pushed_at"], reverse=True)[:8]
+    # without an invitation the cloud is off, and the first screen says nothing of it
+    pushes = sorted(push_state(cat), key=lambda r: r["pushed_at"], reverse=True)[:8] if invited_address() else []
     problems: list[dict] = []
 
     def add(kind: str, title: str, items: list[dict], link: str) -> None:

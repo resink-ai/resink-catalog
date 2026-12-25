@@ -16,7 +16,7 @@ test("Settings shows only what a person uses; the technical facts are under Adva
   routes({ "GET /api/v1/info": { name: "resink-catalog", version: "0.9.0" }, "GET /api/v1/backup": state(), "GET /api/v1/cloud": { signed_in: false, login: { state: "idle" } } });
   render(<Settings theme="system" setTheme={() => {}} />);
   expect(await screen.findByRole("heading", { name: "Backup" })).toBeInTheDocument();
-  expect(screen.queryByRole("heading", { name: "Cloud" })).not.toBeInTheDocument(); // not signed in: nothing to show
+  expect(screen.queryByRole("heading", { name: "Cloud preview" })).not.toBeInTheDocument(); // no invitation: no cloud card
   const advanced = screen.getByText("Advanced").closest("details")!;
   expect(advanced).not.toHaveAttribute("open");
   await waitFor(() => expect(within(advanced).getByText("Resink Local Catalog 0.9.0")).toBeInTheDocument());

@@ -18,6 +18,7 @@ from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
 from . import __version__, connect, insight, sample
 from .catalog import Catalog, ImportErrorForUser
 from .cloud.http import CloudError
+from .cloud.invitation import NotInvited
 from .cloud.ui import CloudUi
 from .home import default_home
 from .iceberg_rest import build_router
@@ -119,6 +120,10 @@ class AnswerBody(BaseModel):
 class ScanBody(BaseModel):
     apply: bool = False
     dropped: str | None = None  # 'reimport' or 'forget': what to do with sources whose table was dropped
+
+
+class InvitationBody(BaseModel):
+    url: str
 
 
 class LoginBody(BaseModel):
@@ -224,8 +229,9 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
 
     @app.exception_handler(CloudError)
     def _cloud_error(request: Request, exc: CloudError):
-        lines = exc.lines()
-        return JSONResponse({"detail": "\n".join(lines), "lines": lines}, status_code=400)
+        lines = [line.removeprefix("error: ") for line in exc.lines()]  # said on a page, not in a terminal
+        code = 404 if isinstance(exc, NotInvited) else 400
+        return JSONResponse({"detail": "\n".join(lines), "lines": lines}, status_code=code)
 
     @app.exception_handler(insight.InsightError)
     def _insight_error(request: Request, exc: insight.InsightError):
@@ -311,6 +317,15 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
     @app.get("/api/v1/cloud")
     def cloud_status() -> dict:
         return cloud.status()
+
+    @app.post("/api/v1/cloud/invitation")
+    def cloud_invite(body: InvitationBody) -> dict:
+        """Settings, "I have an invitation": the one cloud request an app without an invitation answers."""
+        return cloud.add_invitation(body.url)
+
+    @app.delete("/api/v1/cloud/invitation")
+    def cloud_uninvite() -> dict:
+        return cloud.remove_invitation()
 
     @app.post("/api/v1/cloud/login")
     def cloud_login(body: LoginBody | None = None) -> dict:

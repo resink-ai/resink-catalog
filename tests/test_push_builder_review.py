@@ -83,7 +83,7 @@ def test_the_cloud_table_name_follows_the_receiver():
     assert cloud_table_name("default", "orders") == "orders"
 
 
-def test_push_prints_the_cloud_table_name(cloud, catalog, capsys, monkeypatch, store, home):
+def test_push_prints_the_cloud_table_name(cloud, catalog, capsys, monkeypatch, store, home, invited):
     from fake_cloud import ACCOUNTS, PUSH, browser
 
     catalog.write_table(T, rows(50))

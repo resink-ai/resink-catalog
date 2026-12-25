@@ -34,7 +34,7 @@ type Pending = { kind: "backup"; path: string; check: BackupCheck } | { kind: "e
  * Back up now, to a folder the person chooses; restore a backup after saying exactly what is replaced; and the states
  * a restore moved aside, to go back to or to delete. No schedule yet.
  */
-export function Backup() {
+export function Backup({ cloud = false }: { cloud?: boolean }) {
   const [state, setState] = useState<BackupState | null>(null);
   const [busy, setBusy] = useState<string | null>(null); // what runs now, in words
   const [card, setCard] = useState<"backup" | "restore">("restore"); // where what runs now (or its error) shows
@@ -106,10 +106,10 @@ export function Backup() {
         <h3 id="backup">Backup</h3>
         <p>
           A backup is a copy of everything the app keeps: your data sets with all their earlier versions, the folders and files it knows, your answers to
-          its questions, notes, saved queries and what you pushed to the cloud.
+          its questions, notes, saved queries{cloud ? " and what you sent to the cloud" : ""}.
         </p>
         <p className="muted small">
-          Not in a backup: your original files (Excel, CSV and the others; keep them where they are), your cloud sign-in, and what only this browser
+          Not in a backup: your original files (Excel, CSV and the others; keep them where they are),{cloud ? " your cloud sign-in," : ""} and what only this browser
           remembers (open query tabs, query history).
         </p>
         <p role="note" className="note small">

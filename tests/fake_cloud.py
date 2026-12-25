@@ -24,6 +24,7 @@ from openapi_contract import check_request, check_response
 
 ACCOUNTS = "https://accounts.test"
 PUSH = "https://push.test"
+INVITED = "https://cloud.test"  # an invited address: one host for sign-in and sending, routed by path
 LOOPBACK = re.compile(r"^http://127\.0\.0\.1:([0-9]{1,5})/callback$")  # accounts' own rule (A8, devices.py)
 
 
@@ -174,7 +175,7 @@ class FakeCloud:
 
     def _route(self, req: httpx2.Request) -> httpx2.Response:
         host, path, m = req.url.host, req.url.path, req.method
-        if host == "accounts.test":
+        if host == "accounts.test" or path.startswith("/v1/device/"):
             if path == "/v1/device/authorize":
                 return self.authorize(req)
             if path == "/v1/device/token":
