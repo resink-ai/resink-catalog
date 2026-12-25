@@ -36,7 +36,7 @@ def test_a_value_that_does_not_fit_names_the_line_and_keeps_the_data_set(tmp_pat
 def test_no_error_advises_deleting_a_data_set():
     words = (Path(__file__).parent.parent / "src" / "resink_catalog").glob("*.py")
     for f in words:
-        text = f.read_text()
+        text = f.read_text(encoding="utf-8")
         assert "drop the table and import" not in text, f.name
         assert "delete the table and import" not in text, f.name
 
