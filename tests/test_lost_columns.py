@@ -166,3 +166,16 @@ def test_the_command_line_asks_and_takes_either_answer(tmp_path, capsys, choice)
     assert main(["answer", str(f), choice, "--home", home]) == 0
     rows = Catalog(Path(home)).query_json("select sum(amount_usd) from main.orders")["rows"]
     assert rows == ([["6.00"]] if choice == "keep" else [[None]])
+
+
+def test_a_data_set_whose_file_had_only_column_names_takes_the_next_files_values(tmp_path, catalog):
+    root = tmp_path / "shop"
+    root.mkdir()
+    (root / "orders.csv").write_text("order_id,customer_id,amount_usd\n")
+    catalog.add_folder(root)
+    catalog.import_folder(root)
+    sid = catalog.sources()[0]["id"]
+    (root / "orders.csv").write_text(A)
+    r = catalog.import_source(sid)
+    assert r.outcome == "updated", r.error
+    assert total(catalog) == [3, "6.00"]

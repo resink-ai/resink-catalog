@@ -3283,9 +3283,9 @@ def _ever_valued(table, col: str) -> bool:
     """Whether a column of a table held a value in any version: a data file of any snapshot counts more values than
     nulls for it (Iceberg keeps both counts per file)."""
     fid = table.schema().find_field(col).field_id
+    if not any(s.summary and int(s.summary.get("added-data-files", 0) or 0) for s in table.snapshots()):
+        return False  # only files without rows so far (Iceberg cannot list data files that are not there)
     files = table.inspect.all_data_files()
-    if files.num_rows == 0:
-        return False
     for values, nulls in zip(
         files.column("value_counts").to_pylist(), files.column("null_value_counts").to_pylist(), strict=True
     ):
