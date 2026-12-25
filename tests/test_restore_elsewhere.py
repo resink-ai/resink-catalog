@@ -417,3 +417,51 @@ def test_a_catalog_in_a_folder_with_a_space_or_an_accent_keeps_its_tables_inside
     cat.close()
     assert sorted(p.name for p in tmp_path.iterdir()) == ["Données à moi"]
     assert list((home / "warehouse" / "shop" / "t" / "data").glob("*.parquet"))
+
+
+def test_a_data_folder_under_a_user_name_with_a_space_and_an_accent_works_from_import_to_restore(tmp_path):
+    """On Windows the default data folder is in the user's folder (C:\\Users\\Jané Doe), elsewhere too: import, query, a
+    second version, backup, restore into another place, query. Runs on every system; nothing lands outside."""
+    home = tmp_path / "Jané Doe" / "Resink Catalog"
+    exports = tmp_path / "Jané Doe" / "exports"
+    exports.mkdir(parents=True)
+    orders = exports / "orders.csv"
+    orders.write_text("id,customer,amount\n1,Åsa,1.00\n2,Zoë,2.00\n3,Ignacio,3.00\n", encoding="utf-8")
+    cat = Catalog(home)
+    cat.add_folder(exports)
+    cat.import_folder(exports)
+    total = "select count(*), sum(amount) from exports.orders"
+    assert cat.query_json(total)["rows"] == [[3, "6.00"]]
+    with open(orders, "a", encoding="utf-8") as f:
+        f.write("4,Jané,4.00\n")
+    cat.scan(apply=True)
+    assert cat.query_json(total)["rows"] == [[4, "10.00"]]
+    first = cat.table_info("exports.orders")["snapshots"][0]["snapshot_id"]
+    assert cat.query_json(total, as_of={"exports.orders": first})["rows"] == [[3, "6.00"]]
+    cat.close()
+    backup(home, tmp_path / "bk")
+    b = tmp_path / "Other Jané Doe" / "Données" / "Resink Catalog"
+    restore(tmp_path / "bk", b)
+    cat = Catalog(b)
+    assert cat.query_json(total)["rows"] == [[4, "10.00"]]
+    assert cat.query_json(total, as_of={"exports.orders": first})["rows"] == [[3, "6.00"]]
+    cat.close()
+    assert not [p for p in tmp_path.rglob("*") if "%" in p.name]  # no sibling `Jan%C3%A9%20Doe`
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows always had a plain path: no such folder was ever made there")
+def test_a_catalog_whose_tables_an_earlier_version_put_next_to_it_says_so_and_makes_no_backup(tmp_path, monkeypatch):
+    from resink_catalog import store
+
+    home = tmp_path / "Jané Doe" / "Resink Catalog"
+    monkeypatch.setattr(store, "warehouse_location", lambda w, windows=None: w.as_uri())  # what earlier versions did
+    cat = Catalog(home)
+    cat.write_table("a.orders", pd.DataFrame({"amount": [1.0, 2.0, 3.0]}))
+    cat.close()
+    monkeypatch.undo()
+    assert (tmp_path / "Jan%C3%A9%20Doe").is_dir()
+    with pytest.raises(
+        BackupError, match=r"tables are in the folder 'Jan%C3%A9%20Doe' next to it .* nothing was changed"
+    ):
+        backup(home, tmp_path / "bk")
+    assert not (tmp_path / "bk").exists()

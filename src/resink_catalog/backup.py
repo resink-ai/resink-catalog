@@ -64,6 +64,19 @@ def _local_path(uri: str, *, windows: bool | None = None) -> Path:
     return Path(path)
 
 
+def _encoded_folder(uri: str) -> str | None:
+    """Earlier versions gave PyIceberg a `file:` URI for every warehouse, and PyIceberg does not percent-decode one:
+    a catalog in a folder whose name has a space or an accent got its tables written into a sibling folder named,
+    say, `Jan%C3%A9%20Doe`. The name of that folder when `uri` is such a file, else None."""
+    parsed = urlparse(uri)
+    if parsed.scheme != "file" or unquote(parsed.path) == parsed.path or not Path(parsed.path).is_file():
+        return None
+    for raw, plain in zip(PurePosixPath(parsed.path).parts, PurePosixPath(unquote(parsed.path)).parts, strict=False):
+        if raw != plain:
+            return raw
+    return None
+
+
 def referenced_files(cat: Catalog) -> set[Path]:
     """Every file any snapshot of any table needs, as absolute paths (all must be under <home>/warehouse)."""
     files: set[Path] = set()
@@ -77,6 +90,14 @@ def referenced_files(cat: Catalog) -> set[Path]:
                     uris.add(manifest.manifest_path)
                     for entry in manifest.fetch_manifest_entry(table.io, discard_deleted=False):
                         uris.add(entry.data_file.file_path)
+            for u in uris:
+                folder = _encoded_folder(u)
+                if folder is not None:
+                    raise BackupError(
+                        f"this catalog's tables are in the folder {folder!r} next to it (an earlier version "
+                        "mishandled the space or accent in the folder name), so it cannot be backed up yet; "
+                        "its data is complete and nothing was changed"
+                    )
             files |= {_local_path(u) for u in uris}
     warehouse = (cat.home / "warehouse").resolve()
     for f in files:
@@ -116,6 +137,8 @@ def backup(home: Path | str, dest: Path | str) -> dict:
             rel = f.resolve().relative_to(warehouse.resolve())
             target = dest / "warehouse" / rel
             target.parent.mkdir(parents=True, exist_ok=True)
+            if not f.is_file():
+                raise BackupError(f"the table file {rel.as_posix()} is missing from the data folder")
             shutil.copy2(f, target)
             entries.append({"path": f"warehouse/{rel.as_posix()}", "size": target.stat().st_size})
     except BaseException:
