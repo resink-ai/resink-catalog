@@ -20,16 +20,21 @@ The app is not signed, so macOS and Windows warn the first time you open it. [In
 ## Quickstart
 
 1. Open the app and click **Try with sample orders**. It puts the data sets `orders` and `customers` in its own folder, **Sample orders**, apart from your data (`sample_orders` in SQL).
-2. Click **Show the total**: 3 orders, 6.00 USD. Or click **Queries** and run:
+2. Click **Show the total**: 3 orders, 6.00 USD. Or click **Queries** and run this query:
 
    ```sql
    SELECT COUNT(*) AS orders, SUM(amount_usd) AS revenue_usd FROM sample_orders.orders;
+   ```
+
+   Expected: **3 orders, 6.00**. Then run this one (Queries runs one query at a time):
+
+   ```sql
    SELECT c.name, SUM(o.amount_usd) AS revenue_usd
    FROM sample_orders.orders o JOIN sample_orders.customers c ON o.customer_id = c.customer_id
    GROUP BY c.name ORDER BY c.name;
    ```
 
-   Expected: **3 orders, 6.00**; North 3.00, South 3.00.
+   Expected: North 3.00, South 3.00.
 3. Click **Load the next export** (order 104, 4.00): "Replaced: 3 rows, now 4". The queries now give **4 orders, 10.00**; North 3.00, South 7.00. The **Versions** tab of `orders` lists version 1 with 3 rows and version 2 with 4.
 4. Click **Open the earlier version**: 6.00 USD, while the current version still gives 10.00. An earlier version is read only.
 5. **Remove the sample** removes the folder **Sample orders** and nothing else. **Add your files** brings in your own.
@@ -52,7 +57,7 @@ In the app, click **Connect**, then **Connect Claude**. Quit Claude completely a
 
 - **Privacy.** Using the app on your computer makes no outgoing connection. Nothing is uploaded unless you press the button that names what is sent and where. Your files are read, never changed.
 - **Where data is kept.** In `~/.resink-catalog` (Mac) or `C:\Users\<you>\.resink-catalog` (Windows), shown under **Settings**, **Advanced**, **Data folder**.
-- **Delete.** A data set: **Delete…** on its page deletes it with all its versions; the files it came from stay. Everything: disconnect Claude under **Connect**, quit the app, delete the data folder and uninstall the app.
+- **Delete.** A data set: **Delete…** on its page deletes it with all its versions; the files it came from stay. Everything: disconnect Claude under **Connect**, quit the app, delete the data folder and uninstall the app. The folder is hidden in Finder: in Finder choose **Go**, then **Go to Folder**, and type `~/.resink-catalog`.
 - **Limits.** The Queries screen shows up to 1,000 rows (**Download CSV** has them all). Workbooks that would unpack to more than 1 GB, and password-protected ones, are refused. `.xls`, `.xlsb`, `.ods` and Numbers files are not read; the app says how to save them as `.xlsx`.
 - **Backup and restore.** **Settings**, **Backup**, **Back up now…**; to restore, **Choose a backup…**, then **Replace my data**. What you had is kept under **Earlier states**. A backup restores only where the app keeps its data in the same folder, so today it is not a way to move to a new computer.
 - **Known issues.** Unsigned app; no automatic updates; Linux and Intel Macs are not part of the preview; on Windows PCs where Smart App Control or company policy blocks unsigned apps, it cannot be installed.
