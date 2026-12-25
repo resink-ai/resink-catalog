@@ -203,3 +203,43 @@ test("a data set that misses a file's rows: the same amber Not complete line abo
   await userEvent.click(within(line).getByRole("link", { name: "Open in Folders" }));
   expect(go).toHaveBeenCalledWith("/data/folders?source=4");
 });
+
+test("an unknown result is taken up again when the page opens, so Check again stays reachable", async () => {
+  const unknown = "We do not know yet whether the cloud saved shop.orders. Check again before you send.";
+  const waiting = job([{ table: "shop.orders", state: "unknown", reason: unknown, too_late: false, sent_bytes: 1, total_bytes: 1, receipt: null }], { kind: "unknown", text: "Not known yet." });
+  const f = routes({ "GET /api/v1/tables": tables, "GET /api/v1/cloud/send": { job: waiting }, "POST /api/v1/cloud/review": review() });
+  render(<SendPage search="" go={vi.fn()} />);
+  expect(await screen.findByText(unknown)).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Check again" })).toBeEnabled();
+  await waitFor(() => expect(f.mock.calls.some((c) => String(c[0]).endsWith("/cloud/send"))).toBe(true));
+});
+
+test("a finished send whose results are all known is not taken up again: the page reviews", async () => {
+  const sent = job([{ table: "shop.orders", state: "sent", reason: null, too_late: false, sent_bytes: 1, total_bytes: 1, receipt }], { kind: "sent", text: "Sent." });
+  routes({ "GET /api/v1/tables": tables, "GET /api/v1/cloud/send": { job: sent }, "POST /api/v1/cloud/review": review() });
+  render(<SendPage search="?tables=shop.orders" go={vi.fn()} />);
+  expect(await screen.findByRole("region", { name: "Review" })).toBeInTheDocument();
+});
+
+test("quick clicks on the data sets: only the answer to the latest review is shown", async () => {
+  const answers: ((v: unknown) => void)[] = [];
+  routes({
+    "GET /api/v1/tables": tables,
+    "GET /api/v1/cloud/send": { job: null },
+    "POST /api/v1/cloud/review": () => new Promise((resolve) => answers.push(resolve)),
+  });
+  render(<SendPage search="?tables=shop.orders" go={vi.fn()} />);
+  await waitFor(() => expect(answers).toHaveLength(1));
+  await userEvent.click(screen.getByRole("checkbox", { name: "shop.items" })); // ticked: orders and items
+  await waitFor(() => expect(answers).toHaveLength(2));
+  await userEvent.click(screen.getByRole("checkbox", { name: "shop.items" })); // unticked again: orders only
+  await waitFor(() => expect(answers).toHaveLength(3));
+  answers[2](review([item("shop.orders")], { review_id: "r3" }));
+  expect(await screen.findByRole("region", { name: "Review" })).toBeInTheDocument();
+  answers[0](review([item("shop.orders")], { review_id: "r1" }));
+  answers[1](review([item("shop.orders"), item("shop.items")], { review_id: "r2" })); // older, with shop.items, late
+  await new Promise((r) => setTimeout(r, 50));
+  const card = screen.getByRole("region", { name: "Review" });
+  expect(within(card).queryByRole("row", { name: /shop\.items/ })).toBeNull();
+  expect(screen.queryByText("Checking with the cloud…")).toBeNull();
+});

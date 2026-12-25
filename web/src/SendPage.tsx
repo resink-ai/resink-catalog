@@ -25,24 +25,32 @@ export function SendPage({ search, go }: { search: string; go: (to: string) => v
   const [busy, setBusy] = useState(false);
   const alive = useRef(true);
   useEffect(() => () => void (alive.current = false), []);
+  /** The latest review asked for: an answer to an earlier one (quick clicks on the boxes) is dropped. */
+  const latest = useRef(0);
 
   useEffect(() => {
     api.tables().then(setAll, (e) => setError((e as Error).message));
-    api.sending().then((s) => s.job?.state === "running" && setJob(s.job), () => undefined);
+    // a send still running, or one with a result not known yet: Check again stays reachable
+    api.sending().then((s) => s.job && (s.job.state === "running" || s.job.items.some((i) => i.state === "unknown")) && setJob(s.job), () => undefined);
   }, []);
 
   const check = useCallback(async (tables: string[], names: Record<string, string>) => {
+    const mine = ++latest.current;
+    const current = () => alive.current && mine === latest.current;
     setError(null);
     setReview(null);
-    if (!tables.length) return;
+    if (!tables.length) {
+      setBusy(false);
+      return;
+    }
     setBusy(true);
     try {
       const r = await api.review(tables, names);
-      if (alive.current) setReview(r);
+      if (current()) setReview(r);
     } catch (e) {
-      if (alive.current) setError((e as Error).message);
+      if (current()) setError((e as Error).message);
     } finally {
-      if (alive.current) setBusy(false);
+      if (current()) setBusy(false);
     }
   }, []);
   useEffect(() => {
