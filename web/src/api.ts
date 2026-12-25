@@ -109,6 +109,8 @@ export type ReviewItem = {
   code: string | null;
   /** A free name in the cloud, when this data set needs another one. */
   suggest?: string | null;
+  /** A file's rows are missing from this data set: the same line as above a query result. */
+  not_complete?: NotComplete | null;
 };
 /** The organisation and workspace by name, for Settings; null where the cloud does not say. */
 export type CloudAbout = { organisation_name: string | null; workspace_name: string | null };
@@ -119,7 +121,7 @@ export type Review = {
   organisation_name: string | null;
   items: ReviewItem[];
   uses_bytes: number;
-  words: { first: string; copy: string; destination: string; limits: string; blocked: string[]; free: string; preview: string };
+  words: { first: string; copy: string; destination: string; limits: string; blocked: string[]; not_complete?: string[]; free: string; preview: string };
   can_send: boolean;
 };
 export type Receipt = {

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type Receipt, type Review, type ReviewItem, type SendItem, type SendJob, type TableSummary } from "./api";
-import { Badge, ErrorNote, OutsideLink } from "./components";
+import { Badge, ErrorNote, NotCompleteLine, OutsideLink } from "./components";
 import { size, when } from "./cloudWords";
 
 const POLL_MS = 500;
@@ -110,6 +110,7 @@ export function SendPage({ search, go }: { search: string; go: (to: string) => v
               {b}
             </p>
           ))}
+          {review.items.map((i) => i.state === "send" && i.not_complete && <NotCompleteLine key={`nc-${i.table}`} nc={i.not_complete} go={go} />)}
           <p>
             <Badge tone="ok">{review.words.free}</Badge>
           </p>

@@ -188,3 +188,18 @@ test("too late to cancel is said only when the cloud had saved the version", asy
   await userEvent.click(await screen.findByRole("button", { name: "Send" }));
   expect(await screen.findByText("Too late to cancel: the cloud had already saved this version.")).toBeInTheDocument();
 });
+
+test("a data set that misses a file's rows: the same amber Not complete line above Send, and Send stays on", async () => {
+  const nc = { sentence: "Not complete: orders_2026-08.csv has changed since it was imported, so its rows are not in shop.orders.", files: [{ source_id: 4, file: "orders_2026-08.csv", table: "shop.orders", reason: "has changed since it was imported" }], more: 0 };
+  const go = vi.fn();
+  routes({ "GET /api/v1/tables": tables, "GET /api/v1/cloud/send": { job: null }, "POST /api/v1/cloud/review": review([item("shop.orders", { not_complete: nc })]) });
+  render(<SendPage search="?tables=shop.orders" go={go} />);
+  const line = await screen.findByRole("note", { name: "Not complete" });
+  expect(line).toHaveTextContent(nc.sentence);
+  expect(line).toHaveClass("warn-note");
+  const send = screen.getByRole("button", { name: "Send" });
+  expect(send).toBeEnabled();
+  expect(line.compareDocumentPosition(send) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy(); // above Send
+  await userEvent.click(within(line).getByRole("link", { name: "Open in Folders" }));
+  expect(go).toHaveBeenCalledWith("/data/folders?source=4");
+});
