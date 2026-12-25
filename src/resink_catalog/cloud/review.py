@@ -28,6 +28,7 @@ class Item:
     reason: str | None = None
     code: str | None = None
     cloud: dict | None = None  # the cloud's version: committed_at, rows, bytes
+    not_complete: dict | None = None  # a file's rows are missing from this data set (the same line as Queries)
     plan: Plan | None = field(default=None, repr=False)
 
     def as_dict(self) -> dict:
@@ -43,6 +44,7 @@ class Item:
             "reason": self.reason,
             "code": self.code,
             "cloud": self.cloud,
+            "not_complete": self.not_complete,
         }
 
 
@@ -68,6 +70,11 @@ class Review:
         return blocked({i.table: i.size_bytes for i in self.to_send}, self.limits)
 
     @property
+    def not_complete(self) -> list[str]:
+        """The "Not complete" line of each data set to be sent that misses a file's rows. It does not stop Send."""
+        return [i.not_complete["sentence"] for i in self.to_send if i.not_complete]
+
+    @property
     def can_send(self) -> bool:
         return bool(self.to_send) and not self.blocked
 
@@ -84,7 +91,7 @@ class Review:
         out = [NOTHING_FIRST, ""]
         for i in self.items:
             out.append(item_line(i))
-        out += ["", A_COPY, self.destination(), self.limits_line(), *self.blocked, FREE, PREVIEW]
+        out += ["", A_COPY, self.destination(), self.limits_line(), *self.blocked, *self.not_complete, FREE, PREVIEW]
         return out
 
     def as_dict(self) -> dict:
@@ -102,6 +109,7 @@ class Review:
                 "destination": self.destination(),
                 "limits": self.limits_line(),
                 "blocked": self.blocked,
+                "not_complete": self.not_complete,
                 "free": FREE,
                 "preview": PREVIEW,
             },
@@ -193,6 +201,12 @@ def review(
         else:
             taken[r.cloud_name] = r.table
         out.items.append(item)
+    for i in out.items:
+        if i.state == "send":
+            try:
+                i.not_complete = pusher.cat.not_complete([i.table])
+            except Exception:  # a review never fails on this line: it is information
+                i.not_complete = None
     return out
 
 

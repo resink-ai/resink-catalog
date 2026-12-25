@@ -277,3 +277,51 @@ def test_access_ended_by_the_operator_says_so_and_where_to_ask(cloud, device, ca
         "it, write to contact@resink.ai."
     )
     assert cloud.patch_bytes == 0 and not cloud.tables
+
+
+def _orders_with_a_changed_file(catalog, tmp_path):
+    root = tmp_path / "shop"
+    root.mkdir()
+    head = "order_id,customer_id,amount_usd\n"
+    (root / "orders_2026-07.csv").write_text(head + "0,1,1.00\n")
+    (root / "orders_2026-08.csv").write_text(head + "1,1,1.00\n")
+    catalog.add_folder(root)
+    catalog.import_folder(root)
+    (root / "orders_2026-08.csv").write_text(head + "1,1,1.00\n2,1,2.00\n")  # changed since its import
+    return "Not complete: orders_2026-08.csv has changed since it was imported, so its rows are not in shop.orders."
+
+
+def test_a_data_set_missing_a_files_rows_says_not_complete_in_the_review_and_can_still_be_sent(
+    cloud, device, catalog, tmp_path
+):
+    said = _orders_with_a_changed_file(catalog, tmp_path)
+    rev = review(make_pusher(catalog, device, cloud), [T], where="cli")
+    (item,) = rev.items
+    assert item.state == "send" and item.not_complete["sentence"] == said
+    lines = rev.lines()
+    assert said in lines and lines.index(said) < lines.index("Free during the preview.")  # above Send
+    assert rev.as_dict()["words"]["not_complete"] == [said] and rev.can_send  # it does not stop Send
+    assert nothing_sent(cloud)
+
+
+def test_the_not_complete_line_is_never_part_of_what_the_cloud_receives(cloud, device, catalog, tmp_path):
+    _orders_with_a_changed_file(catalog, tmp_path)
+    import httpx2
+
+    from resink_catalog.cloud.push import Pusher
+
+    inner, bodies = cloud.transport(), []
+
+    def handle(req):
+        bodies.append(req.url.query + req.content)
+        return inner.handle_request(req)
+
+    t = Sleeps()
+    pusher = Pusher(
+        catalog, device, transport=httpx2.MockTransport(handle), out=lambda s: None, sleep=t.append, clock=t.clock
+    )
+    rev = review(pusher, [T])
+    rep = pusher.send(rev.items[0].plan)
+    assert rep.snapshots == 1 and len(bodies) > 3
+    sent = b"".join(bodies) + b"".join(b for ws in cloud.blobs.values() for b in ws.values())
+    assert b"Not complete" not in sent and b"not_complete" not in sent and b"orders_2026-08.csv has changed" not in sent
