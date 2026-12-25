@@ -9,7 +9,7 @@ from push_helpers import Sleeps, make_pusher, rows
 
 from resink_catalog.cli import main
 from resink_catalog.cloud.review import review
-from resink_catalog.cloud.words import limits_line, size, size_like
+from resink_catalog.cloud.words import limits_line, of, size, size_like
 
 T = "shop.orders"
 
@@ -39,12 +39,14 @@ def test_sizes_are_decimal_and_compare_like_with_like():
         "5 GB",
     ]
     assert size_like(900_000_000, 10**9) == "0.9 GB" and size(None) == "not known"
-    assert limits_line(12 * 10**6, None) == "Uses 12 MB. Storage: not known. Sending per day: not known."
+    assert of(0, 10**9) == "0 of 1 GB" and of(1_200_000_000, 5 * 10**9) == "1.2 of 5 GB"
+    assert of(3_000_000, 5 * 10**9) == "3 MB of 5 GB"
+    assert limits_line(12 * 10**6, None) == "This uses 12 MB. Storage: not known. Sent today: not known."
     full = {
         "storage": {"limit_bytes": 5 * 10**9, "used_bytes": 1_200_000_000},
         "daily_push": {"limit_bytes": 10**9, "received_today_bytes": 0},
     }
-    assert limits_line(12 * 10**6, full) == "Uses 12 MB. 5 GB storage, 1.2 GB used. 1 GB a day, nothing used today."
+    assert limits_line(12 * 10**6, full) == "This uses 12 MB. Storage: 1.2 of 5 GB used. Sent today: 0 of 1 GB."
 
 
 def test_the_review_says_what_where_how_big_and_the_limits_and_sends_nothing(cloud, device, catalog):
@@ -61,8 +63,11 @@ def test_the_review_says_what_where_how_big_and_the_limits_and_sends_nothing(clo
     )
     assert "A copy goes to the cloud. Later changes are not sent unless you send again." in lines
     assert "To: organisation North Tea, workspace Main." in lines
-    assert f"Uses {size(item.size_bytes)}. 5 GB storage, 1.2 GB used. 1 GB a day, nothing used today." in lines
-    assert lines[-1] == "Free during the preview."
+    assert f"This uses {size(item.size_bytes)}. Storage: 1.2 of 5 GB used. Sent today: 0 of 1 GB." in lines
+    assert lines[-2:] == [
+        "Free during the preview.",
+        "This is a preview. It can be offline at times. Do not send confidential data.",
+    ]
     assert rev.can_send and nothing_sent(cloud)
 
 
@@ -72,7 +77,7 @@ def test_an_older_service_without_figures_says_not_known_never_0(cloud, device, 
     rev = review(make_pusher(catalog, device, cloud), [T], where="cli")
     text = "\n".join(rev.lines())
     assert "To: organisation not known, workspace Main." in text
-    assert "Storage: not known. Sending per day: not known." in text
+    assert "Storage: not known. Sent today: not known." in text
     assert not re.search(r"\b0 (bytes|KB|MB|GB)", text) and rev.can_send
 
 
@@ -90,7 +95,7 @@ def test_a_figure_the_service_does_not_measure_is_not_known(cloud, device, catal
 
     monkeypatch.setattr(cloud, "limits", unmeasured)
     rev = review(make_pusher(catalog, device, cloud), [T], where="cli")
-    assert "5 GB storage, use not known." in rev.limits_line() and rev.can_send
+    assert "Storage: 5 GB, use not known." in rev.limits_line() and rev.can_send
 
 
 def test_the_same_version_says_so_and_there_is_nothing_to_send(cloud, device, catalog, cli, capsys):

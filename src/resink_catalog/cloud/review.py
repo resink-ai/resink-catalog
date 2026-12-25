@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from ..store import split_name
 from .http import CloudError, fail
 from .push import Plan, Pusher, cloud_table_name, id_text
-from .words import A_COPY, FREE, NOTHING_FIRST, SAME, blocked, limits_line, refused, rows, size, when
+from .words import A_COPY, FREE, NOTHING_FIRST, PREVIEW, SAME, blocked, limits_line, refused, rows, size, when
 
 
 @dataclass
@@ -84,7 +84,7 @@ class Review:
         out = [NOTHING_FIRST, ""]
         for i in self.items:
             out.append(item_line(i))
-        out += ["", A_COPY, self.destination(), self.limits_line(), *self.blocked, FREE]
+        out += ["", A_COPY, self.destination(), self.limits_line(), *self.blocked, FREE, PREVIEW]
         return out
 
     def as_dict(self) -> dict:
@@ -103,6 +103,7 @@ class Review:
                 "limits": self.limits_line(),
                 "blocked": self.blocked,
                 "free": FREE,
+                "preview": PREVIEW,
             },
             "can_send": self.can_send,
         }

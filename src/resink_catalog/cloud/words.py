@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from .http import CloudError, RequestMaybeSent
 
 FREE = "Free during the preview."
+PREVIEW = "This is a preview. It can be offline at times. Do not send confidential data."
 A_COPY = "A copy goes to the cloud. Later changes are not sent unless you send again."
 NOTHING_FIRST = "Check what will be sent. Nothing is sent before you press Send."
 NOTHING_CHANGED = "Nothing changed in the cloud."
@@ -81,24 +82,35 @@ def _get(d: dict | None, k: str):
     return d.get(k) if isinstance(d, dict) else None
 
 
+def of(used: int, limit: int) -> str:
+    """1.2 of 5 GB, 0 of 1 GB; a use too small for the limit's unit keeps its own: 3 MB of 5 GB."""
+    if used == 0:
+        return f"0 of {size(limit)}"
+    part = size_like(used, limit)
+    unit = size(limit).split(" ", 1)[1]
+    if part.endswith(" " + unit):
+        return f"{part.removesuffix(' ' + unit)} of {size(limit)}"
+    return f"{part} of {size(limit)}"
+
+
 def limits_line(uses: int, limits: dict | None) -> str:
-    """Uses 12 MB. 5 GB storage, 1.2 GB used. 1 GB a day, nothing used today."""
-    out = [f"Uses {size(uses)}."]
+    """This uses 112 KB. Storage: 1.2 of 5 GB used. Sent today: 0 of 1 GB."""
+    out = [f"This uses {size(uses)}."]
     st, day = _get(limits, "storage"), _get(limits, "daily_push")
     lim, used = _get(st, "limit_bytes"), _get(st, "used_bytes")
     if lim is not None and used is not None:
-        out.append(f"{size(lim)} storage, {'nothing' if used == 0 else size_like(used, lim)} used.")
+        out.append(f"Storage: {of(used, lim)} used.")
     elif lim is not None:
-        out.append(f"{size(lim)} storage, use not known.")
+        out.append(f"Storage: {size(lim)}, use not known.")
     else:
         out.append("Storage: not known.")
     dl, today = _get(day, "limit_bytes"), _get(day, "received_today_bytes")
     if dl is not None and today is not None:
-        out.append(f"{size(dl)} a day, {'nothing used' if today == 0 else size_like(today, dl) + ' used'} today.")
+        out.append(f"Sent today: {of(today, dl)}.")
     elif dl is not None:
-        out.append(f"{size(dl)} a day, today's use not known.")
+        out.append(f"Sent today: not known, of {size(dl)} a day.")
     else:
-        out.append("Sending per day: not known.")
+        out.append("Sent today: not known.")
     return " ".join(out)
 
 
