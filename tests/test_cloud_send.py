@@ -140,7 +140,7 @@ def test_cancel_during_the_first_of_two_does_not_send_the_second(web, cloud):
             "expired",
             "Not sent: the cloud stopped waiting for this transfer. Send again; parts already sent are not sent twice.",
         ),
-        ("over_storage", "Not sent: this would go over the storage limit"),
+        ("over_storage", "Not sent. Your workspace is full (5 GB). To free space, write to contact@resink.ai."),
         ("over_today", "Not sent: this would go over today's sending limit (1 GB, 1 GB sent today). Try again after"),
         ("sign_in_expired", "Not sent: your sign-in has expired. Sign in again under Settings, then send again."),
     ],
