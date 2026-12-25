@@ -58,7 +58,7 @@ test("signed in: organisation, workspace, and that what was sent stays in the cl
   const card = (await screen.findByRole("heading", { name: "Cloud preview" })).closest("section")!;
   await waitFor(() => expect(card).toHaveTextContent("Signed in. Organisation: North Tea. Workspace: Shop."));
   expect(card).toHaveTextContent("This is a preview. It can be offline at times. Do not send confidential data.");
-  expect(card).toHaveTextContent("What you sent stays in the cloud until you delete it there. Deleting a data set here does not delete it in the cloud.");
+  expect(card).toHaveTextContent("What you sent stays in the cloud. In the preview it cannot be deleted there one data set at a time, only with its whole workspace. Deleting a data set here does not delete it in the cloud.");
   expect(within(card).getByRole("button", { name: "Sign out" })).toBeInTheDocument();
   expect(within(card).queryByRole("button", { name: "Remove invitation" })).not.toBeInTheDocument();
 });

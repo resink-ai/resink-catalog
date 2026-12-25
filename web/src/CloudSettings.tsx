@@ -87,7 +87,7 @@ export function CloudSettings({ onChange }: { onChange?: (c: CloudStatus | null)
             {(about?.workspace_name ?? workspace?.name) && ` Workspace: ${about?.workspace_name ?? workspace?.name}.`}
           </p>
           <p className="muted">
-            What you sent stays in the cloud until you delete it there. Deleting a data set here does not delete it in the cloud.
+            What you sent stays in the cloud. In the preview it cannot be deleted there one data set at a time, only with its whole workspace. Deleting a data set here does not delete it in the cloud.
           </p>
           <button onClick={() => void run(() => api.cloudLogout())}>Sign out</button>
         </>
