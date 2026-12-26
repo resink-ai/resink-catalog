@@ -84,12 +84,69 @@ MOVEFILE_REPLACE_EXISTING = 0x1
 MOVEFILE_WRITE_THROUGH = 0x8
 
 
-def _move_file_ex(src: str, dst: str, flags: int) -> None:
-    """Windows `MoveFileExW`; with MOVEFILE_WRITE_THROUGH it returns only once the move has been flushed to disk."""
-    import ctypes
+IN_USE_WINERRORS = (5, 32)  # access denied, sharing violation: a virus scanner or the indexer has a file open
+IN_USE_WAITS = (0.05, 0.1, 0.2, 0.4, 0.8, 1.5, 3.0)  # about 6 s in all, then the error stands
 
-    if not ctypes.windll.kernel32.MoveFileExW(src, dst, flags):  # type: ignore[attr-defined]
-        raise ctypes.WinError()  # type: ignore[attr-defined]
+
+def _move_file_ex(src: str, dst: str, flags: int) -> None:
+    """Windows `MoveFileExW`; with MOVEFILE_WRITE_THROUGH it returns only once the move has been flushed to disk.
+    Files just written are often opened for a moment by a virus scanner, which makes the move fail with a sharing
+    violation: it is tried again for a few seconds before the error is raised."""
+    import ctypes
+    import time
+
+    for wait in (*IN_USE_WAITS, None):
+        if ctypes.windll.kernel32.MoveFileExW(src, dst, flags):  # type: ignore[attr-defined]
+            return
+        err = ctypes.WinError()  # type: ignore[attr-defined]
+        if wait is None or err.winerror not in IN_USE_WINERRORS:
+            raise err
+        time.sleep(wait)
+
+
+def holders(paths: list[Path]) -> list[tuple[str, int]]:
+    """Windows: the programs that have one of the files `paths` open, as (name, process id), from the Restart
+    Manager. Empty elsewhere, and when Windows does not say."""
+    if _POSIX or not paths:
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _Unique(ctypes.Structure):
+            _fields_ = [("pid", wintypes.DWORD), ("start", wintypes.FILETIME)]
+
+        class _Info(ctypes.Structure):
+            _fields_ = [
+                ("process", _Unique),
+                ("app", wintypes.WCHAR * 256),
+                ("service", wintypes.WCHAR * 64),
+                ("kind", ctypes.c_int),
+                ("status", wintypes.ULONG),
+                ("session", wintypes.DWORD),
+                ("restartable", wintypes.BOOL),
+            ]
+
+        rm = ctypes.WinDLL("rstrtmgr")
+        session, key = wintypes.DWORD(), ctypes.create_unicode_buffer(33)
+        if rm.RmStartSession(ctypes.byref(session), 0, key):
+            return []
+        try:
+            names = (wintypes.LPCWSTR * len(paths))(*[str(p) for p in paths])
+            if rm.RmRegisterResources(session, len(paths), names, 0, None, 0, None):
+                return []
+            needed, count, why = wintypes.UINT(), wintypes.UINT(0), wintypes.DWORD()
+            rc = rm.RmGetList(session, ctypes.byref(needed), ctypes.byref(count), None, ctypes.byref(why))
+            if rc not in (0, 234) or not needed.value:  # 234: ERROR_MORE_DATA, the list follows
+                return []
+            infos, count = (_Info * needed.value)(), wintypes.UINT(needed.value)
+            if rm.RmGetList(session, ctypes.byref(needed), ctypes.byref(count), infos, ctypes.byref(why)):
+                return []
+            return [(infos[i].app, int(infos[i].process.pid)) for i in range(count.value)]
+        finally:
+            rm.RmEndSession(session)
+    except Exception:  # only ever a better message: never a reason to fail
+        return []
 
 
 def _move(src: Path, dst: Path, replace: bool) -> None:

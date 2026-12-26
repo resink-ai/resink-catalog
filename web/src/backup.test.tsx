@@ -16,25 +16,83 @@ test("Settings shows only what a person uses; the technical facts are under Adva
   routes({ "GET /api/v1/info": { name: "resink-catalog", version: "0.9.0" }, "GET /api/v1/backup": state(), "GET /api/v1/cloud": { signed_in: false, login: { state: "idle" } } });
   render(<Settings theme="system" setTheme={() => {}} />);
   expect(await screen.findByRole("heading", { name: "Backup" })).toBeInTheDocument();
-  expect(screen.queryByRole("heading", { name: "Cloud" })).not.toBeInTheDocument(); // not signed in: nothing to show
+  expect(screen.queryByRole("heading", { name: "Cloud preview" })).not.toBeInTheDocument(); // no invitation: no cloud card
   const advanced = screen.getByText("Advanced").closest("details")!;
   expect(advanced).not.toHaveAttribute("open");
   await waitFor(() => expect(within(advanced).getByText("Resink Local Catalog 0.9.0")).toBeInTheDocument());
   expect(within(advanced).getByText("/Users/a/.resink-catalog")).toBeInTheDocument();
 });
 
-test("a backup says what it holds and what not, and the same-place limit, before it is made", async () => {
+test("a backup says what it holds and what not, and where it can be restored, before it is made", async () => {
   const f = routes({ "GET /api/v1/backup": state(), "POST /api/v1/backup": { at: "2026-12-24T09:00:00+00:00", folder: "/b/Resink Catalog backup 2026-12-24 09.00.00", files: 12, size_bytes: 3 * 1024 * 1024 } });
   render(<Settings theme="system" setTheme={() => {}} />);
   const card = (await screen.findByRole("heading", { name: "Backup" })).closest("section")!;
   expect(card).toHaveTextContent("saved queries");
   expect(card).toHaveTextContent(/Not in a backup: your original files/);
-  expect(within(card).getByRole("note")).toHaveTextContent(/only where the app keeps its data in the same place .*not a reliable way to move to a new computer/);
+  expect(within(card).getByRole("note")).toHaveTextContent("A backup can be restored on this or another computer, into any folder. Your original files are not part of it.");
   expect(card).toHaveTextContent("No backup made yet.");
   await userEvent.type(within(card).getByLabelText("Back up into the folder"), "/b");
   await userEvent.click(within(card).getByRole("button", { name: "Back up now…" }));
-  expect(await screen.findByText(/Backup made: 3.0 MB/)).toBeInTheDocument();
+  expect(await within(card).findByText(/Backup made: 3.0 MB/)).toBeInTheDocument(); // in the Backup card, not Restore
+  const restoreCard = screen.getByRole("heading", { name: "Restore" }).closest("section")!;
+  expect(within(restoreCard).queryByText("Done")).not.toBeInTheDocument();
   expect(body(f.mock.calls.find((c) => c[1]?.method === "POST")?.[1])).toEqual({ path: "/b" });
+});
+
+test("Back up now into a folder that does not exist yet says so, and makes it only after the confirm", async () => {
+  const posts: unknown[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      const ok = (b: unknown) => ({ ok: true, status: 200, statusText: "OK", headers: new Headers(), json: async () => b });
+      if (url.endsWith("/api/v1/backup") && init?.method === "POST") {
+        const b = body(init);
+        posts.push(b);
+        if (!b.make) return { ok: false, status: 404, statusText: "Not Found", json: async () => ({ detail: "The folder /new/place does not exist yet." }) };
+        return ok({ at: "2026-12-24T09:00:00+00:00", folder: "/new/place/Resink Catalog backup", files: 2, size_bytes: 2048 });
+      }
+      if (url.endsWith("/api/v1/backup")) return ok(state());
+      return { ok: false, status: 404, statusText: "nf", json: async () => ({ detail: "no route" }) };
+    }),
+  );
+  render(<Settings theme="system" setTheme={() => {}} />);
+  const card = (await screen.findByRole("heading", { name: "Backup" })).closest("section")!;
+  await userEvent.type(within(card).getByLabelText("Back up into the folder"), "/new/place");
+  await userEvent.click(within(card).getByRole("button", { name: "Back up now…" }));
+  const ask = await within(card).findByRole("alertdialog");
+  expect(ask).toHaveTextContent("The folder /new/place does not exist yet. It will be made, and the backup put in it.");
+  expect(posts).toEqual([{ path: "/new/place" }]); // nothing made yet
+  await userEvent.click(within(ask).getByRole("button", { name: "Make it and back up" }));
+  expect(await within(card).findByText(/Backup made: 2.0 KB/)).toBeInTheDocument();
+  expect(posts).toEqual([{ path: "/new/place" }, { path: "/new/place", make: true }]);
+});
+
+test("a backup from another computer, without a cloud invitation: connect Claude again, and no cloud word", async () => {
+  const check = { created_at: "2026-12-20T08:00:00+00:00", data_sets: 3, files: 9, size_bytes: 1024, elsewhere: true };
+  routes({ "GET /api/v1/cloud": { invited: false, signed_in: false }, "GET /api/v1/backup": state(), "POST /api/v1/restore/check": check, "POST /api/v1/restore": { restored: check, moved_aside: null } });
+  const { container } = render(<Settings theme="system" setTheme={() => {}} />);
+  await userEvent.type(await screen.findByLabelText("Backup folder"), "/b/Resink Catalog backup 2026-12-20");
+  await userEvent.click(screen.getByRole("button", { name: "Choose a backup…" }));
+  await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Replace my data" }));
+  const restoreCard = screen.getByRole("heading", { name: "Restore" }).closest("section")!;
+  expect(await within(restoreCard).findByText(/Restored the state of/)).toHaveTextContent(
+    "Connect Claude again on this computer: the connection is not part of a backup.",
+  );
+  container.querySelector("details.invitation")?.remove(); // "I have an invitation", closed: the one place allowed
+  expect(container.textContent).not.toMatch(/cloud|invit|sign in|push|send/i);
+});
+
+test("a backup from another computer, with a cloud invitation, says to sign in and connect Claude again", async () => {
+  const check = { created_at: "2026-12-20T08:00:00+00:00", data_sets: 3, files: 9, size_bytes: 1024, elsewhere: true };
+  routes({ "GET /api/v1/cloud": { invited: true, invitation: "https://cloud.test", signed_in: false, login: { state: "idle" } }, "GET /api/v1/backup": state(), "POST /api/v1/restore/check": check, "POST /api/v1/restore": { restored: check, moved_aside: null } });
+  render(<Settings theme="system" setTheme={() => {}} />);
+  await userEvent.type(await screen.findByLabelText("Backup folder"), "/b/Resink Catalog backup 2026-12-20");
+  await userEvent.click(screen.getByRole("button", { name: "Choose a backup…" }));
+  await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Replace my data" }));
+  const restoreCard = screen.getByRole("heading", { name: "Restore" }).closest("section")!;
+  expect(await within(restoreCard).findByText(/Restored the state of/)).toHaveTextContent(
+    "Sign in to the cloud and connect Claude again on this computer: they are not part of a backup.",
+  );
 });
 
 test("in the desktop app the folder is chosen in the system's window", async () => {

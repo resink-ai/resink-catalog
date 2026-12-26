@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from ..catalog import Catalog
 from ..store import split_name
 from .http import CloudError
+from .invitation import invited_address, remove_invitation, require_invitation, save_invitation
 from .push import Pusher, new_snapshots, push_state
 from .signin import Device, cloud_urls, login, logout
 
@@ -82,6 +83,33 @@ class CloudUi:
     # ------------------------------------------------------------------ sign-in
 
     def status(self) -> dict:
+        """Without an invitation this says only that, and reads nothing else: the cloud is off."""
+        invited = invited_address()
+        if invited is None:
+            return {"invited": False, "signed_in": False}
+        return {"invited": True, "invitation": invited, **self._status()}
+
+    def _signed_in(self) -> bool:
+        try:
+            Device.load(store=STORE, transport=CLOUD_TRANSPORT)
+        except CloudError:
+            return False
+        return True
+
+    def add_invitation(self, url: str) -> dict:
+        if invited_address() is not None and self._signed_in():
+            raise CloudError("Sign out before you change the invitation.")
+        save_invitation(url)
+        return self.status()
+
+    def remove_invitation(self) -> dict:
+        if self._signed_in():
+            raise CloudError("Sign out before you remove the invitation.")
+        remove_invitation()
+        self.login_state = {"state": "idle"}
+        return self.status()
+
+    def _status(self) -> dict:
         try:
             accounts, push = cloud_urls()
         except CloudError as e:
@@ -114,6 +142,7 @@ class CloudUi:
         }
 
     def start_login(self, workspace: str | None = None) -> dict:
+        require_invitation()
         if self._stop is not None:
             self._stop.set()  # the earlier attempt closes its listener and cannot complete
         self._stop = stop = threading.Event()
@@ -150,6 +179,7 @@ class CloudUi:
         return dict(state)
 
     def logout(self, local_only: bool = False) -> dict:
+        require_invitation()
         try:
             logout(Device.load(store=STORE, transport=CLOUD_TRANSPORT), local_only=local_only)
         except CloudError as e:
@@ -161,6 +191,7 @@ class CloudUi:
 
     def state(self, table: str) -> dict:
         """Where a table stands in the cloud, from the push state the CLI keeps, and the job the UI started."""
+        require_invitation()
         cat: Catalog = self.catalog()
         ns, tbl = split_name(table)
         t = cat.iceberg.load_table((ns, tbl))
@@ -192,6 +223,7 @@ class CloudUi:
         }
 
     def start_push(self, table: str, workspace: str | None = None, target: str | None = None) -> dict:
+        require_invitation()
         cat: Catalog = self.catalog()
         ns, tbl = split_name(table)
         name = f"{ns}.{tbl}"
@@ -240,6 +272,7 @@ class CloudUi:
         return job.view()
 
     def answer(self, table: str, accept: bool) -> dict:
+        require_invitation()
         ns, tbl = split_name(table)
         job = self.jobs.get(f"{ns}.{tbl}")
         if job is None or job.state != "needs_confirmation":

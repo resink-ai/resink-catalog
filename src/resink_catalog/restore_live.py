@@ -35,6 +35,7 @@ from .ai_activity import in_use_message
 from .backup import MANIFEST, BackupError, _sha256, backup, restore, verify_backup
 from .catalog import Catalog
 from .lock import CatalogInUse, CatalogLock
+from .relocate import same_place
 from .restore_journal import read_journal, rollback, write_journal
 
 WAIT_SECONDS = 30
@@ -165,17 +166,15 @@ class LiveRestore:
                     "This was made by a newer version of the app. Update the app first, then try again."
                 ) from e
             raise Refused(f"This folder is not a complete backup, or it is damaged: {e}") from e
-        if Path(manifest["home"]).resolve() != self.home.resolve():
-            raise Refused(
-                "This backup was made for a data folder in another place. Today a backup can be restored only where "
-                "the app's data folder has the same location."
-            )
         size = (src / "catalog.db").stat().st_size + sum(e["size"] for e in manifest["files"])
         return {
             "created_at": manifest["created_at"],
             "data_sets": _tables_in(src / "catalog.db"),
             "files": len(manifest["files"]),
             "size_bytes": size,
+            # made on another computer or for another folder: the cloud sign-in and the Claude connection are not in a
+            # backup, so the person signs in and connects again (the screen says so after the restore)
+            "elsewhere": not same_place(manifest["home"], self.home.resolve()),
         }
 
     def _space(self, size: int) -> None:
@@ -328,11 +327,19 @@ class LiveRestore:
 
     # ------------------------------------------------------------------------------------------- backup
 
-    def backup(self, dest: Path | str) -> dict:
-        """A new folder inside the chosen one, named by the date, so a chosen folder is never required empty."""
+    def backup(self, dest: Path | str, make: bool = False) -> dict:
+        """A new folder inside the chosen one, named by the date, so a chosen folder is never required empty. A chosen
+        folder that does not exist yet is made only with `make` (the screen says so first: FolderMissing)."""
         base = Path(dest)
-        if not base.is_dir():
-            raise Refused("Choose a folder that exists.")
+        if base.exists() and not base.is_dir():
+            raise Refused("This is a file, not a folder. Choose a folder.")
+        if not base.exists():
+            if not make:
+                raise FolderMissing(f"The folder {base} does not exist yet.")
+            try:
+                base.mkdir(parents=True)
+            except OSError as e:
+                raise Refused(f"The folder {base} could not be made: {e.strerror or e}.") from e
         target = base / f"Resink Catalog backup {datetime.now():%Y-%m-%d %H.%M.%S}"
         try:
             manifest = backup(self.home, target)
@@ -400,6 +407,14 @@ class PathBody(BaseModel):
     path: str
 
 
+class BackupBody(PathBody):
+    make: bool = False  # make the folder when it does not exist yet (after the screen said so)
+
+
+class FolderMissing(Exception):
+    """The chosen backup folder does not exist yet: the screen asks before it is made (404)."""
+
+
 def build_router(live: LiveRestore) -> APIRouter:
     r = APIRouter()
 
@@ -408,14 +423,16 @@ def build_router(live: LiveRestore) -> APIRouter:
             return fn()
         except Refused as e:
             raise HTTPException(409, str(e)) from e
+        except FolderMissing as e:
+            raise HTTPException(404, str(e)) from e
 
     @r.get("/api/v1/backup")
     def backup_state() -> dict:
         return {"last": live.last_backup(), "set_aside": live.asides(), "home": str(live.home)}
 
     @r.post("/api/v1/backup")
-    def make_backup(body: PathBody) -> dict:
-        return run(lambda: live.backup(body.path))
+    def make_backup(body: BackupBody) -> dict:
+        return run(lambda: live.backup(body.path, body.make))
 
     @r.get("/api/v1/restore/state")
     def restore_state() -> dict:

@@ -12,7 +12,7 @@ import httpx2
 import pandas as pd
 import pyarrow as pa
 import pytest
-from fake_cloud import ACCOUNTS, PUSH, FakeCloud, Killed, browser, problem
+from fake_cloud import ACCOUNTS, INVITED, PUSH, FakeCloud, Killed, browser, problem
 from push_helpers import make_pusher, rows
 from pyiceberg.manifest import DataFile, DataFileContent, FileFormat
 from pyiceberg.partitioning import PartitionField, PartitionSpec
@@ -25,6 +25,7 @@ from pyiceberg.types import LongType, NestedField
 from resink_catalog import Catalog
 from resink_catalog.cli import main
 from resink_catalog.cloud.http import CloudError
+from resink_catalog.cloud.invitation import save_invitation
 from resink_catalog.cloud.push import Pusher, idempotency_key, push_state, unsupported_features
 from resink_catalog.cloud.signin import login
 from resink_catalog.credentials import FileStore
@@ -194,6 +195,7 @@ def test_p7_a_real_process_killed_mid_upload_then_rerun(tmp_path, catalog, home)
             "RESINK_ACCOUNTS_URL": url,
             "RESINK_PUSH_URL": url,
         }
+        save_invitation(INVITED, tmp_path / "cred" / "invitation.json")  # the subprocess's app is invited
         # sign in in-process into the directory the subprocess reads; its URLs come from the environment
         login(
             ACCOUNTS,
@@ -333,7 +335,9 @@ def test_retries_stop_after_five_minutes_in_total(cloud, device, catalog, sleeps
     assert e.value.status == 503 and sum(sleeps) <= 300 and sum(sleeps) > 240
 
 
-def test_other_4xx_are_never_retried_and_the_problem_is_printed_verbatim(cloud, device, catalog, capsys, monkeypatch):
+def test_other_4xx_are_never_retried_and_the_problem_is_printed_verbatim(
+    cloud, device, catalog, capsys, monkeypatch, invited
+):
     catalog.write_table(T, rows(50))
     catalog.close()
     paused = problem(
@@ -417,7 +421,7 @@ def test_an_ended_session_moves_the_idempotency_chain_on(cloud, device, catalog)
 # ---------------------------------------------------------------- the CLI end to end
 
 
-def test_cli_login_push_logout(cloud, catalog, capsys, monkeypatch, store, home):
+def test_cli_login_push_logout(cloud, catalog, capsys, monkeypatch, store, home, invited):
     catalog.write_table(T, rows(100))
     catalog.close()
     monkeypatch.setattr("resink_catalog.cli.CLOUD_TRANSPORT", cloud.transport())
@@ -439,15 +443,21 @@ def test_cli_login_push_logout(cloud, catalog, capsys, monkeypatch, store, home)
     assert "not signed in" in capsys.readouterr().err
 
 
-def test_cloud_urls_come_from_flags_env_or_sign_in(monkeypatch):
+def test_cloud_urls_come_from_flags_env_or_sign_in_then_the_invitation(monkeypatch, cred_dir):
+    from resink_catalog.cloud.invitation import NotInvited
     from resink_catalog.cloud.signin import cloud_urls
 
     monkeypatch.delenv("RESINK_ACCOUNTS_URL", raising=False)
     monkeypatch.delenv("RESINK_PUSH_URL", raising=False)
     assert cloud_urls(saved={"accounts_url": "https://a", "push_url": "https://p"}) == ("https://a", "https://p")
     monkeypatch.setenv("RESINK_PUSH_URL", "https://env-p/")
-    assert cloud_urls(saved={"push_url": "https://p"})[1] == "https://env-p"
-    assert cloud_urls(push_url="https://flag")[1] == "https://flag"
+    assert cloud_urls(saved={"accounts_url": "https://a", "push_url": "https://p"})[1] == "https://env-p"
+    with pytest.raises(NotInvited):  # no built-in address: without an invitation the cloud is off
+        cloud_urls(push_url="https://flag")
+    save_invitation(INVITED)
+    assert cloud_urls(push_url="https://flag") == (INVITED, "https://flag")
+    monkeypatch.delenv("RESINK_PUSH_URL")
+    assert cloud_urls() == (INVITED, INVITED)  # the invited address serves both
 
 
 def test_no_production_host_in_the_tests():

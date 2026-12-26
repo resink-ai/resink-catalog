@@ -88,10 +88,14 @@ def test_a_damaged_or_incomplete_backup_is_refused_before_anything_is_changed(ca
         verify_backup(bk)
 
 
-def test_restore_to_a_different_location_is_refused_with_the_reason(cat, home, tmp_path):
+def test_restore_to_a_different_location_gives_the_same_tables(cat, home, tmp_path):
+    """Ticket E07; the details are in test_restore_elsewhere.py."""
+    rows = cat.query("select * from shop.orders order by id").to_dict("records")
     backup(home, tmp_path / "bk")
-    with pytest.raises(BackupError, match="absolute paths"):
-        restore(tmp_path / "bk", tmp_path / "elsewhere")
+    restore(tmp_path / "bk", tmp_path / "elsewhere")
+    other = Catalog(tmp_path / "elsewhere")
+    assert other.query("select * from shop.orders order by id").to_dict("records") == rows
+    other.close()
 
 
 def test_backup_refuses_a_non_empty_target_and_one_inside_the_catalog(cat, home, tmp_path):

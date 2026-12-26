@@ -31,7 +31,7 @@ from pathlib import Path
 
 import pyarrow as pa
 
-from .readers import ReadError
+from .readers import DETAILS, ReadError
 
 CHUNK = 50_000
 SPECIAL_FLOATS = ("inf", "+inf", "-inf", "infinity", "+infinity", "-infinity", "nan", "+nan", "-nan")
@@ -83,7 +83,7 @@ def list_objects(path: Path) -> list[DbObject]:
                 "AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name"
             ).fetchall()
     except sqlite3.Error as e:
-        raise ReadError(f"not a readable SQLite database: {e}") from e
+        raise ReadError(f"{path.name} could not be read as a SQLite database.{DETAILS}{e}") from e
     return [
         DbObject(
             name,

@@ -52,4 +52,6 @@ def test_an_internal_error_is_not_called_an_unreadable_csv(tmp_path, monkeypatch
     monkeypatch.setattr(readers, "_duck_csv", busy)
     with pytest.raises(ReadError) as e:
         read_csv_notes(p)
-    assert "not a readable CSV" not in str(e.value) and "internal error, not a fault in the file" in str(e.value)
+    assert "could not be read as a CSV" not in str(e.value) and "internal error, not a fault in the file" in str(
+        e.value
+    )

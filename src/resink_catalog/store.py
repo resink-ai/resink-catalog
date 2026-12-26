@@ -14,10 +14,15 @@ DEFAULT_NAMESPACE = "main"  # DuckDB's own default schema; "default" is an SQL k
 
 def warehouse_location(warehouse: Path, *, windows: bool | None = None) -> str:
     """The warehouse as PyIceberg wants it. A `file:///C:/x` URI is read back as the path `/C:/x` (WinError 123), but
-    PyIceberg takes a plain drive path (`C:\\x`) as a local file, so Windows gets that; elsewhere a `file://` URI."""
+    PyIceberg takes a plain drive path (`C:\\x`) as a local file, so Windows gets that; elsewhere a `file://` URI.
+    PyIceberg does not percent-decode a `file:` URI: a folder whose name a URI must encode (a space, an accent) would
+    have its tables written into a sibling folder named `My%20Data`. Such a folder gets the plain path instead."""
     if windows is None:
         windows = os.name == "nt"
-    return str(warehouse) if windows else warehouse.as_uri()
+    if windows:
+        return str(warehouse)
+    uri = warehouse.as_uri()
+    return uri if uri == "file://" + warehouse.as_posix() else str(warehouse)
 
 
 def open_iceberg(home: Path) -> IcebergCatalog:

@@ -94,7 +94,7 @@ def test_a_table_of_doubles_from_an_earlier_version_keeps_them_with_a_note(catal
     r = load(catalog, d)["orders_2026-09.csv"]
     assert r.outcome == "updated", r.error
     assert types(catalog, r.table)["Total"] == "double"
-    assert any("column Total: stored as an approximate number" in n and "drop the table" in n for n in r.notes)
+    assert any("column Total: stored as an approximate number" in n and "into a new data set" in n for n in r.notes)
 
 
 def test_shop_arithmetic_on_amounts_is_exact_and_does_not_overflow(catalog, tmp_path):

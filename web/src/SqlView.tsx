@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, type Explore, type QueryResult, type SavedQuery } from "./api";
 import { Chart } from "./Chart";
 import { plural } from "./format";
-import { DataTable, ErrorNote } from "./components";
+import { DataTable, EMPTY_TABLE, ErrorNote, NotCompleteLine } from "./components";
 import { Editor, type EditorHandle } from "./Editor";
 import { addHistory, clearHistory, ident, loadHistory, loadTabs, newTab, qualified, saveTabs, type HistoryItem, type Tab } from "./sqlStore";
 import { groupSaved, starters } from "./starters";
@@ -39,10 +39,21 @@ export function download(blob: Blob, name: string) {
 export function SqlView({ search = "", go = () => {} }: { search?: string; go?: (to: string) => void }) {
   const [state, setState] = useState(() => {
     const saved = loadTabs();
-    const wanted = new URLSearchParams(search).get("table");
+    const params = new URLSearchParams(search);
+    const given = params.get("sql"); // a query another page ran (the sample's steps): open it as it ran
+    if (given) {
+      const title = params.get("title") || "Query";
+      const asOf = params.get("table") && /^\d+$/.test(params.get("snapshot") ?? "") ? { [params.get("table")!]: params.get("snapshot")! } : undefined;
+      const same = saved.tabs.find((t) => t.title === title && t.sql === given && JSON.stringify(t.asOf ?? {}) === JSON.stringify(asOf ?? {}));
+      if (same) return { tabs: saved.tabs, active: same.id };
+      const t = newTab(saved.tabs.length + 1, given, "", title);
+      if (asOf) t.asOf = asOf;
+      return { tabs: [...saved.tabs, t], active: t.id };
+    }
+    const wanted = params.get("table");
     if (wanted) {
       const s = starter(wanted);
-      const snap = new URLSearchParams(search).get("snapshot") ?? "";
+      const snap = params.get("snapshot") ?? "";
       const title = /^\d+$/.test(snap) ? `${wanted} (earlier version)` : wanted;
       // the same link again (a reload, a second click) goes to the tab it made, not to a new one
       const version = /^\d+$/.test(snap) ? snap : "";
@@ -407,8 +418,24 @@ export function SqlView({ search = "", go = () => {} }: { search?: string; go?: 
           </button>
         )}
         {result && showChart && result.rows.length > 0 && <Chart result={result} />}
-        {result && <DataTable caption="Query result" columns={result.columns} types={result.types} rows={result.rows} />}
+        {result && <NotCompleteLine nc={result.not_complete} go={go} />}
+        {result && (
+          <DataTable
+            caption="Query result"
+            columns={result.columns}
+            types={result.types}
+            rows={result.rows}
+            empty={emptyWords(result.empty_tables ?? [])}
+          />
+        )}
       </div>
     </div>
   );
+}
+
+/** No row from a data set with rows is a filter without a hit; from an empty data set it is that data set's state. */
+export function emptyWords(empty: string[]): string {
+  if (empty.length === 0) return "No row matches.";
+  if (empty.length === 1) return EMPTY_TABLE.replace("This data set", empty[0]);
+  return `${empty.join(", ")} have no rows. Their files had only column names.`;
 }

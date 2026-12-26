@@ -11,7 +11,7 @@ export DBUS_SESSION_BUS_ADDRESS
 openbox >/tmp/openbox.log 2>&1 &
 sleep 1
 lib="/usr/lib/Resink Catalog"
-out=/work/results-linux
+out=${OUT:-/work/results-linux}  # OUT: the offline run writes beside it
 rm -rf "$out" /tmp/desktop-scratch
 code=0
 python3 /desktop/tests/checks.py --app /usr/bin/resink-catalog-desktop --engine-dir "$lib/engine" --install-dir "$lib" \

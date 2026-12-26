@@ -40,6 +40,13 @@ export type TableInfo = {
   snapshots: Snapshot[];
   location: string;
   details: Details;
+  not_complete?: NotComplete; // files whose rows are not in it as it is now
+};
+/** Files whose rows are missing from the data sets a result read: they wait, failed, changed, or are new. */
+export type NotComplete = {
+  sentence: string;
+  files: { source_id: number; file: string; table: string; reason: string }[];
+  more: number;
 };
 export type ExploreColumn = { name: string; type: string; about?: string | null };
 export type ExploreTable = { name: string; table: string; rows: number; columns: ExploreColumn[]; tags: string[]; notes: string[] };
@@ -59,12 +66,17 @@ export type Details = {
   superseded?: string | null; // "no longer updated since ...; its files now go to ..."
   last_import_notes?: { source_id: number; file: string; at: string | null; notes: string[] }[]; // kept in catalog.db
 };
+/** Without an invitation the app says only `{ invited: false, signed_in: false }`: the cloud is off, and nothing
+ * below is sent. */
 export type CloudStatus = {
+  invited: boolean;
+  invitation?: string;
   signed_in: boolean;
   reason?: string;
   problem?: string | null;
   device_id?: string;
   org_id?: string;
+  organisation_name?: string | null; // from the service's limits answer; absent from an older service
   workspaces?: { id: string; name: string; default?: boolean }[];
   target_workspace_id?: string | null;
   accounts_url?: string | null;
@@ -99,6 +111,8 @@ export type Overview = {
   recent_imports: { table: string; path: string; member: string; rows: number | null; at: string }[];
   recent_pushes: { table: string; workspace_id: string; target: string; snapshot_id: number | null; at: string }[];
   problems: Problem[];
+  /** Added folders this computer does not have (a restore from another computer): one calm line, not a warning. */
+  folders_not_here?: number;
 };
 export type ColumnProfile = {
   name: string;
@@ -191,7 +205,11 @@ export type Preview = {
   error: string | null;
   notes?: string[];
   question?: Question | null; // the file waits for this answer; the columns and rows are read without it
+  /** What the import does to its data set: new (`exists` false), replaces its `rows` (overwrite) or adds to them. */
+  into?: { table: string; mode: string; exists: boolean; rows: number };
 };
+/** An import that would replace the rows of a data set: shown first, with Replace and Cancel. */
+export type Replacement = { source_id: number; path: string; member: string; table: string; rows: number };
 export type ImportResult = {
   source_id: number;
   path: string;
@@ -205,12 +223,17 @@ export type ImportResult = {
 };
 export type LastBackup = { at: string; folder: string; files: number; size_bytes: number };
 export type SetAside = { name: string; replaced_at: string; size_bytes: number; data_sets: number | null };
+/** The sample that comes with the app (`present` false when there is none). */
+export type SampleState = { present: false } | { present: true; namespace: string; name: string; folder: string; tables: string[]; next_loaded: boolean };
 export type BackupState = { last: LastBackup | null; set_aside: SetAside[]; home: string };
-export type BackupCheck = { created_at: string; data_sets: number | null; files: number; size_bytes: number };
+/** `elsewhere`: made on another computer or for another data folder (the cloud sign-in and the Claude connection are
+ * not in a backup, so the person signs in and connects again). */
+export type BackupCheck = { created_at: string; data_sets: number | null; files: number; size_bytes: number; elsewhere?: boolean };
 export type Restored = { restored: BackupCheck; moved_aside: SetAside | null };
 /** `types` names each column's type (`long`, `double`, `decimal(18,2)`, `string`, ...). An exact amount (a decimal)
  * comes as text, such as "19.99", so it stays exact; its type says it is a number. */
-export type QueryResult = { columns: string[]; types?: string[]; rows: unknown[][]; truncated: boolean };
+/** `empty_tables`: the data sets the query read that have no rows at all (so no row is not a filter without a hit). */
+export type QueryResult = { columns: string[]; types?: string[]; rows: unknown[][]; truncated: boolean; empty_tables?: string[]; not_complete?: NotComplete };
 
 export const TYPE_NAMES = ["string", "long", "double", "boolean", "date", "timestamp"] as const;
 
@@ -257,7 +280,8 @@ const imported = (p: Promise<ImportResult[]>) =>
 export const api = {
   info: () => call<{ name: string; version: string }>("GET", "/api/v1/info"),
   backupState: () => call<BackupState>("GET", "/api/v1/backup"),
-  backup: (path: string) => call<LastBackup>("POST", "/api/v1/backup", { path }),
+  /** 404 when the folder does not exist yet: ask, then call again with `make`. */
+  backup: (path: string, make = false) => call<LastBackup>("POST", "/api/v1/backup", { path, ...(make ? { make } : {}) }),
   checkBackup: (path: string) => call<BackupCheck>("POST", "/api/v1/restore/check", { path }),
   restore: (path: string) => call<Restored>("POST", "/api/v1/restore", { path }),
   goBack: (name: string) => call<Restored>("POST", `/api/v1/restore/set-aside/${enc(name)}`),
@@ -268,6 +292,8 @@ export const api = {
   aiActivity: () => call<AiActivity>("GET", "/api/v1/ai/activity?limit=20"),
   tables: () => call<TableSummary[]>("GET", "/api/v1/tables"),
   cloud: () => call<CloudStatus>("GET", "/api/v1/cloud"),
+  invite: (url: string) => call<CloudStatus>("POST", "/api/v1/cloud/invitation", { url }),
+  uninvite: () => call<CloudStatus>("DELETE", "/api/v1/cloud/invitation"),
   cloudLogin: (workspace?: string) => call<CloudStatus["login"]>("POST", "/api/v1/cloud/login", workspace ? { workspace } : undefined),
   cloudLogout: (local = false) => call<{ signed_out: boolean }>("POST", "/api/v1/cloud/logout", { local }),
   pushState: (name: string) => call<PushState>("GET", `/api/v1/tables/${enc(name)}/push`),
@@ -293,8 +319,16 @@ export const api = {
   sources: () => call<Source[]>("GET", "/api/v1/sources"),
   /** The files that wait for an answer before they import. */
   questions: () => call<Source[]>("GET", "/api/v1/questions"),
+  sampleState: () => call<SampleState>("GET", "/api/v1/sample"),
+  addSample: () => call<SampleState>("POST", "/api/v1/sample"),
+  sampleNext: () => call<ImportResult[]>("POST", "/api/v1/sample/next"),
+  removeSample: () => call<{ removed: string[]; kept: string[]; name?: string }>("DELETE", "/api/v1/sample"),
   addFolder: (path: string) => call<Source[]>("POST", "/api/v1/roots", { path }),
-  preview: (id: number) => call<Preview>("GET", `/api/v1/sources/${id}/preview`),
+  /** With `column_types`, the file read with those types; they are not saved (only an import saves them). */
+  preview: (id: number, column_types?: Record<string, string>) =>
+    column_types ? call<Preview>("POST", `/api/v1/sources/${id}/preview`, { column_types }) : call<Preview>("GET", `/api/v1/sources/${id}/preview`),
+  /** The imports of these sources, or of a folder's proposal, that would replace rows of a data set. */
+  replacements: (of: { source_ids: number[] } | { root: string } | { file: string }) => call<Replacement[]>("POST", "/api/v1/sources/replacements", of),
   setTypes: (id: number, column_types: Record<string, string>) =>
     call<Source>("POST", `/api/v1/sources/${id}/types`, { column_types }),
   importSource: (id: number, column_types?: Record<string, string>) =>

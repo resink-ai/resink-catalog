@@ -96,3 +96,10 @@ test("a folder lists only its own files, not those of a folder whose name starts
   expect(inFolder({ path: "/d/reports/sub/a.csv" }, reports)).toBe(true);
   expect(inFolder({ path: "C:\\d\\reports\\a.csv" }, { id: 3, path: "C:\\d\\reports" })).toBe(true);
 });
+
+test("after a restore on another computer, Home says in one calm line that folders are not here, and nothing needs attention", async () => {
+  routes({ "GET /api/v1/overview": { ...overview, problems: [], folders_not_here: 3 }, "GET /api/v1/questions": [], "GET /api/v1/roots": [], "GET /api/v1/sources": [] });
+  render(<App />);
+  expect(await screen.findByText("Everything is fine")).toBeInTheDocument();
+  expect(screen.getByLabelText("Folders not on this computer")).toHaveTextContent("The files of 3 folders are not on this computer. Your data sets are complete.");
+});

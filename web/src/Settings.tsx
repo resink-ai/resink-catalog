@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type CloudStatus } from "./api";
 import { Backup } from "./Backup";
+import { CloudSettings } from "./CloudSettings";
 import { Icon, type IconName } from "./icons";
 import type { Theme } from "./theme";
 
@@ -11,24 +12,17 @@ const CHOICES: { id: Theme; label: string; icon: IconName; hint: string }[] = [
 ];
 
 /**
- * Only what a person can use: the theme, backups, and the cloud sign-in once there is one. The technical facts
+ * Only what a person can use: the theme, backups, and the cloud preview for those with an invitation. The technical facts
  * (version, where the data is kept, this computer's cloud id) are under Advanced, closed by default.
  */
 export function Settings({ theme, setTheme }: { theme: Theme; setTheme: (t: Theme) => void }) {
   const [version, setVersion] = useState<string | null>(null);
   const [home, setHome] = useState<string | null>(null);
   const [cloud, setCloud] = useState<CloudStatus | null>(null);
-  const [cloudError, setCloudError] = useState<string | null>(null);
   useEffect(() => {
     api.info().then((i) => setVersion(i.version), () => setVersion(null));
     api.backupState().then((b) => setHome(b.home), () => setHome(null));
-    api.cloud().then(setCloud, () => setCloud(null));
   }, []);
-  const signOut = () =>
-    api.cloudLogout().then(
-      () => api.cloud().then(setCloud, () => setCloud(null)),
-      (e) => setCloudError((e as Error).message),
-    );
   return (
     <div className="settings">
       <h2>Settings</h2>
@@ -48,17 +42,8 @@ export function Settings({ theme, setTheme }: { theme: Theme; setTheme: (t: Them
           ))}
         </fieldset>
       </section>
-      <Backup />
-      {cloud?.signed_in && (
-        <section className="card" aria-labelledby="cloud">
-          <h3 id="cloud">Cloud</h3>
-          <p>
-            Signed in to Resink Cloud{cloud.workspaces?.length ? `, workspace ${(cloud.workspaces.find((w) => w.id === cloud.target_workspace_id) ?? cloud.workspaces[0]).name}` : ""}.
-          </p>
-          <button onClick={() => void signOut()}>Sign out</button>
-          {cloudError && <p role="alert" className="error">{cloudError}</p>}
-        </section>
-      )}
+      <Backup cloud={!!cloud?.invited} />
+      <CloudSettings onChange={setCloud} />
       <details className="card advanced">
         <summary>Advanced</summary>
         <dl>
