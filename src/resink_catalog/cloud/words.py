@@ -15,6 +15,9 @@ PREVIEW = "This is a preview. It can be offline at times. Do not send confidenti
 A_COPY = "A copy goes to the cloud. Later changes are not sent unless you send again."
 NOTHING_FIRST = "Check what will be sent. Nothing is sent before you press Send."
 NOTHING_CHANGED = "Nothing changed in the cloud."
+MAINTENANCE = (
+    "Not sent: the cloud is in maintenance right now. Send again in a few minutes. Nothing changed in the cloud."
+)
 CANCELLED = "Not sent. Nothing changed in the cloud."
 DISK_SPACE = (
     "Not sent: the cloud is short of disk space right now, so a new upload cannot start. Nothing changed in the "
@@ -295,6 +298,8 @@ def refused(e: CloudError, *, where: str = "app", workspace: str = "", cloud: st
         return f"Not sent: the cloud cannot take this data set yet ({p.get('feature', '')})."
     if code == "unavailable" and p.get("reason") == "disk_space":
         return DISK_SPACE
+    if code == "unavailable" and p.get("reason") == "maintenance":  # the nightly backup, longer than the client waits
+        return MAINTENANCE
     if code in ("rate_limited", "staging_full", "unavailable", "unreachable") or str(e).startswith(
         ("cannot reach", "gave up")
     ):

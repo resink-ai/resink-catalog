@@ -9,10 +9,13 @@ import test_cloud_send
 import test_cloud_send_truth
 from fake_cloud import problem
 from push_helpers import Sleeps
-from test_cloud_send import done, send
+from test_cloud_send import done, no_table_byte, send
 
 web = test_cloud_send.web  # the fixture: the app, signed in to the fake cloud
 through = test_cloud_send_truth.through
+MAINTENANCE = (
+    "Not sent: the cloud is in maintenance right now. Send again in a few minutes. Nothing changed in the cloud."
+)
 
 
 def maintenance():
@@ -26,6 +29,25 @@ def test_a_data_set_sent_during_a_normal_backup_goes_through_by_waiting(web, clo
     send(web)
     (item,) = done(web)["items"]
     assert item["state"] == "sent" and 60 in sleeps
+
+
+def test_maintenance_longer_than_the_wait_before_the_commit_has_its_own_sentence(web, cloud, monkeypatch):
+    cloud.maintenance = 10_000  # every write, for longer than the client waits
+    through(monkeypatch, cloud, lambda req, inner: inner.handle_request(req))
+    send(web)
+    (item,) = done(web)["items"]
+    assert item["state"] == "not_sent" and item["reason"] == MAINTENANCE
+    assert no_table_byte(cloud)
+
+
+def test_maintenance_at_the_commit_has_its_own_sentence(web, cloud, monkeypatch):
+    for _ in range(40):
+        cloud.faults.append(("POST", r"/commit$", maintenance()))
+    through(monkeypatch, cloud, lambda req, inner: inner.handle_request(req))
+    send(web)
+    (item,) = done(web)["items"]
+    assert item["state"] == "not_sent" and item["reason"] == MAINTENANCE
+    assert no_table_byte(cloud)
 
 
 def test_the_abort_after_a_refusal_is_sent_once_and_the_next_send_works(web, cloud, monkeypatch):
@@ -59,3 +81,11 @@ def test_an_abort_that_never_arrives_still_ends_not_sent(web, cloud, monkeypatch
     (item,) = done(web)["items"]
     assert item["state"] == "not_sent" and item["reason"].startswith("Not sent: the workspace Main is paused.")
     assert sum(sleeps) < 15  # tried for a few seconds at most, never the 5 minutes of a send
+
+
+def test_the_command_line_says_the_same_for_maintenance():
+    from resink_catalog.cloud.http import CloudError
+    from resink_catalog.cloud.words import and_nothing_changed, refused
+
+    e = CloudError("unavailable", {"title": "unavailable", "code": "unavailable", "reason": "maintenance"}, 503)
+    assert and_nothing_changed(refused(e, where="cli")) == MAINTENANCE
