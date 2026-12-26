@@ -136,7 +136,7 @@ class Backoff:
     def __init__(
         self, sleep: Callable[[float], None], clock: Callable[[], float], budget: float = RETRY_BUDGET_SECONDS
     ):
-        self.sleep, self.clock, self.n = sleep, clock, 0
+        self.sleep, self.clock, self.n, self.budget = sleep, clock, 0, budget
         self.deadline = clock() + budget
 
     def remaining(self) -> float:
@@ -360,12 +360,20 @@ class Api:
         self.close()
 
     def request(
-        self, method: str, path: str, *, headers: dict | None = None, once: bool = False, **kw
+        self,
+        method: str,
+        path: str,
+        *,
+        headers: dict | None = None,
+        once: bool = False,
+        budget: float | None = None,
+        **kw,
     ) -> httpx2.Response:
         """`once`: for requests that must not be repeated after they may have reached the server (token exchanges:
         a code is single use, and a resent refresh token counts as reuse and revokes the device). Only a failure to
-        connect, where nothing was sent, is retried."""
-        backoff = Backoff(self.sleep, self.clock, self.budget)
+        connect, where nothing was sent, is retried. `budget`: seconds for this request and its retries (default the
+        client's 5 minutes)."""
+        backoff = Backoff(self.sleep, self.clock, self.budget if budget is None else budget)
         refreshed = False
         while True:
             h = dict(headers or {})
@@ -375,7 +383,7 @@ class Api:
                 h["Authorization"] = f"Bearer {sent_token}"
             remaining = backoff.remaining()
             if remaining <= 0:
-                raise CloudError(f"gave up on {self.base_url} after {self.budget:.0f} seconds")
+                raise CloudError(f"gave up on {self.base_url} after {backoff.budget:.0f} seconds")
             timeout = httpx2.Timeout(min(TIMEOUT.read, remaining), connect=min(TIMEOUT.connect, remaining))
             try:
                 r = self._send(remaining, method, path, headers=h, timeout=timeout, **kw)
