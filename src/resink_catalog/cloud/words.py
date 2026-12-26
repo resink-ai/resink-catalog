@@ -14,6 +14,8 @@ FREE = "Free during the preview."
 PREVIEW = "This is a preview. It can be offline at times. Do not send confidential data."
 A_COPY = "A copy goes to the cloud. Later changes are not sent unless you send again."
 NOTHING_FIRST = "Check what will be sent. Nothing is sent before you press Send."
+CHECK_FIRST = "Check what will be sent."  # the command line with --yes: it does not ask
+NOTHING_FIRST_CLI = "Check what will be sent. Nothing is sent before you say yes."  # the command line asks Send? [y/N]
 NOTHING_CHANGED = "Nothing changed in the cloud."
 MAINTENANCE = (
     "Not sent: the cloud is in maintenance right now. Send again in a few minutes. Nothing changed in the cloud."

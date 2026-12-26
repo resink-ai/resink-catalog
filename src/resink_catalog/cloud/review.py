@@ -16,9 +16,11 @@ from .http import CloudError, fail
 from .push import Plan, Pusher, PushReport, cloud_table_name, id_text, note_push_state
 from .words import (
     A_COPY,
+    CHECK_FIRST,
     FREE,
     NOTHING_CHANGED,
     NOTHING_FIRST,
+    NOTHING_FIRST_CLI,
     PREVIEW,
     SAME,
     and_nothing_changed,
@@ -119,9 +121,10 @@ class Review:
     def limits_line(self) -> str:
         return limits_line(self.uses_bytes, self.limits)
 
-    def lines(self) -> list[str]:
-        """The review as the command line prints it; the app shows the same sentences."""
-        out = [NOTHING_FIRST, ""]
+    def lines(self, asks: bool = True) -> list[str]:
+        """The review as the command line prints it; the app shows the same sentences, but starts with Send's own
+        (NOTHING_FIRST). `asks`: the command line asks before it sends (not with --yes)."""
+        out = [NOTHING_FIRST_CLI if asks else CHECK_FIRST, ""]
         for i in self.items:
             out.append(item_line(i))
         out += ["", A_COPY, self.destination(), self.limits_line(), *self.blocked, *self.not_complete, FREE, PREVIEW]
@@ -265,6 +268,13 @@ def free_name(cloud_name: str, used: set[str]) -> str:
 
 
 UNKNOWN = "We do not know yet whether the cloud saved {table}. Check again before you send."
+# the command line has no Check again: the same command again is the check. If the cloud saved the version, the review
+# says it is already there; if it is still saving, the same session is found again and waited for, without sending
+# a file again; if the commit never arrived, the version is sent, which is what the person asked for.
+UNKNOWN_CLI = (
+    "We do not know yet whether the cloud saved {table}. Run the same command again to check; it sends nothing if the "
+    "cloud has it."
+)
 
 
 def send_outcome(
@@ -280,7 +290,7 @@ def send_outcome(
     if report.committed:
         return "sent", None
     if report.commit_sent and not report.refused:
-        return "unknown", UNKNOWN.format(table=local)
+        return "unknown", (UNKNOWN_CLI if where == "cli" else UNKNOWN).format(table=local)
     if not isinstance(e, CloudError):
         return "not_sent", f"{went_wrong(local)} {NOTHING_CHANGED}"
     why = refused(e, where=where, workspace=workspace, cloud=cloud or report.cloud_name, local=local)

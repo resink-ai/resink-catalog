@@ -519,7 +519,7 @@ def send_command(args, device, err) -> int:
                 targets={args.table[0]: args.to} if args.to else None,
                 where="cli",
             )
-            for line in rev.lines():
+            for line in rev.lines(asks=not args.yes):
                 print(line)
             if not rev.to_send:
                 same = all(i.state == "same" for i in rev.items)
