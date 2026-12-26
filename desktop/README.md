@@ -16,7 +16,7 @@ app.
 **Intel Macs are not supported.** The engine is built from `uv.lock` with wheels only, and one of its libraries
 (cryptography, needed by `mcp`) has no wheel for macOS on Intel at the locked version. Supporting Intel Macs would mean
 compiling it from source, which broke the engine in an earlier test (two OpenSSL copies). Intel Mac users can install
-the command line (`pip install resink-catalog`).
+the command line from the repository (see the main README); it is not on PyPI yet.
 
 The builds are **unsigned**. macOS and Windows warn before opening an unsigned app downloaded from the internet. No
 build is published: CI keeps them 3 days as workflow artifacts, for testing.
