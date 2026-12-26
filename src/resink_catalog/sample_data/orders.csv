@@ -1,0 +1,4 @@
+order_id,customer_id,amount_usd
+101,1,1.00
+102,1,2.00
+103,2,3.00

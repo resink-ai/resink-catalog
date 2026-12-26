@@ -15,9 +15,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
 
-from . import __version__, connect, insight
+from . import __version__, connect, insight, sample
 from .catalog import Catalog, ImportErrorForUser
 from .cloud.http import CloudError
+from .cloud.invitation import NotInvited
 from .cloud.ui import CloudUi
 from .home import default_home
 from .iceberg_rest import build_router
@@ -97,6 +98,12 @@ class NoteBody(BaseModel):
     body: str
 
 
+class ReplacementsBody(BaseModel):
+    root: str | None = None
+    source_ids: list[int] | None = None
+    file: str | None = None  # one file chosen or dropped on the page, imported at once
+
+
 class TypesBody(BaseModel):
     column_types: dict[str, str]
 
@@ -115,6 +122,10 @@ class ScanBody(BaseModel):
     dropped: str | None = None  # 'reimport' or 'forget': what to do with sources whose table was dropped
 
 
+class InvitationBody(BaseModel):
+    url: str
+
+
 class LoginBody(BaseModel):
     workspace: str | None = None
 
@@ -123,13 +134,14 @@ class LogoutBody(BaseModel):
     local: bool = False  # delete the local tokens without revoking the device at accounts
 
 
-class PushBody(BaseModel):
+class ReviewBody(BaseModel):
+    tables: list[str]
+    targets: dict[str, str] = {}  # data set -> 'folder.name' in the cloud (default: the same name)
     workspace: str | None = None
-    target: str | None = None  # 'namespace.name' in the cloud workspace (default: the same name)
 
 
-class ConfirmBody(BaseModel):
-    accept: bool
+class SendBody(BaseModel):
+    review_id: str
 
 
 class SaveQueryBody(BaseModel):
@@ -218,8 +230,9 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
 
     @app.exception_handler(CloudError)
     def _cloud_error(request: Request, exc: CloudError):
-        lines = exc.lines()
-        return JSONResponse({"detail": "\n".join(lines), "lines": lines}, status_code=400)
+        lines = [line.removeprefix("error: ") for line in exc.lines()]  # said on a page, not in a terminal
+        code = 404 if isinstance(exc, NotInvited) else 400
+        return JSONResponse({"detail": "\n".join(lines), "lines": lines}, status_code=code)
 
     @app.exception_handler(insight.InsightError)
     def _insight_error(request: Request, exc: insight.InsightError):
@@ -288,7 +301,7 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
 
     @app.post("/api/v1/query")
     def query(body: QueryBody) -> dict:
-        return catalog().query_json(body.sql, body.limit, body.namespace, body.query_id, body.as_of)
+        return catalog().query_json(body.sql, body.limit, body.namespace, body.query_id, body.as_of, with_empty=True)
 
     @app.post("/api/v1/query/csv")
     def query_csv(body: QueryBody) -> Response:
@@ -306,6 +319,15 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
     def cloud_status() -> dict:
         return cloud.status()
 
+    @app.post("/api/v1/cloud/invitation")
+    def cloud_invite(body: InvitationBody) -> dict:
+        """Settings, "I have an invitation": the one cloud request an app without an invitation answers."""
+        return cloud.add_invitation(body.url)
+
+    @app.delete("/api/v1/cloud/invitation")
+    def cloud_uninvite() -> dict:
+        return cloud.remove_invitation()
+
     @app.post("/api/v1/cloud/login")
     def cloud_login(body: LoginBody | None = None) -> dict:
         """Starts the sign-in; the answer carries the address to open. Poll GET /api/v1/cloud for the result."""
@@ -322,15 +344,31 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
         except (NoSuchTableError, NoSuchNamespaceError):
             raise HTTPException(404, f"no such table: {name}") from None
 
-    @app.post("/api/v1/tables/{name}/push")
-    def push_start(name: str, body: PushBody | None = None) -> dict:
-        return snapshot_ids_as_text(
-            cloud.start_push(name, body.workspace if body else None, body.target if body else None)
-        )
+    @app.get("/api/v1/cloud/about")
+    def cloud_about() -> dict:
+        """The organisation and workspace by name, for Settings; None where the cloud does not say."""
+        return cloud.about()
 
-    @app.post("/api/v1/tables/{name}/push/confirm")
-    def push_confirm(name: str, body: ConfirmBody) -> dict:
-        return snapshot_ids_as_text(cloud.answer(name, body.accept))
+    @app.post("/api/v1/cloud/review")
+    def cloud_review(body: ReviewBody) -> dict:
+        """What Send would send, and the use of the limits. Nothing is sent."""
+        return cloud.review(body.tables, body.targets or None, body.workspace)
+
+    @app.post("/api/v1/cloud/send")
+    def cloud_send(body: SendBody) -> dict:
+        return cloud.send(body.review_id)
+
+    @app.get("/api/v1/cloud/send")
+    def cloud_sending() -> dict:
+        return cloud.sending()
+
+    @app.post("/api/v1/cloud/send/cancel")
+    def cloud_cancel() -> dict:
+        return cloud.cancel()
+
+    @app.post("/api/v1/cloud/send/check")
+    def cloud_check() -> dict:
+        return cloud.check_again()
 
     @app.get("/api/v1/sources")
     def sources(status: str | None = None) -> list[dict]:
@@ -363,6 +401,43 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
     @app.get("/api/v1/sources/{source_id}/preview")
     def source_preview(source_id: int, limit: int = 20) -> dict:
         return catalog().preview(source_id, max(1, min(limit, 200)))
+
+    @app.post("/api/v1/sources/{source_id}/preview")
+    def source_preview_with(source_id: int, body: TypesBody, limit: int = 20) -> dict:
+        """The preview with other column types than the saved ones, without saving them (only an import does)."""
+        return catalog().preview(source_id, max(1, min(limit, 200)), body.column_types)
+
+    @app.get("/api/v1/sample")
+    def sample_state() -> dict:
+        """The sample that comes with the app: `present`, its data set folder (`namespace`, `name`), its `tables`."""
+        return sample.state(catalog())
+
+    @app.post("/api/v1/sample")
+    def sample_add() -> dict:
+        """Try with sample orders: its 2 files, imported into a data set folder of their own. Works offline."""
+        return sample.add(catalog())
+
+    @app.post("/api/v1/sample/next")
+    def sample_next() -> list[dict]:
+        """Load the next export of the sample shop: it replaces the 3 orders with 4."""
+        try:
+            return [sample.load_next(catalog()).as_dict()]
+        except LookupError as e:
+            raise HTTPException(409, str(e)) from None
+
+    @app.delete("/api/v1/sample")
+    def sample_remove() -> dict:
+        """Remove what the sample made, and only that."""
+        return sample.remove(catalog())
+
+    @app.post("/api/v1/sources/replacements")
+    def replacements(body: ReplacementsBody) -> list[dict]:
+        """The imports of these sources (or of a folder's proposal) that would replace rows of a data set."""
+        if sum(x is not None for x in (body.root, body.source_ids, body.file)) != 1:
+            raise HTTPException(400, "give exactly one of `root`, `source_ids` or `file`")
+        if body.file is not None:
+            return catalog().file_replacements(body.file)
+        return catalog().replacements(body.source_ids, body.root)
 
     @app.post("/api/v1/tables/{name}/rename")
     def rename_table(name: str, body: RenameBody) -> dict:

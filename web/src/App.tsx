@@ -4,6 +4,7 @@ import { FoldersView } from "./FoldersView";
 import { attentionText, Health, useHealth } from "./Health";
 import { Home } from "./Home";
 import { QuestionPage } from "./QuestionPanel";
+import { SendPage } from "./SendPage";
 import { Icon, type IconName } from "./icons";
 import { Settings } from "./Settings";
 import { SqlView } from "./SqlView";
@@ -14,13 +15,14 @@ import { usePath } from "./useRoute";
 const THEME_LABEL: Record<Theme, string> = { system: "Theme: system", light: "Theme: light", dark: "Theme: dark" };
 const THEME_ICON: Record<Theme, IconName> = { system: "monitor", light: "sun", dark: "moon" };
 
-export type Section = "home" | "tables" | "folders" | "question" | "sql" | "connect" | "settings";
+export type Section = "home" | "tables" | "folders" | "question" | "send" | "sql" | "connect" | "settings";
 
 /** The place for a path (already moved to its new address by `usePath`). */
 export function sectionOf(path: string): Section {
   if (path === "/data/folders") return "folders";
   if (/^\/data\/question\/\d+$/.test(path)) return "question";
   if (path === "/data" || path.startsWith("/data/")) return "tables";
+  if (path === "/send") return "send";
   if (path.startsWith("/queries")) return "sql";
   if (path.startsWith("/connect")) return "connect";
   if (path.startsWith("/settings")) return "settings";
@@ -30,7 +32,7 @@ export function sectionOf(path: string): Section {
 /** The main places, in the order of the sidebar. A place shows only once its screen exists. */
 const NAV: { to: string; label: string; icon: IconName; sections: Section[] }[] = [
   { to: "/", label: "Home", icon: "home", sections: ["home"] },
-  { to: "/data", label: "Data", icon: "data", sections: ["tables", "folders", "question"] },
+  { to: "/data", label: "Data", icon: "data", sections: ["tables", "folders", "question", "send"] },
   { to: "/queries", label: "Queries", icon: "query", sections: ["sql"] },
   { to: "/connect", label: "Connect", icon: "plug", sections: ["connect"] },
   { to: "/settings", label: "Settings", icon: "gear", sections: ["settings"] },
@@ -97,6 +99,7 @@ export function App() {
         {section === "tables" && <TablesView selected={selected} go={go} />}
         {section === "folders" && <FoldersView key={search} go={go} search={search} />}
         {section === "question" && <QuestionPage key={path} id={Number(path.slice("/data/question/".length))} go={go} />}
+        {section === "send" && <SendPage key={search} search={search} go={go} />}
         {section === "sql" && <SqlView key={search} search={search} go={go} />}
         {section === "connect" && <Connect />}
         {section === "settings" && <Settings theme={theme} setTheme={setTheme} />}

@@ -7,12 +7,17 @@ leftovers of an interrupted import) are not copied. The access token and any cre
 
 `restore` validates the manifest (relative paths under `warehouse/` only, no symlinks), checks every file against its
 checksum while staging a full copy inside the home directory, then swaps the staged files in with renames and moves
-the old ones aside. It holds the catalog's exclusive lock (so it refuses while a server or any other process has the
-catalog open), and any failure during the swap or the final reference check renames everything back.
+the old ones aside. A backup made in another place (another folder, user name or drive, or another kind of computer)
+has the locations its Iceberg files record rewritten in the staged copy (relocate.py); the backup itself is only read.
+The staged copy is opened and every snapshot of every table counted before the swap, and again after it, before the
+old state is let go: a difference puts the old state back. It holds the catalog's exclusive lock (so it refuses
+while a server or any other process has the catalog open), and any failure during the swap or the final checks
+renames everything back.
 """
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import os
@@ -29,7 +34,18 @@ from .ai_activity import in_use_message
 from .catalog import Catalog
 from .home import SCHEMA_VERSION
 from .lock import OPEN_ELSEWHERE, CatalogInUse, CatalogLock
-from .restore_journal import JOURNAL, cleanup, durable_rename, fsync_dir, fsync_tree, recover, rollback, write_journal
+from .relocate import Move, Moves, RelocateError, plan_move, recorded_forms, relocate, staged_counts, table_counts
+from .restore_journal import (
+    JOURNAL,
+    cleanup,
+    durable_rename,
+    fsync_dir,
+    fsync_tree,
+    holders,
+    recover,
+    rollback,
+    write_journal,
+)
 
 BACKUP_FORMAT = 1
 MANIFEST = "manifest.json"
@@ -59,6 +75,19 @@ def _local_path(uri: str, *, windows: bool | None = None) -> Path:
     return Path(path)
 
 
+def _encoded_folder(uri: str) -> str | None:
+    """Earlier versions gave PyIceberg a `file:` URI for every warehouse, and PyIceberg does not percent-decode one:
+    a catalog in a folder whose name has a space or an accent got its tables written into a sibling folder named,
+    say, `Jan%C3%A9%20Doe`. The name of that folder when `uri` is such a file, else None."""
+    parsed = urlparse(uri)
+    if parsed.scheme != "file" or unquote(parsed.path) == parsed.path or not Path(parsed.path).is_file():
+        return None
+    for raw, plain in zip(PurePosixPath(parsed.path).parts, PurePosixPath(unquote(parsed.path)).parts, strict=False):
+        if raw != plain:
+            return raw
+    return None
+
+
 def referenced_files(cat: Catalog) -> set[Path]:
     """Every file any snapshot of any table needs, as absolute paths (all must be under <home>/warehouse)."""
     files: set[Path] = set()
@@ -72,6 +101,14 @@ def referenced_files(cat: Catalog) -> set[Path]:
                     uris.add(manifest.manifest_path)
                     for entry in manifest.fetch_manifest_entry(table.io, discard_deleted=False):
                         uris.add(entry.data_file.file_path)
+            for u in uris:
+                folder = _encoded_folder(u)
+                if folder is not None:
+                    raise BackupError(
+                        f"this catalog's tables are in the folder {folder!r} next to it (an earlier version "
+                        "mishandled the space or accent in the folder name), so it cannot be backed up yet; "
+                        "its data is complete and nothing was changed"
+                    )
             files |= {_local_path(u) for u in uris}
     warehouse = (cat.home / "warehouse").resolve()
     for f in files:
@@ -111,6 +148,8 @@ def backup(home: Path | str, dest: Path | str) -> dict:
             rel = f.resolve().relative_to(warehouse.resolve())
             target = dest / "warehouse" / rel
             target.parent.mkdir(parents=True, exist_ok=True)
+            if not f.is_file():
+                raise BackupError(f"the table file {rel.as_posix()} is missing from the data folder")
             shutil.copy2(f, target)
             entries.append({"path": f"warehouse/{rel.as_posix()}", "size": target.stat().st_size})
     except BaseException:
@@ -173,14 +212,14 @@ def verify_backup(src: Path | str) -> dict:
     db = src / "catalog.db"
     if db.is_symlink() or not db.is_file() or _sha256(db) != db_sha:
         raise BackupError("catalog.db in the backup is missing or does not match its checksum")
-    seen: set[str] = set()
+    seen: set[str] = set()  # without regard to case: one place on Windows and on a Mac
     for e in files:
         if not isinstance(e, dict) or not isinstance(e.get("size"), int) or not isinstance(e.get("sha256"), str):
             raise BackupError(f"malformed file entry in the backup manifest: {e!r}")
         rel = _safe_relpath(e.get("path"))
-        if rel.as_posix() in seen:
+        if rel.as_posix().lower() in seen:
             raise BackupError(f"{rel} is listed twice in the backup manifest")
-        seen.add(rel.as_posix())
+        seen.add(rel.as_posix().lower())
         f = src / rel
         cur = src
         for part in rel.parts:  # no component of the path may be a symbolic link
@@ -196,14 +235,49 @@ def verify_backup(src: Path | str) -> dict:
     return manifest
 
 
+def _held_by(path: Path) -> str:
+    """Who has `path` (or a file under it) open, as far as Windows says: this app itself, or the programs by name."""
+    files = [path] if path.is_file() else [p for p in path.rglob("*") if p.is_file()][:500]
+    found = holders(files)
+    if not found:
+        return "another program"
+    names = sorted({"this app itself" if pid == os.getpid() else name for name, pid in found})
+    return ", ".join(names)
+
+
 def _rename(a: Path, b: Path) -> None:
     """The one place the swap renames (durably: both parent directories are fsynced); tests make it fail part-way."""
     durable_rename(a, b)
 
 
-def _stage(src: Path, stage: Path, manifest: dict) -> None:
+WINDOWS_MAX_PATH = 259  # MAX_PATH (260) less the terminating character
+
+
+def _check_room(src: Path, home: Path, manifest: dict, stage_name: str, windows: bool | None = None) -> None:
+    """Before anything is written: enough free space, and on Windows no path longer than Windows allows."""
+    windows = os.name == "nt" if windows is None else windows
+    need = (src / "catalog.db").stat().st_size + sum(e["size"] for e in manifest["files"])
+    there = next(p for p in (home, *home.parents) if p.exists())  # the disk the data folder is (or will be) on
+    free = shutil.disk_usage(there).free
+    if free < need:
+        raise BackupError(
+            f"there is not enough free space: the restore needs about {need // 2**20 + 1} MB and "
+            f"{free // 2**20} MB are free"
+        )
+    if windows and manifest["files"]:
+        longest = max(len(str(home / stage_name / e["path"])) for e in manifest["files"])
+        if longest > WINDOWS_MAX_PATH:
+            raise BackupError(
+                f"the data folder {home} is too deep for Windows: a restored file would have a path of {longest} "
+                f"characters, and Windows allows {WINDOWS_MAX_PATH}. Choose a data folder with a shorter path"
+            )
+
+
+def _stage(src: Path, stage: Path, manifest: dict, home: Path | None = None) -> dict:
     """Copy and re-check everything into the existing, empty `stage` directory (inside home, so the final renames stay
-    on one filesystem)."""
+    on one filesystem). A backup from another place is moved to `home` in the staged copy. Returns the rows of every
+    snapshot of every table, read from the staged copy as it will be read in `home`."""
+    home = stage.parent if home is None else home
     stage_root = stage.resolve()
     for e in manifest["files"]:
         rel = _safe_relpath(e["path"])
@@ -227,11 +301,39 @@ def _stage(src: Path, stage: Path, manifest: dict) -> None:
             current = {r[0] for r in c.execute("SELECT metadata_location FROM iceberg_tables")}
         except sqlite3.OperationalError:
             current = set()  # a catalog without tables yet
-    listed = {_local_path(u).as_posix() for u in current}
-    have = {(Path(manifest["home"]) / e["path"]).as_posix() for e in manifest["files"]}
+    try:
+        with closing(sqlite3.connect(stage / "catalog.db")) as c:
+            previous = [r[0] for r in c.execute("SELECT previous_metadata_location FROM iceberg_tables") if r[0]]
+    except sqlite3.OperationalError:
+        previous = []
+    # Every table's metadata file is in the backup: each location, relative to the warehouse it names, is listed.
+    fold = (lambda x: x.lower()) if os.name == "nt" else (lambda x: x)
+    where = Moves(tuple(Move(f, "") for f in recorded_forms(manifest["home"], sorted(current) + previous)))
+    have = {fold(e["path"]) for e in manifest["files"]}
+    listed = set()
+    for u in current:
+        rest = where.rest(u)
+        if rest is None:
+            raise BackupError(
+                f"the tables in this backup are not in the data folder it records ({manifest['home']}); it cannot be "
+                "restored here"
+            )
+        listed.add(fold("warehouse" + rest))
     missing = sorted(listed - have)
     if missing:
         raise BackupError(f"the backup does not contain {len(missing)} table metadata file(s), e.g. {missing[0]}")
+    try:
+        move = plan_move(manifest["home"], home, sorted(current) + previous)
+        if move is not None:
+            relocate(stage, move)  # only the staged copy is written
+    except RelocateError as e:
+        raise BackupError(str(e)) from e
+    try:
+        return staged_counts(stage, home)
+    except BackupError:
+        raise
+    except Exception as e:
+        raise BackupError(f"the restored copy does not open ({type(e).__name__}: {str(e)[:200]})") from e
 
 
 def restore(src: Path | str, home: Path | str, replace: bool = False, locked: bool = False) -> dict:
@@ -242,11 +344,6 @@ def restore(src: Path | str, home: Path | str, replace: bool = False, locked: bo
     (see restore_journal.py) finish or undo it. The returned manifest has `moved_aside` (that directory or None)."""
     src, home = Path(src).resolve(), Path(home).resolve()
     manifest = verify_backup(src)
-    if Path(manifest["home"]) != home:
-        raise BackupError(
-            f"this backup was made from {manifest['home']}. Catalog files record absolute paths, so it can only be "
-            f"restored to that same location (use --home {manifest['home']})."
-        )
     home.mkdir(parents=True, exist_ok=True)
     if (home / "catalog.db").exists() and not replace:
         raise BackupError(f"{home} already has a catalog; pass --replace to move it aside and restore")
@@ -273,23 +370,44 @@ def _swap_in(src: Path, home: Path, manifest: dict) -> dict:
     sidecars = [home / f"catalog.db{x}" for x in ("-wal", "-shm", "-journal")]  # leftovers: nobody has it open
     existing = [p for p in (home / "catalog.db", *sidecars, home / "warehouse") if p.exists()]
     # exclusively created, never reused: mkdtemp fails rather than return a name that exists
+    _check_room(src, home, manifest, ".restore-stage-" + "x" * 8)  # mkdtemp adds 8 characters
     stage = Path(tempfile.mkdtemp(prefix=".restore-stage-", dir=home))
     replaced = Path(tempfile.mkdtemp(prefix=".restore-replaced-", dir=home))
     journal: dict | None = None  # set once this invocation has written its journal
     try:
-        _stage(src, stage, manifest)  # nothing in `home` has changed yet
+        counts = _stage(src, stage, manifest, home)  # nothing in `home` has changed yet
         fsync_tree(stage)  # the staged data is on disk before any journal says it may be swapped in
         fsync_dir(home)  # the staging and replaced directories exist durably
         moves = [[str(p), str(replaced / p.name)] for p in existing]
         moves += [[str(stage / name), str(home / name)] for name in ("warehouse", "catalog.db")]
         journal = {"format": 1, "state": "swapping", "stage": str(stage), "replaced": str(replaced), "moves": moves}
         write_journal(home, journal)  # durable BEFORE the first rename
+        # Catalogs closed earlier can still sit in reference cycles, their SQLAlchemy engines with a pooled SQLite
+        # connection to catalog.db. POSIX renames an open file; Windows refuses until the garbage is collected (the
+        # installed app had five such engines before a restore). Collect it now, not when Python gets round to it.
+        gc.collect()
         for a, b in moves:
-            _rename(Path(a), Path(b))
+            try:
+                _rename(Path(a), Path(b))
+            except PermissionError as e:  # Windows: another program has a file in it open
+                raise BackupError(
+                    f"{Path(a).name} could not be moved into place because {_held_by(Path(a))} has a file in it "
+                    f"open ({e.strerror or e}); the earlier state is back. Try again in a moment"
+                ) from e
         with closing(Catalog(home, lock=False)) as cat:  # we hold the exclusive lock ourselves
             missing = [str(f) for f in referenced_files(cat) if not f.is_file()]
-        if missing:
-            raise BackupError(f"restored catalog references {len(missing)} missing file(s), for example {missing[0]}")
+            if missing:
+                raise BackupError(
+                    f"restored catalog references {len(missing)} missing file(s), for example {missing[0]}"
+                )
+            try:
+                again = table_counts(cat.iceberg)
+            except Exception as e:
+                raise BackupError(
+                    f"the restored data does not open ({type(e).__name__}); the earlier state is back"
+                ) from e
+        if again != counts:
+            raise BackupError("the restored data does not read back as the backup holds it; the earlier state is back")
         committed = {**journal, "state": "committed"}
         # From here the outcome is uncertain: the marker may be on disk even if this call raises (for example when the
         # directory fsync after the replace fails). Drop our own record so the handler never undoes moves in-process;

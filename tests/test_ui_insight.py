@@ -56,8 +56,9 @@ def test_overview_finds_files_changed_since_the_import_and_dropped_tables(api, c
     cat.add_folder(folder)
     cat.import_folder(folder)
     f = folder / "sales.csv"
+    f.write_text(f.read_text() + f.read_text().splitlines()[-1] + "\n")  # its content changed after the import
     later = time.time() + 3600
-    os.utime(f, (later, later))  # modified after the import
+    os.utime(f, (later, later))
     kinds = {p["kind"]: p for p in api.get("/api/v1/overview").json()["problems"]}
     assert "changed" in kinds and kinds["changed"]["items"][0]["why"].startswith("the file was modified")
     cat.drop_table("exports.sales")
@@ -190,8 +191,7 @@ def versions(cat):
     cat.write_table("shop.orders", pd.DataFrame({"id": [1, 2, 3], "v": ["a", "b", "c"]}))
     cat.write_table("shop.orders", pd.DataFrame({"id": [4], "v": ["d"]}), mode="append")
     cat.write_table("shop.orders", pd.DataFrame({"id": [1, 2, 4, 9], "v": ["a", "B", "d", "z"]}))
-    t = cat.iceberg.load_table(("shop", "orders"))
-    return [s.snapshot_id for s in t.metadata.snapshots]
+    return [int(v["snapshot_id"]) for v in cat.table_info("shop.orders")["snapshots"]]  # the step inside is none
 
 
 def test_sample_and_query_as_of_a_snapshot(api, versions):

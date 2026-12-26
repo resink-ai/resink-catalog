@@ -31,11 +31,9 @@ import httpx2
 from ..credentials import NoSecureStore, TokenStore, credentials_dir, open_store
 from ..lock import blocking_lock
 from .http import Api, CloudError, RequestMaybeSent, check_url, fail
+from .invitation import NotInvited, invited_address
 
 CLIENT_ID = "resink-catalog"
-# Placeholders from the contract's `servers` (hosts not decided). Tests always pass their own URLs.
-DEFAULT_ACCOUNTS_URL = "https://accounts.resink.ai"
-DEFAULT_PUSH_URL = "https://api.resink.ai"
 ACCOUNTS_URL_ENV = "RESINK_ACCOUNTS_URL"
 PUSH_URL_ENV = "RESINK_PUSH_URL"
 LOGIN_TIMEOUT_SECONDS = 300  # section 3: the client gives up after 5 minutes
@@ -55,10 +53,16 @@ def device_file() -> Path:
 def cloud_urls(
     accounts_url: str | None = None, push_url: str | None = None, saved: dict | None = None
 ) -> tuple[str, str]:
-    """A flag wins, then the environment, then what was used at sign-in, then the default."""
+    """A flag wins, then the environment, then what was used at sign-in, then the invited address (which serves both).
+    There is no built-in address: without any of these the cloud is off."""
     saved = saved or {}
-    a = accounts_url or os.environ.get(ACCOUNTS_URL_ENV) or saved.get("accounts_url") or DEFAULT_ACCOUNTS_URL
-    p = push_url or os.environ.get(PUSH_URL_ENV) or saved.get("push_url") or DEFAULT_PUSH_URL
+    a = accounts_url or os.environ.get(ACCOUNTS_URL_ENV) or saved.get("accounts_url")
+    p = push_url or os.environ.get(PUSH_URL_ENV) or saved.get("push_url")
+    if not (a and p):
+        invited = invited_address()
+        if invited is None:
+            raise NotInvited()
+        a, p = a or invited, p or invited
     return check_url(a), check_url(p)
 
 

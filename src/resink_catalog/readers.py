@@ -67,6 +67,11 @@ def is_sqlite_file(path: Path) -> bool:
         return False
 
 
+# an error's plain sentence comes first; the reader's own words, for a support question, after DETAILS
+DETAILS = "\nDetails: "
+INTO_NEW = "import the file into a new data set (resink-catalog import FILE --table NAMESPACE.NAME)"
+
+
 def detect_format(path: Path) -> str | None:
     """csv, parquet, sqlite or xlsx (by suffix; a `.db` file must also carry the SQLite header), else None."""
     suffix = path.suffix.lower()
@@ -378,22 +383,24 @@ def read_text_notes(
             # with no quote character, where every such sequence is a record separator. With quotes it could be
             # inside a value, so the file is refused rather than imported with altered data.
             msg = str(e).splitlines()[0].replace(str(utf8), path.name)
+            what = "a table" if is_sheet else "a CSV file"
             if not isinstance(e, DATA_ERRORS):  # not about the file: never reported as an unreadable CSV
                 raise ReadError(
                     f"the file could not be read because of an internal error, not a fault in the file ({msg}); "
                     "import it again"
                 ) from e
             if "\r\r" not in text:
-                raise ReadError(f"not a readable CSV: {msg}") from e
+                raise ReadError(f"{path.name} could not be read as {what}.{DETAILS}{msg}") from e
             if '"' in text:
                 raise ReadError(
-                    "not a readable CSV: it has doubled carriage returns (`\\r\\r\\n` line endings) and quoted "
-                    "values, so they cannot be told from data; save it again with ordinary line endings"
+                    f"{path.name} could not be read as {what}: it has doubled carriage returns "
+                    "(`\\r\\r\\n` line endings) and quoted values, so they cannot be told from data; save it again "
+                    "with ordinary line endings"
                 ) from e
             try:
                 table = parse(re.sub(r"\r{2,}\n", "\r\n", text))
             except duckdb.Error:
-                raise ReadError(f"not a readable CSV: {msg}") from e
+                raise ReadError(f"{path.name} could not be read as {what}.{DETAILS}{msg}") from e
 
         def without_last() -> pa.Table | None:
             """The file read again without its last line (None when that cannot be done)."""
@@ -1415,7 +1422,7 @@ def _numbers(
         if name in decisions.text_columns:
             notes.append(
                 f"column {name}: kept as text, as it is in the table {decisions.text_columns[name]}, although its "
-                f"values are numbers (for example {values[0]!r}); to store numbers, drop the table and import again"
+                f"values are numbers (for example {values[0]!r}); to store numbers, {INTO_NEW}"
             )
             continue
         currencies = sorted({a.currency for a in parsed if a.currency})
@@ -1628,7 +1635,7 @@ def _decimals(
             if most:
                 notes.append(
                     f"column {name}: stored as an approximate number, as it is in the table it goes into, which an "
-                    "earlier version made; to store exact amounts, drop the table and import again"
+                    f"earlier version made; to store exact amounts, {INTO_NEW}"
                 )
             continue
         if into_decimal:
@@ -1674,7 +1681,7 @@ def read_parquet_notes(path: Path) -> tuple[pa.Table, list[str]]:
     try:
         table = pq.read_table(path)
     except Exception as e:  # pyarrow raises several types for corrupt files
-        raise ReadError(f"not a readable Parquet file: {e}") from e
+        raise ReadError(f"{path.name} could not be read as a Parquet file.{DETAILS}{e}") from e
     fields = []
     notes = []
     for f in table.schema:  # Iceberg v2 has microsecond timestamps at most

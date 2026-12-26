@@ -21,6 +21,7 @@ from fastapi.encoders import jsonable_encoder
 from pyiceberg.catalog import Catalog as IcebergCatalog
 
 from .store import DEFAULT_NAMESPACE
+from .versions import step_words, steps
 
 DEFAULT_LIMIT = 1000
 
@@ -479,6 +480,8 @@ def query_arrow(
         refs, ctes = _table_refs(con, sql)
         needed, unqualified = _resolve(catalog, refs, ctes, namespace)
         stop_if_cancelled()
+        empty: list[str] = []  # the tables the query read that have no rows: "no rows at all", not "no row matches"
+        current: list[str] = []  # the tables read as they are now (not an earlier version): files may be missing
         for i, ident in enumerate(needed):  # only the tables the query names are read
             stop_if_cancelled()
             ns, name = ident
@@ -486,9 +489,14 @@ def query_arrow(
             tbl = catalog.load_table(ident)
             if snapshot is not None and tbl.snapshot_by_id(int(snapshot)) is None:
                 raise QueryError(f"{ns}.{name} has no snapshot {snapshot}")
-            con.register(
-                f"_src{i}", (tbl.scan(snapshot_id=int(snapshot)) if snapshot is not None else tbl.scan()).to_arrow()
-            )
+            if snapshot is not None and int(snapshot) in steps(tbl):  # no version, also not for an AI tool
+                raise QueryError(step_words(f"{ns}.{name}", snapshot))
+            rows = (tbl.scan(snapshot_id=int(snapshot)) if snapshot is not None else tbl.scan()).to_arrow()
+            if rows.num_rows == 0:
+                empty.append(f"{ns}.{name}")
+            if snapshot is None:
+                current.append(f"{ns}.{name}")
+            con.register(f"_src{i}", rows)
             con.execute(f'CREATE SCHEMA IF NOT EXISTS "{ns}"')
             con.execute(f'CREATE VIEW "{ns}"."{name}" AS SELECT * FROM _src{i}')
         stop_if_cancelled()  # the last table may have loaded while the cancel arrived
@@ -501,7 +509,8 @@ def query_arrow(
             stop_if_cancelled()
             result = con.sql(text).to_arrow_table()
             stop_if_cancelled()  # a cancel that landed between the last check and the start is still reported
-            return result
+            meta = {EMPTY_KEY: json.dumps(empty), READ_KEY: json.dumps(current)}
+            return result.replace_schema_metadata({**(result.schema.metadata or {}), **meta})
         except duckdb.InterruptException as e:
             raise QueryError(timeout_text(timeout) if timed_out.is_set() else "query cancelled") from e
         except duckdb.OutOfMemoryException as e:
@@ -571,6 +580,15 @@ def column_types(schema: pa.Schema) -> list[str]:
     return out
 
 
+EMPTY_KEY = b"resink.empty_tables"
+READ_KEY = b"resink.read_tables"  # the data sets a query read as they are now
+
+
+def read_tables(table) -> list[str]:
+    """The data sets a result of `query_arrow` read as they are now (not as an earlier version)."""
+    return json.loads((table.schema.metadata or {}).get(READ_KEY, b"[]"))
+
+
 def run_query(
     catalog: IcebergCatalog,
     sql: str,
@@ -580,8 +598,11 @@ def run_query(
     as_of: dict[str, int] | None = None,
     timeout: float | None = None,
     memory_limit: str | None = None,
+    with_empty: bool = False,
+    with_read: bool = False,
 ) -> dict[str, Any]:
-    """JSON-friendly result for the HTTP API: at most `limit` rows, `truncated` says if there were more."""
+    """JSON-friendly result for the HTTP API: at most `limit` rows, `truncated` says if there were more;
+    `with_empty` adds `empty_tables`, `with_read` adds `read_tables` (`read_tables`)."""
     as_of = {k.lower(): v for k, v in (as_of or {}).items()}
     table = query_arrow(catalog, sql, limit + 1, namespace, query_id, as_of, timeout, memory_limit)
     rows = table.to_pylist()
@@ -591,4 +612,7 @@ def run_query(
         # decimals as text ("19.99"): a JSON number would be a double, and exact amounts would not stay exact
         "rows": jsonable_encoder([[json_value(v) for v in r.values()] for r in rows[:limit]]),
         "truncated": len(rows) > limit,
+        # for the page: the data sets the query read that have no rows at all (no row is then not "no row matches")
+        **({"empty_tables": json.loads((table.schema.metadata or {}).get(EMPTY_KEY, b"[]"))} if with_empty else {}),
+        **({"read_tables": read_tables(table)} if with_read else {}),
     }

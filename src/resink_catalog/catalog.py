@@ -26,11 +26,14 @@ from pyiceberg.exceptions import NamespaceAlreadyExistsError, NoSuchNamespaceErr
 from pyiceberg.expressions import And, EqualTo, In, NotEqualTo, NotIn
 
 from . import columns as cm
+from . import first_lines
 from . import repeats as rp
 from .home import default_home, ensure_home, init_db
 from .lock import CatalogLock
 from .query import cancel_query, column_types, json_value, query_arrow, run_query
 from .readers import (
+    DETAILS,
+    INTO_NEW,
     PACKAGE_SUFFIXES,
     XLSX_SUFFIXES,
     Decisions,
@@ -48,12 +51,18 @@ from .readers import (
     type_name,
 )
 from .restore_journal import recover as recover_interrupted_restore
+from .sample import ABOUT as SAMPLE_ABOUT
+from .sample import folder_of
+from .sample import settle as settle_sample
+from .sample import tables as sample_tables
 from .schema_rules import push_under_new_name
 from .sqlite_reader import list_objects, read_table
 from .store import DEFAULT_NAMESPACE, open_iceberg, slug, split_name
+from .versions import one_write, versions
 
 log = logging.getLogger(__name__)
 
+FILES_PROPERTY = "resink.files"  # a snapshot property: the file (or sheet) whose import made this version, as JSON
 SOURCE_COLUMN = "_source_file"  # present in tables built from several export files of one source
 SOURCE_FIELDS = (
     *"id root_id path member format content_hash target_table mode last_import status error rows".split(),
@@ -67,6 +76,7 @@ DATE_PARTS = re.compile(r"(\d{4}[-_]?\d{2}[-_]?\d{2}|\d{8}|\d{4}[-_]\d{2}|\d+)")
 
 # Sources `import` takes up. A waiting source is tried again: another file of its export may now settle its question.
 PENDING = ("proposed", "changed", "error", "waiting")
+NOT_COMPLETE_FILES = 3  # files named in `not_complete`; the others are counted in `more` (a small AI tool result)
 
 SOURCES_OF_TEXT = ("user", "ai")  # who wrote a tag or note
 MAX_TAG, MAX_TAGS_PER_CALL, MAX_NOTE = 64, 20, 5000
@@ -88,7 +98,7 @@ class ImportResult:
     source_id: int
     path: str
     table: str
-    outcome: str  # created | updated | unchanged | error | skipped | waiting
+    outcome: str  # created | updated | unchanged | kept | error | skipped | waiting
     rows: int | None = None
     error: str | None = None
     notes: list[str] = dc_field(default_factory=list)  # what was changed to make the file importable
@@ -153,6 +163,7 @@ class Catalog:
             self.db_path = init_db(self.home)
             self._iceberg = open_iceberg(self.home)
             self.migrated = self._migrate_default_namespace()
+            settle_sample(self)  # after a restore into another place: the sample's rows point here from the start
         except BaseException:
             self.close()  # never leave a pooled connection or the lock behind
             raise
@@ -220,6 +231,11 @@ class Catalog:
 
     def list_tables(self) -> list[dict]:
         stale = self.superseded()
+        unit_notes = self._unit_notes()
+        made_by_sample = sample_tables(self)  # they say so in `about`, also to an AI tool
+        missing: dict[str, list[dict]] = defaultdict(list)  # files whose rows are not in the data set
+        for f in self._missing_files():
+            missing[f["table"].lower()].append(f)
         tags: dict[str, list[dict]] = defaultdict(list)
         for t in self.list_tags():
             tags[t["table"]].append({"id": t["id"], "tag": t["tag"], "source": t["source"]})
@@ -232,13 +248,18 @@ class Catalog:
                     {
                         "name": ".".join(ident),
                         "columns": [f.name for f in t.schema().fields],
-                        "snapshots": len(t.metadata.snapshots),
+                        # what the import found a column's amounts are in: {"Total": "$"} (the numbers are plain)
+                        "units": self._column_units(t, unit_notes.get(".".join(ident).lower(), [])),
+                        "snapshots": len(versions(t)),
+                        **({"about": SAMPLE_ABOUT} if ".".join(ident) in made_by_sample else {}),
                         "current_snapshot_id": snap.snapshot_id if snap else None,
                         "rows": int(snap.summary["total-records"]) if snap and snap.summary else 0,
                         "tags": tags.get(".".join(ident), []),
                         "superseded": stale.get(".".join(ident)),
                     }
                 )
+                if gap := _not_complete(missing.get(".".join(ident).lower(), [])):
+                    out[-1]["not_complete"] = gap
         return sorted(out, key=lambda d: d["name"])
 
     def explore(self) -> dict:
@@ -274,6 +295,83 @@ class Catalog:
                 )
             spaces.append({"name": ".".join(ns), "tables": tables})
         return {"namespaces": spaces}
+
+    def _unit_notes(self) -> dict[str, list[tuple[str, str, dict[str, str]]]]:
+        """Per table, each file's name (as in `_source_file`), last import and the units its last import's notes name
+        ({column in lower case: unit}). Skipped and forgotten files are left out."""
+        out: dict[str, list[tuple[str, str, dict[str, str]]]] = defaultdict(list)
+        with closing(self._conn()) as conn:
+            rows = conn.execute(
+                "SELECT target_table, path, member, last_import, last_notes FROM data_sources "
+                "WHERE last_import IS NOT NULL AND status NOT IN ('skipped', 'forgotten')"
+            ).fetchall()
+        for table, path, member, at, notes in rows:
+            units = {}
+            for note in json.loads(notes) if notes else []:
+                m = UNIT_NOTE.match(note)
+                if m:
+                    pct = "fraction (0.25 means 25%)" if m.group("pct") else None
+                    units[m.group("col").lower()] = m.group("cell") or m.group("csv") or pct
+            out[str(table).lower()].append((_source_name({"path": path, "member": member}), at, units))
+        return out
+
+    def _column_units(self, t, sources: list[tuple[str, str, dict[str, str]]]) -> dict[str, str]:
+        """The unit of each column whose import found one, counted over the files whose rows are in the table now and
+        that fill this column: "$" when every one of them gave "$"; otherwise what is known ("$ in 2 of 3 files; not
+        stated in the others", "$ in 2 files, € in 1"), never a guess."""
+        noted = {c for _, _, units in sources for c in units}
+        columns = [f.name for f in t.schema().fields if f.name.lower() in noted]
+        if not columns:
+            return {}
+        latest = {}  # a file's name -> its units, from its last import (two folders may hold a file of one name)
+        for name, _at, units in sorted(sources, key=lambda s: s[1]):
+            latest[name] = units
+        names = [f.name for f in t.schema().fields]
+        snap = t.current_snapshot()
+        if SOURCE_COLUMN in names and snap is not None:
+            key = (t.metadata_location, tuple(columns))
+            cache = self.__dict__.setdefault("_filled_by_file", {})
+            if key not in cache:
+                if len(cache) > 256:  # one entry per table version read: keep it small
+                    cache.clear()
+                data = t.scan(selected_fields=(SOURCE_COLUMN, *columns)).to_arrow()
+                cache[key] = {
+                    c: set(pc.unique(pc.filter(data.column(SOURCE_COLUMN), pc.is_valid(data.column(c)))).to_pylist())
+                    for c in columns
+                }
+            files_of = cache[key]
+        else:  # one file at a time: the table holds the last imported file's rows
+            last = max(sources, key=lambda s: s[1])[0]
+            files_of = {c: {last} for c in columns}
+        out = {}
+        for c in columns:
+            files = sorted(f for f in files_of[c] if f is not None)
+            if not files:
+                continue
+            given = [latest.get(f, {}).get(c.lower()) for f in files]
+            text = _unit_text(given)
+            if text:
+                out[c] = text
+        return out
+
+    def _first_line_columns(self, table: str, columns: list[str]) -> dict[str, str]:
+        """The columns the last import of every file of this table found filled only on the first line of each
+        group, with the key: {'Created at': 'Name'}. Files whose notes name such columns must agree (a file of
+        one-line orders names none, and proves nothing either way)."""
+        with closing(self._conn()) as conn:
+            kept = [
+                json.loads(r[0])
+                for r in conn.execute(
+                    "SELECT last_notes FROM data_sources WHERE target_table = ? AND last_notes IS NOT NULL "
+                    "AND status NOT IN ('skipped', 'forgotten')",
+                    (table,),
+                )
+            ]
+        per_file = [{k: v for n in notes for k, v in first_lines.read_note(n, columns).items()} for notes in kept]
+        per_file = [f for f in per_file if f]
+        if not per_file:
+            return {}
+        return {c: k for c, k in per_file[0].items() if all(f.get(c) == k for f in per_file[1:])}
 
     def _all_notes(self) -> list[dict]:
         with closing(self._conn()) as conn:
@@ -341,14 +439,15 @@ class Catalog:
         local = ".".join(split_name(name))
         for ws, cloud, since in self._left_behind(local):
             blockers.append(
-                f"kept on this computer only since {since}: its cloud copy {cloud} (workspace {ws}) is no longer "
-                f"updated; {push_under_new_name(local)}"
+                f"kept on this computer only since {since}: its copy in the cloud, {cloud} (workspace {ws}), is no "
+                f"longer updated; {push_under_new_name(local)}"
             )
         blockers += self._pushed_conflicts(t, local)
         return blockers
 
     def _pushed_conflicts(self, t, name: str) -> list[str]:
-        """A change since a push that the cloud refuses (a first push starts after such a change instead)."""
+        """A change since the version the cloud has that the cloud refuses (a first send is the current version only,
+        so it is never refused for this)."""
         from .schema_rules import last_refused
 
         history, snap = [], t.current_snapshot()
@@ -361,7 +460,7 @@ class Catalog:
         for _, cloud, last in self._cloud_copies(name):
             if last in ids and (refused := last_refused(t, history[ids.index(last) :])):
                 out.append(
-                    f"since the last push to {cloud}, {refused[1]}, which the cloud refuses; "
+                    f"since it was last sent to the cloud as {cloud}, {refused[1]}, which the cloud refuses; "
                     + push_under_new_name(name)
                 )
         return sorted(set(out))
@@ -497,6 +596,8 @@ class Catalog:
         ns, tbl = split_name(name)
         t = self.iceberg.load_table((ns, tbl))
         blockers = self.push_blockers(name)
+        units = self._column_units(t, self._unit_notes().get(f"{ns}.{tbl}".lower(), []))
+        firsts = self._first_line_columns(f"{ns}.{tbl}", [f.name for f in t.schema().fields])
         return {
             "tags": [{"id": t["id"], "tag": t["tag"], "source": t["source"]} for t in self.list_tags(f"{ns}.{tbl}")],
             "notes": (page := self.list_notes(f"{ns}.{tbl}", notes_after, notes_limit)),
@@ -506,24 +607,32 @@ class Catalog:
             "push_blockers": blockers,
             "name": f"{ns}.{tbl}",
             "schema": [
-                {"name": f.name, "type": str(f.field_type), "required": f.required, "about": _about(f.doc)}
+                {
+                    "name": f.name,
+                    "type": str(f.field_type),
+                    "required": f.required,
+                    "about": _about(f.doc),
+                    **({"unit": units[f.name]} if f.name in units else {}),
+                    # filled only on the first line of each `Name` (the other lines of that Name leave it empty)
+                    **({"only_on_first_line_of": firsts[f.name]} if f.name in firsts else {}),
+                }
                 for f in t.schema().fields
             ],
-            "snapshots": [
-                {
-                    "snapshot_id": s.snapshot_id,
-                    "timestamp_ms": s.timestamp_ms,
-                    "operation": s.summary.operation.value,
-                    **_counts(s),
-                }
-                for s in t.metadata.snapshots
-            ],
+            # one per write: the step inside a replacement is not listed; each with the file(s) it came from
+            "snapshots": versions(t, _version_files),
+            **({"about": SAMPLE_ABOUT} if f"{ns}.{tbl}" in sample_tables(self) else {}),
+            # files whose rows are not in it (they wait, failed, changed or are new): above its rows and profile
+            **({"not_complete": gap} if (gap := self.not_complete([f"{ns}.{tbl}"])) else {}),
             "location": t.location(),
             "details": self.details(f"{ns}.{tbl}"),
         }
 
-    def _write(self, name: str, data: pa.Table, mode: str, source_file: str | None = None) -> tuple[bool, int]:
-        """Write an Arrow table. Returns (created, rows). `source_file` replaces only that file's rows."""
+    def _write(
+        self, name: str, data: pa.Table, mode: str, source_file: str | None = None, files: list[str] | None = None
+    ) -> tuple[bool, int]:
+        """Write an Arrow table. Returns (created, rows). `source_file` replaces only that file's rows; `files` names
+        the file(s) the new version comes from (describe shows them with the version)."""
+        props = {FILES_PROPERTY: json.dumps(files)} if files else {}
         ns, tbl = split_name(name)
         self._ensure_namespace(ns)
         created = False
@@ -538,12 +647,13 @@ class Catalog:
             data = _align(data, table)
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="Delete operation did not match any records")
+            one = {**one_write(), **props}  # a replacement is two snapshots: one version
             if source_file is not None:
-                table.overwrite(data, overwrite_filter=EqualTo(SOURCE_COLUMN, source_file))
+                table.overwrite(data, overwrite_filter=EqualTo(SOURCE_COLUMN, source_file), snapshot_properties=one)
             elif mode == "append":
-                table.append(data)
+                table.append(data, snapshot_properties=one)
             else:
-                table.overwrite(data)
+                table.overwrite(data, snapshot_properties=one)
         return created, data.num_rows
 
     def write_table(self, name: str, data: Any, mode: str = "overwrite") -> None:
@@ -571,10 +681,12 @@ class Catalog:
         as_of: dict[str, int] | None = None,
         timeout: float | None = None,
         memory_limit: str | None = None,
+        with_empty: bool = False,
     ) -> dict:
         """`as_of` maps 'namespace.table' to a snapshot id: the query then reads that table as it was then.
-        `timeout` and `memory_limit` bound a query from an AI tool (see query.py)."""
-        return run_query(
+        `timeout` and `memory_limit` bound a query from an AI tool (see query.py). `with_empty` adds
+        `empty_tables`, the data sets read that have no rows at all."""
+        out = run_query(
             self.iceberg,
             sql,
             limit=limit,
@@ -583,7 +695,43 @@ class Catalog:
             as_of=as_of,
             timeout=timeout,
             memory_limit=memory_limit,
+            with_empty=with_empty,
+            with_read=True,
         )
+        missing = self.not_complete(out.pop("read_tables"))
+        return {**out, "not_complete": missing} if missing else out
+
+    def not_complete(self, tables: list[str]) -> dict | None:
+        """The files whose rows are missing from these data sets as they are now: a file waits for an answer, could
+        not be imported, has changed since its import, or is not imported yet. A file left aside on purpose, one
+        answered "keep the data set as it is", one that is gone, or one that wants another file's name, does not
+        count. None when nothing is missing; otherwise a sentence for the page and for an AI tool, and at most
+        `NOT_COMPLETE_FILES` of the files (`more`: how many others)."""
+        read = {t.lower() for t in tables}
+        return _not_complete([f for f in self._missing_files() if f["table"].lower() in read]) if read else None
+
+    def _missing_files(self) -> list[dict]:
+        """Each file whose current content is not in its data set, with the reason (see `not_complete`)."""
+        from .insight import content_digest, modified_since_import
+
+        found = []
+        for s in self.sources():
+            if not s["target_table"]:
+                continue
+            reason = None
+            if s["status"] == "waiting":
+                reason = "waits for your answer"
+            elif s["status"] == "error":
+                back = s["content_hash"] and content_digest(s["path"]) == s["content_hash"]
+                reason = None if back else "could not be imported"
+            elif s["status"] == "changed" or modified_since_import(s):
+                reason = "has changed since it was imported"
+            elif s["status"] == "proposed":
+                reason = "is not imported yet"
+            if reason:
+                name = Path(s["path"]).name + (f" (sheet {s['member']})" if s["member"] else "")
+                found.append({"source_id": s["id"], "file": name, "table": s["target_table"], "reason": reason})
+        return found
 
     def query_csv(
         self,
@@ -673,11 +821,14 @@ class Catalog:
             raise ImportErrorForUser(f"unknown source {source_id}")
         return _source_dict(row)
 
-    def preview(self, source_id: int, limit: int = 20) -> dict:
-        """What importing this source would produce: inferred types, the user's overrides and sample rows."""
+    def preview(self, source_id: int, limit: int = 20, column_types: dict[str, str] | None = None) -> dict:
+        """What importing this source would produce: inferred types, the user's overrides and sample rows, and
+        `into`: whether it makes a new data set, replaces its rows or adds to them. `column_types` (not saved)
+        shows the file with other types than the saved ones: only an import saves them."""
         src = self.source(source_id)
         out: dict[str, Any] = {"source": src, "columns": [], "rows": [], "error": None, "notes": []}
         out["question"] = None
+        out["into"] = self.into(src)
         try:
             try:
                 inferred, out["notes"] = self._read_source(src)
@@ -687,7 +838,7 @@ class Catalog:
         except (ReadError, OSError) as e:
             out["error"] = str(e)
             return out
-        overrides = src["column_types"] or {}
+        overrides = (src["column_types"] or {}) if column_types is None else self._valid_types(column_types)
         out["columns"] = [
             {"name": f.name, "inferred": type_name(f.type), "type": overrides.get(f.name, type_name(f.type))}
             for f in inferred.schema
@@ -701,13 +852,95 @@ class Catalog:
         out["rows"] = json.loads(json.dumps(shown.slice(0, limit).to_pylist(), default=str))
         return out
 
-    def set_types(self, source_id: int, column_types: dict[str, str]) -> dict:
-        """Save the user's column type choices for a source; they are used by every import of it."""
+    @staticmethod
+    def _valid_types(column_types: dict[str, str]) -> dict[str, str]:
         from .readers import TYPE_NAMES
 
         bad = {c: t for c, t in column_types.items() if t not in TYPE_NAMES}
         if bad:
             raise ImportErrorForUser(f"unknown type {bad}; choose one of {', '.join(TYPE_NAMES)}")
+        return column_types
+
+    def into(self, src) -> dict:
+        """What an import of the source does to its data set: `exists` false makes it new; else `mode` overwrite
+        replaces its `rows`, append adds to them."""
+        out = {"table": src["target_table"], "mode": src["mode"], "exists": False, "rows": 0}
+        try:
+            table = self.iceberg.load_table(split_name(src["target_table"]))
+        except NoSuchTableError:
+            return out
+        snap = table.current_snapshot()
+        out["exists"] = True
+        out["rows"] = int(snap.summary["total-records"]) if snap and snap.summary else 0
+        return out
+
+    def replacements(self, source_ids: list[int] | None = None, root: Path | str | None = None) -> list[dict]:
+        """The imports among these sources (or the files `import_folder(root)` would import) that replace rows of
+        a data set: each with `source_id`, `path`, `member`, `table` and the `rows` it replaces. The page shows
+        them first, with Replace and Cancel; a new data set or an added month needs no extra click."""
+        if root is not None:
+            path = str(Path(root).expanduser().resolve())
+            with closing(self._conn()) as conn:
+                r = conn.execute("SELECT id FROM data_roots WHERE path = ?", (path,)).fetchone()
+            todo = [s for s in self.sources() if r is not None and s["root_id"] == r["id"] and s["status"] in PENDING]
+        else:
+            todo = [self.source(i) for i in source_ids or []]
+        return self._replacing(todo)
+
+    def _replacing(self, todo: list[dict]) -> list[dict]:
+        out, hashes = [], {}
+        for s in todo:
+            into = self.into(s)
+            if not (into["exists"] and into["mode"] != "append" and into["rows"] > 0):
+                continue
+            p = Path(s["path"])
+            if s.get("content_hash") and p.is_file():  # the same content again replaces nothing: no extra click
+                if s["path"] not in hashes:
+                    hashes[s["path"]] = file_hash(p)
+                if hashes[s["path"]] == s["content_hash"]:
+                    continue
+            out.append(
+                {"source_id": s["id"], "path": s["path"], "member": s["member"], "table": into["table"]}
+                | {"rows": into["rows"]}
+            )
+        return out
+
+    def file_replacements(self, path: Path | str) -> list[dict]:
+        """`replacements` for one file chosen or dropped on the page, which is imported at once (`import_file`,
+        `import_database`, `import_workbook`): the data sets it would replace rows of. A new file whose data set
+        does not exist yet, or a file with the same content as at its last import, replaces nothing."""
+        p = Path(path).expanduser().resolve()
+        if not p.is_file():
+            return []
+        with closing(self._conn()) as conn:
+            known = [
+                _source_dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM data_sources WHERE path = ? AND status NOT IN ('skipped')", (str(p),)
+                )
+            ]
+        todo = list(known)
+        fmt = detect_format(p)
+        if not known and fmt in ("csv", "parquet"):
+            todo = [{"id": 0, "path": str(p), "member": "", "mode": "overwrite", "content_hash": None}]
+            todo[0]["target_table"] = f"{DEFAULT_NAMESPACE}.{slug(p.stem)}"
+        elif fmt == "sqlite":
+            members = {s["member"] for s in known}
+            try:
+                objects = [o for o in list_objects(p) if o.kind == "table" and o.name not in members]
+            except ReadError:
+                objects = []
+            ns = slug(p.stem, "imported")
+            todo += [
+                {"id": 0, "path": str(p), "member": o.name, "mode": "overwrite", "content_hash": None}
+                | {"target_table": f"{ns}.{slug(o.name)}"}
+                for o in objects
+            ]
+        return self._replacing(todo)
+
+    def set_types(self, source_id: int, column_types: dict[str, str]) -> dict:
+        """Save the user's column type choices for a source; they are used by every import of it."""
+        column_types = self._valid_types(column_types)
         self.source(source_id)
         with closing(self._conn()) as conn, conn:
             conn.execute(
@@ -737,7 +970,9 @@ class Catalog:
         root = Path(folder).expanduser().resolve()
         if not root.is_dir():
             raise ImportErrorForUser(f"not a folder: {root}")
-        units, ignored = _discover(root, self.home.resolve())
+        # the app's data folder is never read as data, except the sample's own files (sample.py)
+        inside = folder_of(self.home).resolve()
+        units, ignored = _discover(root, None if inside in root.parents else self.home.resolve())
         mine = {(str(u.path), u.member) for u in units}
         with closing(self._conn()) as conn:  # tables other files already import into: a new file may not take them
             taken = {
@@ -1051,7 +1286,7 @@ class Catalog:
                 pushed = self._pushed(target)
                 text_columns = {
                     c: (
-                        f"{target} (which has no value in it yet, but was pushed to the cloud, and the cloud would "
+                        f"{target} (which has no value in it yet, but was sent to the cloud, and the cloud would "
                         "refuse a type change)"
                         if c in empty
                         else target
@@ -1157,12 +1392,12 @@ class Catalog:
         if choice not in ("day_first", "month_first"):
             raise ImportErrorForUser(
                 "choose day_first or month_first; a column cannot change between text and dates in a table that "
-                "exists: drop the table and import again to choose differently"
+                f"exists; to choose differently, {INTO_NEW}"
             )
         if answered[column]["order"] == "text":
             raise ImportErrorForUser(
                 f"column {column} is kept as text; a column cannot change between text and dates in a table that "
-                "exists: drop the table and import again to choose differently"
+                f"exists; to choose differently, {INTO_NEW}"
             )
         for s in self._scope_sources(src):  # the data outranks an answer
             u = (s["date_basis"] or {}).get(column) or {}
@@ -1211,6 +1446,21 @@ class Catalog:
                         )
         return notes
 
+    def _clash_words(self, src) -> str:
+        """Why a source whose data set name another file has is not imported, and the way out."""
+        with closing(self._conn()) as conn:
+            other = conn.execute(
+                "SELECT path, member FROM data_sources WHERE target_table = ? AND id != ? "
+                "ORDER BY status = 'imported' DESC, id LIMIT 1",
+                (src["target_table"], src["id"]),
+            ).fetchone()
+        name = Path(src["path"]).name + (f" (sheet {src['member']})" if src["member"] else "")
+        holder = f"the rows of {other['path']}" if other else "the rows of another file"
+        return (
+            f"{name} is not imported: its data set would be {src['target_table']}, which holds {holder}. "
+            "Add its folder in Folders and choose another name for it there."
+        )
+
     def import_source(self, source_id: int, again: str | None = None) -> ImportResult:
         """Import one source. `again` reads it again although its content did not change, and says why in a note
         (an order its dates were read in turned out wrong)."""
@@ -1221,6 +1471,17 @@ class Catalog:
         if src["status"] == "skipped":
             return ImportResult(
                 source_id, src["path"], src["target_table"], "skipped", None, src["error"], [], member=src["member"]
+            )
+        if src["status"] == "clash":  # another file has the name: never imported over its rows (a workbook chosen)
+            return ImportResult(
+                source_id,
+                src["path"],
+                src["target_table"],
+                "error",
+                None,
+                self._clash_words(src),
+                [],
+                member=src["member"],
             )
         question = json.loads(src["question"]) if src["question"] else None
         if src["status"] == "waiting" and question and question.get("kind") == "join":  # its table stays as it is
@@ -1243,6 +1504,11 @@ class Catalog:
             return self._finish(src, "error", error=f"cannot read file: {e}", status="missing")
         if not again and src["status"] == "imported" and src["content_hash"] == digest and self._exists(target):
             return ImportResult(source_id, src["path"], target, "unchanged", src["rows"], member=src["member"])
+        back = src["status"] in ("error", "missing") and src["content_hash"] == digest
+        if not again and back and self._exists(target):
+            # a file that failed (or went away) and is back to the content its data set holds: no new version, the
+            # earlier error is over ("Already up to date")
+            return self._finish(src, "unchanged", rows=src["rows"])
         table_digest = None
         decisions = self._decisions(src)
         try:
@@ -1267,8 +1533,12 @@ class Catalog:
             before = list(data.schema.names)
             try:
                 data, column_notes = self._columns(src, data, decisions)
+                keep, lost_notes = self._lost_columns(src, data, decisions)
             except NeedsAnswer as e:  # the file waits; the table keeps its content, the other files still import
                 return self._finish(src, "waiting", error=str(e), status="waiting", question=e.question)
+            if keep:  # answered: the data set stays as it is, for this content of the file
+                return self._finish(src, "kept", rows=src["rows"], digest=digest, status="imported", notes=lost_notes)
+            column_notes = [*column_notes, *lost_notes]
             try:
                 data, retype_notes = self._change_types(src, data)
             except NeedsAnswer as e:  # the file waits; the table keeps its content, the other files still import
@@ -1276,6 +1546,8 @@ class Catalog:
             notes = [*notes, *column_notes, *retype_notes]
             data, time_notes, fills = self._times(src, data, dict(zip(before, data.schema.names, strict=True)), moments)
             notes = [*notes, *time_notes]
+            if found := first_lines.first_line_columns(data):  # only a note: no value is filled in or changed
+                notes = [*notes, first_lines.note(*found)]
             if self._exists(target):
                 data = _empty_as_table(data, self.iceberg.load_table(split_name(target)).schema().as_arrow())
             if src["format"] in ("sqlite", "xlsx"):
@@ -1294,17 +1566,19 @@ class Catalog:
             if fills:
                 self._fill_local(target, fills)
             if plan is None:
-                created, rows = self._write(target, data, src["mode"], source_file)
+                created, rows = self._write(target, data, src["mode"], source_file, [_source_name(src)])
             else:
                 created, rows = False, self._write_plan(target, plan)
                 notes = [*notes, *plan.notes]
         except ReadError as e:
             return self._finish(src, "error", error=str(e))
         except Exception as e:  # a schema clash or Iceberg refusal: report it on the source, keep going
-            hint = ""
-            if "type" in str(e).lower() and self._exists(target):
-                hint = " (a column type cannot change on a table that already exists: drop the table and import again)"
-            return self._finish(src, "error", error=f"{type(e).__name__}: {e}{hint}")
+            kept = f" {target} is kept as it was." if self._exists(target) else ""
+            return self._finish(
+                src,
+                "error",
+                error=f"{_source_name(src)} could not be imported.{kept}{DETAILS}{type(e).__name__}: {e}",
+            )
         result = self._finish(
             src,
             "created" if created else "updated",
@@ -1467,6 +1741,51 @@ class Catalog:
             )
         return data, notes
 
+    def _lost_columns(self, src, data: pa.Table, decisions: Decisions) -> tuple[bool, list[str]]:
+        """A file that replaces its table (not a file of an export, which is appended) and no longer has a column the
+        table holds values in: the file waits, and the table stays as it is until the answer, which holds for this
+        content of the file only. `keep` leaves the table as it is; `empty` imports the file with the column empty.
+        Returns (keep, notes)."""
+        target, name = src["target_table"], _source_name(src)
+        if src["mode"] == "append" or not self._exists(target):
+            return False, []
+        schema = self.iceberg.load_table(split_name(target)).schema().as_arrow()
+        ours = added_columns(schema)
+        have = {c.casefold().strip() for c in data.schema.names}
+        gone = [
+            f.name
+            for f in schema
+            if f.name != SOURCE_COLUMN and f.name not in ours and f.name.casefold().strip() not in have
+        ]
+        gone = [c for c in gone if c not in self._empty_columns(target, gone)]  # an empty column loses nothing
+        if not gone:
+            return False, []
+        answer = decisions.answers.get(("lost_columns", ""))
+        cols = ", ".join(gone)
+        if answer == "keep":
+            return True, [f"{target} is kept as it was, as you answered: {name} no longer has {_column_words(gone)}"]
+        if answer == "empty":
+            words = _column_words(gone)
+            verb = "is" if len(gone) == 1 else "are"
+            return False, [
+                f"{words[0].upper()}{words[1:]} of {target} {verb} not in {name}: empty for its rows, as you answered"
+            ]
+        raise NeedsAnswer(
+            {
+                "kind": "lost_columns",
+                "column": None,
+                "text": f"{name} no longer has {_column_words(gone)}, which {target} has.",
+                "examples": [f"not in {name}: {cols}"],
+                "choices": [
+                    {"id": "keep", "label": "Keep the data set as it is"},
+                    {"id": "empty", "label": f"Import it; {cols} will be empty for these rows"},
+                ],
+                "recommended": None,
+                "why": f"importing it replaces the rows of {target}, and the values of {cols} would be gone from "
+                "its current version (earlier versions keep them)",
+            }
+        )
+
     def _empty_columns(self, target: str, names: list[str]) -> set[str]:
         """The columns of a table that have no value in any row."""
         if not names:
@@ -1537,11 +1856,15 @@ class Catalog:
         notes, needs, approx = [], [], []
         for f in differ:
             old = schema.field(f.name).type
-            empty = rows.column(f.name).null_count == rows.num_rows
+            # a column that is empty now but held values once keeps its type: only one that never had a value
+            # takes the type of the first values (a later file cannot change it by accident)
+            empty = rows.column(f.name).null_count == rows.num_rows and not _ever_valued(table, f.name)
             new = f.type if empty else _exact_type(old, f.type, rows.column(f.name), data.column(f.name))
             if new is None and pa.types.is_decimal(old) and pa.types.is_floating(f.type):
                 approx.append((f.name, old))  # never rounded into the decimal column: the file waits
                 continue
+            if new is None and _is_text(f.type) and not _is_text(old):
+                raise ReadError(_misfit(src, f.name, data.column(f.name), old, target))
             if new is None:
                 continue  # no type keeps every value: as before (text stays text, with a note)
             i = data.schema.get_field_index(f.name)
@@ -1554,7 +1877,7 @@ class Catalog:
                     data = data.set_column(i, pa.field(f.name, pa.string()), data.column(i).cast(pa.string()))
                     notes.append(
                         f"column {f.name}: kept as text, as it is in the table {target}, which has no value in it yet "
-                        f"but was pushed to the cloud, and the cloud would refuse a type change; its values are "
+                        f"but was sent to the cloud, and the cloud would refuse a type change; its values are "
                         f"{type_name(f.type)} values"
                     )
                     continue
@@ -1605,7 +1928,7 @@ class Catalog:
                 )
                 with warnings.catch_warnings():
                     warnings.filterwarnings("ignore", message="Delete operation did not match any records")
-                    tx.overwrite(_align(rows, tx.table_metadata))
+                    tx.overwrite(_align(rows, tx.table_metadata), snapshot_properties=one_write("types"))
 
     def _answer_type(self, src, q: dict, choice: str) -> list[ImportResult]:
         """ "Keep this table on this computer only": the cloud copy stays as it was at the last push, push refuses the
@@ -1661,8 +1984,7 @@ class Catalog:
                 data = data.set_column(i, pa.field(col, pa.string()), text)
                 notes.append(
                     f"column {col}: kept as text, as it is in the table {target}, although its values are times "
-                    f"with a UTC offset (for example {text[0].as_py()!r}); to store the times, drop the table and "
-                    "import again"
+                    f"with a UTC offset (for example {text[0].as_py()!r}); to store the times, {INTO_NEW}"
                 )
                 continue
             moment = theirs.get(col) or free_name(f"{col} (UTC)", taken)
@@ -1713,7 +2035,7 @@ class Catalog:
             rows = rows.set_column(i, schema.field(local), rows.column(col).cast(pa.timestamp("us")))
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="Delete operation did not match any records")
-            table.overwrite(rows)
+            table.overwrite(rows, snapshot_properties=one_write())
 
     def _answer_columns(self, src, q: dict, choice: str) -> list[ImportResult]:
         """A rename or "different columns" holds for the export (its later files are read the same way); "a table of
@@ -2296,20 +2618,22 @@ class Catalog:
         target = table.schema().as_arrow()
         keep = _align(plan.keep, table)
         mine = EqualTo(SOURCE_COLUMN, plan.file)
+        props = {FILES_PROPERTY: json.dumps([plan.file])}
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="Delete operation did not match any records")
+            one = {**one_write(), **props}
             with table.transaction() as tx:
                 for f in plan.delete_all:
-                    tx.delete(EqualTo(SOURCE_COLUMN, f))
+                    tx.delete(EqualTo(SOURCE_COLUMN, f), snapshot_properties=one)
                 for f, keys in plan.delete.items():
-                    tx.delete(And(EqualTo(SOURCE_COLUMN, f), In(plan.key, keys)))
+                    tx.delete(And(EqualTo(SOURCE_COLUMN, f), In(plan.key, keys)), snapshot_properties=one)
                 if plan.keep_old:
                     mine = And(mine, NotIn(plan.key, plan.keep_old))
-                tx.delete(mine)
+                tx.delete(mine, snapshot_properties=one)
                 if keep.num_rows:
-                    tx.append(keep)
+                    tx.append(keep, snapshot_properties=one)
                 if plan.restore:
-                    tx.append(pa.Table.from_pylist(plan.restore, schema=target))
+                    tx.append(pa.Table.from_pylist(plan.restore, schema=target), snapshot_properties=one)
         with closing(self._conn()) as conn, conn:
             for sid, state in plan.states.items():
                 conn.execute("UPDATE data_sources SET repeats = ? WHERE id = ?", (json.dumps(state), sid))
@@ -2380,11 +2704,15 @@ class Catalog:
             "imported": [],
             "forgotten": [],
             "waiting": [],  # files that wait for an answer: {"source", "id", "question"}
+            "folders_not_here": [],  # added folders this computer does not have (a restore from another computer)
         }
         with closing(self._conn()) as conn:
             roots = [r["path"] for r in conn.execute("SELECT path FROM data_roots")]
         known = {(s["path"], s["member"]) for s in self.sources()}
         for root in roots:
+            if not Path(root).is_dir():  # its files are marked missing below; the data sets stay as they are
+                report["folders_not_here"].append(root)
+                continue
             for s in self.add_folder(root):
                 if (s["path"], s["member"]) not in known:
                     report["new"].append(_label(s))
@@ -2404,6 +2732,11 @@ class Catalog:
                 continue
             if s["status"] == "waiting":
                 report.setdefault("_waiting", []).append(s)
+                continue
+            if s["status"] == "error" and s["content_hash"] and self._back_as_imported(s):
+                # a file that failed, now back to the content its data set holds: nothing to fix, no new version
+                self._set_status(s["id"], "imported")
+                report["unchanged"].append(_label(s))
                 continue
             if s["status"] not in ("imported", "changed"):
                 continue
@@ -2708,6 +3041,13 @@ class Catalog:
             conn.execute("UPDATE data_sources SET status = 'forgotten', error = NULL WHERE id = ?", (source_id,))
         return self.source(source_id) | {"was": src["status"]}
 
+    def _back_as_imported(self, s) -> bool:
+        """The file holds again the content of its last import, and that import's data set is still there."""
+        try:
+            return file_hash(Path(s["path"])) == s["content_hash"] and self._exists(s["target_table"])
+        except OSError:
+            return False
+
     def _set_status(self, source_id: int, status: str, error: str | None = None) -> None:
         with closing(self._conn()) as conn, conn:
             conn.execute("UPDATE data_sources SET status = ?, error = ? WHERE id = ?", (status, error, source_id))
@@ -2880,6 +3220,11 @@ def _columns_question(name, target, gone, new, tschema, fschema, tcols, fcols, c
     }
 
 
+def _column_words(cols: list[str]) -> str:
+    """`the column amount_usd`, `the columns a, b`."""
+    return f"the column {cols[0]}" if len(cols) == 1 else f"the columns {', '.join(cols)}"
+
+
 def _missing_key_question(name, target, key_gone, gone) -> dict:
     return {
         "kind": "columns",
@@ -2997,13 +3342,51 @@ def _lost_question(name: str, key: str, lost: list) -> dict:
     }
 
 
-def _counts(snapshot) -> dict:
+# The import's notes that say a column's unit: one currency from the cell format (Excel), a currency sign removed
+# from the text (CSV), or percentages stored as fractions (Excel).
+UNIT_NOTE = re.compile(
+    r"column (?P<col>.+?): (?:amounts in (?P<cell>[^,]+?), from the cell format$"
+    r"|read as numbers \((?:[^)]*; )?the currency (?P<csv>\S+) removed[;)]"
+    r"|(?P<pct>percentages), stored as fractions)"
+)
+
+
+def _unit_text(given: list[str | None]) -> str | None:
+    """What the files say a column's unit is, one entry per file (None: not stated): "$" when all agree,
+    "$ in 2 of 3 files; not stated in the others", or "$ in 2 files, € in 1" when they name different units."""
+    stated = Counter(u for u in given if u)
+    if not stated:
+        return None
+    missing = len(given) - sum(stated.values())
+    if len(stated) == 1:
+        [(unit, n)] = stated.items()
+        return unit if not missing else f"{unit} in {n} of {len(given)} files; not stated in the others"
+    parts = [
+        f"{u} in {n} file{'s' if n > 1 else ''}" if i == 0 else f"{u} in {n}"
+        for i, (u, n) in enumerate(stated.most_common())
+    ]
+    return ", ".join(parts) + (f"; not stated in {missing}" if missing else "")
+
+
+def _version_files(snapshot) -> dict:
+    """The file(s) whose import wrote this version, when the import recorded them (older versions have none)."""
     props = snapshot.summary.additional_properties if snapshot.summary else {}
-    return {
-        "added_records": int(props.get("added-records", 0)),
-        "deleted_records": int(props.get("deleted-records", 0)),
-        "total_records": int(props.get("total-records", 0)),
-    }
+    try:
+        files = json.loads(props[FILES_PROPERTY])
+    except (KeyError, ValueError):
+        return {}
+    return {"files": files} if isinstance(files, list) else {}
+
+
+def _not_complete(found: list[dict]) -> dict | None:
+    """`not_complete` of these missing files: one sentence, the first files, how many more."""
+    if not found:
+        return None
+    first, more = found[0], len(found) - 1
+    sentence = f"Not complete: {first['file']} {first['reason']}, so its rows are not in {first['table']}"
+    sentence += f", and {more} more." if more else "."
+    shown = found[:NOT_COMPLETE_FILES]
+    return {"sentence": sentence, "files": shown, "more": len(found) - len(shown)}
 
 
 def _source_dict(row) -> dict:
@@ -3087,6 +3470,82 @@ def _exact_type(old: pa.DataType, new: pa.DataType, have, coming) -> pa.DataType
     return pa.decimal128(precision, scale)
 
 
+def _ever_valued(table, col: str) -> bool:
+    """Whether a column of a table held a value in any version: a data file of any snapshot counts more values than
+    nulls for it (Iceberg keeps both counts per file)."""
+    fid = table.schema().find_field(col).field_id
+    if not any(s.summary and int(s.summary.get("added-data-files", 0) or 0) for s in table.snapshots()):
+        return False  # only files without rows so far (Iceberg cannot list data files that are not there)
+    files = table.inspect.all_data_files()
+    for values, nulls in zip(
+        files.column("value_counts").to_pylist(), files.column("null_value_counts").to_pylist(), strict=True
+    ):
+        v, n = dict(values or []), dict(nulls or [])
+        if v.get(fid, 0) > n.get(fid, 0):
+            return True
+    return False
+
+
+def _is_text(t: pa.DataType) -> bool:
+    return pa.types.is_string(t) or pa.types.is_large_string(t)
+
+
+TYPE_AS_WORDS = (
+    (pa.types.is_decimal, "an amount"),
+    (pa.types.is_integer, "a whole number"),
+    (pa.types.is_floating, "a number"),
+    (pa.types.is_date, "a date"),
+    (pa.types.is_timestamp, "a date and time"),
+    (pa.types.is_boolean, "yes or no"),
+)
+
+
+def _fits(value: str, t: pa.DataType) -> bool:
+    try:
+        cast = pa.array([value.strip()]).cast(t)
+    except (pa.ArrowInvalid, pa.ArrowNotImplementedError, ValueError):
+        return False
+    return cast.null_count == 0
+
+
+def _misfit(src, col: str, values, t: pa.DataType, target: str) -> str:
+    """The plain sentence for a file whose column holds a value the data set's type cannot take: the first such
+    value and where it is (the line of a CSV file, otherwise its row among the data)."""
+    name = _source_name(src)
+    what = next((w for test, w in TYPE_AS_WORDS if test(t)), type_name(t))
+    for i, v in enumerate(values.to_pylist()):
+        if v is not None and not _fits(v, t):
+            where = _csv_line(Path(src["path"]), col, v) if src["format"] == "csv" else None
+            at = f"line {where}" if where else f"row {i + 1} of its data"
+            return (
+                f'{name}, {at}: "{v}" is not {what} ({col}). {target} is kept as it was. '
+                "Correct the file and import again."
+            )
+    return f"{name}: column {col} does not fit {target}, which is kept as it was. Correct the file and import again."
+
+
+def _csv_line(path: Path, col: str, value: str) -> int | None:
+    """The line of a CSV file where the column `col` holds `value` first (None when it cannot be told)."""
+    import csv
+
+    try:
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|")
+    except (OSError, csv.Error):
+        dialect = csv.excel
+    reader = csv.reader(text.splitlines(), dialect)
+    idx = None
+    for row in reader:
+        cells = [c.strip() for c in row]
+        if idx is None:
+            if col in cells:
+                idx = cells.index(col)
+            continue
+        if idx < len(cells) and cells[idx] == value.strip():
+            return reader.line_num
+    return None
+
+
 def _plain_timestamp(t: pa.DataType) -> bool:
     return pa.types.is_timestamp(t) and t.tz is None
 
@@ -3121,20 +3580,20 @@ def _type_question(name: str, target: str, needs: list) -> dict:
     return {
         "kind": "type_change",
         "column": needs[0][0],
-        "text": f"{name} needs {what}, to keep every value exactly. {target} was pushed to the cloud, which refuses "
+        "text": f"{name} needs {what}, to keep every value exactly. {target} was sent to the cloud, which refuses "
         "that change (only more digits in all, with the same digits after the point, are accepted). Which is it?",
         "examples": [f"{c}: {_type_text(o)} in {target}, {_type_text(n)} needed" for c, o, n in needs][:3],
         "choices": [
             {"id": "own_table", "label": f"a table of its own: do not add {name} to {target}"},
             {
                 "id": "local_only",
-                "label": f"keep {target} on this computer only from now on: its cloud copy stays as it was at the "
-                "last push and is no longer updated, and push refuses it. To push the table again later, push it "
-                f"under a new name (resink-catalog push {target} --to NAMESPACE.NAME): a new cloud copy",
+                "label": f"keep {target} on this computer only from now on: its copy in the cloud stays as it was "
+                "when last sent and is no longer updated, and sending it again is refused. To send it later, send it "
+                "under a new name: a new copy in the cloud",
             },
         ],
         "recommended": None,
-        "why": "values are never rounded, and a change the cloud refuses would only fail at the next push",
+        "why": "values are never rounded, and a change the cloud refuses would only fail the next time it is sent",
     }
 
 

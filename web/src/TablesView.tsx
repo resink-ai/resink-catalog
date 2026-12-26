@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type Author, type Details, type Explore, type Note, type Sample, type TableInfo } from "./api";
-import { Badge, DataTable, ErrorNote, statusTone, statusWords, typeWords } from "./components";
+import { Badge, DataTable, EMPTY_TABLE, ErrorNote, NotCompleteLine, statusTone, statusWords, typeWords } from "./components";
 import { bytes, fileName, partName, plural } from "./format";
 import { Icon } from "./icons";
 import { importNotes } from "./importNotes";
@@ -124,11 +124,15 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
   const [sample, setSample] = useState<Sample | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [sampleError, setSampleError] = useState<string | null>(null); // the rows could not be read: the rest of the page still works
+  const [invited, setInvited] = useState(false); // the Cloud tab exists only in an app with a cloud invitation
   const reload = () => api.table(name).then(setInfo).catch((e) => setError(e.message));
 
   useEffect(() => {
     api.table(name).then(setInfo).catch((e) => setError(e.message));
   }, [name]);
+  useEffect(() => {
+    api.cloud().then((c) => setInvited(c.invited), () => setInvited(false));
+  }, []);
   useEffect(() => {
     if (tab === "rows" && !sample && !sampleError) api.sample(name).then(setSample).catch((e) => setSampleError(e.message));
   }, [tab, sample, sampleError, name]);
@@ -165,17 +169,18 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
       <div className="obj-body">
       <div className="obj-main">
       <div role="tablist" aria-label="Data set views" className="tabs">
-        {TABS.map(([t, label]) => (
+        {TABS.filter(([t]) => t !== "cloud" || invited).map(([t, label]) => (
           <button key={t} role="tab" aria-selected={tab === t} onClick={() => setTab(t)}>
             {t === "notes" ? `${label} (${info.notes_total})` : label}
           </button>
         ))}
       </div>
       <div role="tabpanel">
+        {(tab === "rows" || tab === "profile") && <NotCompleteLine nc={info.not_complete} go={go ?? (() => {})} />}
         {tab === "rows" &&
           (sample ? (
             <>
-              <DataTable caption="Rows" columns={sample.columns} types={sample.types} rows={sample.rows} />
+              <DataTable caption="Rows" columns={sample.columns} types={sample.types} rows={sample.rows} empty={EMPTY_TABLE} />
               <p className="muted small">
                 Showing {plural(sample.rows.length, "row")}
                 {current ? ` of ${current.total_records.toLocaleString()}` : ""}. To see, filter or add up all rows, {link(`/queries?table=${encodeURIComponent(info.name)}`, "open it in Queries")}.
@@ -188,11 +193,11 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
           ))}
         {tab === "columns" && (
           <>
-            <DataTable caption="Columns" columns={["Column", "Holds", "About"]} rows={info.schema.map((f) => [f.name, typeWords(f.type), f.about ?? ""])} />
+            <DataTable caption="Columns" columns={["Column", "Holds", "About"]} rows={info.schema.map((f) => [f.name, typeWords(f.type), [f.unit && `Unit: ${f.unit}`, f.about].filter(Boolean).join(". ")])} />
             <ForDevelopers info={info} />
           </>
         )}
-        {tab === "cloud" && <PushPanel name={info.name} blockers={info.push_blockers} />}
+        {tab === "cloud" && invited && <PushPanel name={info.name} blockers={info.push_blockers} go={go} />}
         {tab === "profile" && <ProfilePanel name={info.name} />}
         {tab === "versions" && <Versions name={info.name} snapshots={info.snapshots} go={go} />}
         {tab === "notes" && <Annotations info={info} onChange={() => void reload()} />}
@@ -289,7 +294,7 @@ export function ForDevelopers({ info }: { info: TableInfo }) {
             <div><dt>Data files</dt><dd>{d.data_files.toLocaleString()}</dd></div>
           </>
         )}
-        <div><dt>Snapshots</dt><dd>{info.snapshots.length.toLocaleString()}</dd></div>
+        <div><dt>Versions</dt><dd>{info.snapshots.length.toLocaleString()}</dd></div>
       </dl>
       <DataTable caption="Schema" columns={["column", "type", "required"]} rows={info.schema.map((f) => [f.name, f.type, f.required ? "yes" : "no"])} />
     </details>

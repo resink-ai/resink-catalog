@@ -1,9 +1,14 @@
 import { useState } from "react";
 import { api, type Diff, type Sample, type Snapshot } from "./api";
 import { DataTable, ErrorNote } from "./components";
+import { plural } from "./format";
 
 /** What an import did, in words (the engine's operation names stay in the API). */
 const DID: Record<string, string> = { append: "rows added", overwrite: "replaced", replace: "changed", delete: "rows removed" };
+
+/** A replacement is one version (the engine lists no step between): "Replaced: 3 rows, now 4". */
+export const did = (s: Snapshot) =>
+  s.operation === "overwrite" ? `Replaced: ${plural(s.deleted_records, "row")}, now ${s.total_records.toLocaleString()}` : (DID[s.operation] ?? s.operation);
 
 /** Every version, newest first, with the ways to look at an older one: its rows, a query of it, and what changed between two. */
 export function Versions({ name, snapshots, go }: { name: string; snapshots: Snapshot[]; go?: (to: string) => void }) {
@@ -51,7 +56,7 @@ export function Versions({ name, snapshots, go }: { name: string; snapshots: Sna
                 </td>
                 <td className="num">{number(s.snapshot_id)}</td>
                 <td>{new Date(s.timestamp_ms).toLocaleString()}</td>
-                <td>{DID[s.operation] ?? s.operation}</td>
+                <td>{did(s)}</td>
                 <td className="num">{s.added_records}</td>
                 <td className="num">{s.deleted_records}</td>
                 <td className="num">{s.total_records}</td>

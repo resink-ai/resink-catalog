@@ -3,7 +3,6 @@ the files of an export are imported in does not change the table; not on a table
 
 import json
 import re
-import shlex
 from decimal import Decimal
 from pathlib import Path
 
@@ -105,7 +104,7 @@ def test_a_pushed_table_keeps_its_empty_text_column_with_a_note(cloud, device, c
     tbl = catalog.iceberg.load_table(tuple(t.split(".")))
     assert str(tbl.schema().find_field("Cancelled at").field_type) == "string"
     note = next(n for n in r.notes if "column Cancelled at" in n)
-    assert "kept as text" in note and "pushed to the cloud" in note
+    assert "kept as text" in note and "sent to the cloud" in note
     assert catalog.query_json(f'SELECT "Cancelled at" FROM {t} WHERE "Name" = \'#1\'')["rows"] == [
         ["2026-08-02 09:00:00 -0400"]
     ]
@@ -206,27 +205,20 @@ def test_a_pushed_table_that_needs_more_digits_after_the_point_asks(cloud, devic
         assert e.value.problem.get("code") == "local_only"
         before = cloud.table_view("ws_main", *table.split("."))
         label = next(c["label"] for c in r.question["choices"] if c["id"] == "local_only")
-        # the way back, as the choice, the refusal and the blocker write it: a push under a new name
+        # the way back, as the choice, the refusal and the blocker write it: send it under a new name
         for text in (label, e.value.problem["resolution"][0]["detail"], *catalog.push_blockers(table)):
-            assert advice(text) == ["resink-catalog", "push", table, "--to", "NAMESPACE.NAME"], text
-        follow(catalog, device, cloud, e.value.problem["resolution"][0]["detail"], "copies.pay")
+            assert ADVICE.search(text) and not re.search(r"\bpush", text), text
+        follow(catalog, device, cloud, table, "copies.pay")
         assert cloud.table_view("ws_main", *table.split(".")) == before  # the old copy stays as it was
         assert catalog._pushed(table)  # the new copy is updated as usual: a change it refuses asks again
 
 
-ADVICE = re.compile(r"resink-catalog push \S+ --to NAMESPACE\.NAME")
+ADVICE = re.compile(r"send it under a new name")
 
 
-def advice(text: str) -> list[str]:
-    m = ADVICE.search(text)
-    return shlex.split(m.group(0)) if m else []
-
-
-def follow(catalog, device, cloud, text: str, new_name: str) -> None:
-    """Do what the text advises, exactly as written, with a new name for NAMESPACE.NAME: the push must work, and the
-    new cloud table must hold every row of the local one."""
-    _, _, local, flag, _ = advice(text)
-    assert flag == "--to"
+def follow(catalog, device, cloud, local: str, new_name: str) -> None:
+    """Do what the text advises, send it under a new name: that must work, and the new cloud table must hold every
+    row of the local one."""
     rep = make_pusher(catalog, device, cloud).push(local, target=new_name)
     assert rep.snapshots > 0
     live = {t.file.file_path for t in catalog.iceberg.load_table(tuple(local.split("."))).scan().plan_files()}
@@ -235,7 +227,7 @@ def follow(catalog, device, cloud, text: str, new_name: str) -> None:
     assert not [b for b in catalog.push_blockers(local) if new_name in b]
 
 
-def test_a_first_push_after_a_replaced_column_starts_at_the_change(cloud, device, catalog, tmp_path):
+def test_a_first_send_after_a_replaced_column_is_the_current_version_only(cloud, device, catalog, tmp_path):
     d = tmp_path / "pay"
     pq_file(d, "pay_2026-08.parquet", [1, 2], [10, 25], pa.int64())
     pq_file(d, "pay_2026-09.parquet", [3, 4], [11, 26], pa.int64())
@@ -249,7 +241,7 @@ def test_a_first_push_after_a_replaced_column_starts_at_the_change(cloud, device
     history = list(local.snapshots())
     assert catalog.push_blockers(table) == []  # never pushed: the push starts after the change
     rep = make_pusher(catalog, device, cloud).push(table)
-    assert rep.history_from is not None and rep.snapshots < len(history)
+    assert rep.snapshots == 1 and len(history) > 1 and rep.version_id == history[-1].snapshot_id
     view = cloud.table_view("ws_main", *table.split("."))
     live = {t.file.file_path for t in local.scan().plan_files()}
     assert len(view["live"]) == len(live)  # the cloud has every row of the table
@@ -275,8 +267,8 @@ def test_a_change_the_cloud_refuses_after_a_push_is_a_blocker_and_nothing_is_sen
     assert e.value.problem.get("code") == "schema_conflict"
     assert cloud.table_view("ws_main", *table.split(".")) == before
     for text in (e.value.problem["resolution"][0]["detail"], *catalog.push_blockers(table)):
-        assert advice(text) == ["resink-catalog", "push", table, "--to", "NAMESPACE.NAME"], text
-    follow(catalog, device, cloud, e.value.problem["resolution"][0]["detail"], "copies.pay")
+        assert ADVICE.search(text) and not re.search(r"\bpush", text), text
+    follow(catalog, device, cloud, table, "copies.pay")
     assert cloud.table_view("ws_main", *table.split(".")) == before
 
 

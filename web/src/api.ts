@@ -36,10 +36,17 @@ export type TableInfo = {
   notes_next: number | null; // pass as notes_after for the next page
   push_ready: boolean;
   push_blockers: string[];
-  schema: { name: string; type: string; required: boolean; about?: string | null }[]; // about: what a column the import added holds
+  schema: { name: string; type: string; required: boolean; about?: string | null; unit?: string }[]; // about: what a column the import added holds; unit: its amounts' unit
   snapshots: Snapshot[];
   location: string;
   details: Details;
+  not_complete?: NotComplete; // files whose rows are not in it as it is now
+};
+/** Files whose rows are missing from the data sets a result read: they wait, failed, changed, or are new. */
+export type NotComplete = {
+  sentence: string;
+  files: { source_id: number; file: string; table: string; reason: string }[];
+  more: number;
 };
 export type ExploreColumn = { name: string; type: string; about?: string | null };
 export type ExploreTable = { name: string; table: string; rows: number; columns: ExploreColumn[]; tags: string[]; notes: string[] };
@@ -59,39 +66,94 @@ export type Details = {
   superseded?: string | null; // "no longer updated since ...; its files now go to ..."
   last_import_notes?: { source_id: number; file: string; at: string | null; notes: string[] }[]; // kept in catalog.db
 };
+/** Without an invitation the app says only `{ invited: false, signed_in: false }`: the cloud is off, and nothing
+ * below is sent. */
 export type CloudStatus = {
+  invited: boolean;
+  invitation?: string;
   signed_in: boolean;
   reason?: string;
   problem?: string | null;
   device_id?: string;
   org_id?: string;
+  organisation_name?: string | null; // from the service's limits answer; absent from an older service
   workspaces?: { id: string; name: string; default?: boolean }[];
   target_workspace_id?: string | null;
   accounts_url?: string | null;
   push_url?: string | null;
   login: { state: "idle" | "waiting" | "done" | "error"; url?: string | null; error?: string[] };
 };
-export type PushJob = {
-  table: string;
-  state: "running" | "needs_confirmation" | "done" | "error";
-  admission: { over_included_bytes?: number; estimated_extra_monthly_cost?: { amount?: string; currency?: string } } | null;
-  error: string[] | null;
-  lines: string[];
-  progress: null | {
-    planned_snapshots: number;
-    snapshots: number;
-    files_uploaded: number;
-    bytes_uploaded: number;
-    workspace_id: string;
-    cloud_name: string;
-    last_pushed_snapshot_id: string | null;
-  };
+export type CloudCopy = {
+  workspace_id: string;
+  workspace_name: string | null;
+  target: string;
+  cloud_name: string;
+  last_pushed_snapshot_id: string | null;
+  version_ms: number | null; // when the version the cloud has was made here
+  rows: number | null;
+  pushed_at: string | null;
+  earlier: boolean; // the cloud has an earlier version of this data set
+  up_to_date: boolean;
 };
-export type PushState = {
+export type PushState = { table: string; current_snapshot_id: string | null; targets: CloudCopy[]; sending: boolean };
+export type ReviewItem = {
   table: string;
-  current_snapshot_id: string | null;
-  targets: { workspace_id: string; target: string; last_pushed_snapshot_id: string | null; pushed_at: string | null; behind: number | null; up_to_date: boolean }[];
-  job: PushJob | null;
+  target: string;
+  cloud_name: string;
+  version_id: string | null;
+  version_ms: number | null;
+  rows: number | null;
+  size_bytes: number;
+  state: "send" | "same" | "refused";
+  reason: string | null;
+  code: string | null;
+  /** A free name in the cloud, when this data set needs another one. */
+  suggest?: string | null;
+  /** A file's rows are missing from this data set: the same line as above a query result. */
+  not_complete?: NotComplete | null;
+};
+/** The organisation and workspace by name, for Settings; null where the cloud does not say. */
+export type CloudAbout = { organisation_name: string | null; workspace_name: string | null };
+/** What Send would send, worked out by the engine; `words` are its sentences, the same as the command line's. */
+export type Review = {
+  review_id: string;
+  workspace_name: string | null;
+  organisation_name: string | null;
+  items: ReviewItem[];
+  uses_bytes: number;
+  words: { first: string; copy: string; destination: string; limits: string; blocked: string[]; not_complete?: string[]; free: string; preview: string };
+  can_send: boolean;
+};
+export type Receipt = {
+  table: string;
+  workspace_name: string | null;
+  organisation_name: string | null;
+  cloud_table: string;
+  version_ms: number | null;
+  version_id: string | null;
+  cloud_committed_at: string | null;
+  cloud_snapshot_id: string | null;
+  rows: number | null;
+  size_bytes: number | null;
+  query: string;
+  query_page_url: string | null;
+};
+export type SendItem = {
+  table: string;
+  state: "waiting" | "sending" | "sent" | "not_sent" | "unknown" | "cancelled";
+  reason: string | null;
+  too_late: boolean;
+  sent_bytes: number;
+  total_bytes: number;
+  receipt: Receipt | null;
+};
+export type SendJob = {
+  state: "running" | "done";
+  cancelling: boolean;
+  current: string | null;
+  items: SendItem[];
+  summary: { kind: "running" | "sent" | "partly" | "not_sent" | "cancelled" | "unknown"; text: string };
+  destination: string;
 };
 export type Problem = { kind: string; title: string; count: number; link: string; items: { id: number; path: string; member: string; table: string; why: string | null }[] };
 export type Overview = {
@@ -99,6 +161,8 @@ export type Overview = {
   recent_imports: { table: string; path: string; member: string; rows: number | null; at: string }[];
   recent_pushes: { table: string; workspace_id: string; target: string; snapshot_id: number | null; at: string }[];
   problems: Problem[];
+  /** Added folders this computer does not have (a restore from another computer): one calm line, not a warning. */
+  folders_not_here?: number;
 };
 export type ColumnProfile = {
   name: string;
@@ -191,7 +255,11 @@ export type Preview = {
   error: string | null;
   notes?: string[];
   question?: Question | null; // the file waits for this answer; the columns and rows are read without it
+  /** What the import does to its data set: new (`exists` false), replaces its `rows` (overwrite) or adds to them. */
+  into?: { table: string; mode: string; exists: boolean; rows: number };
 };
+/** An import that would replace the rows of a data set: shown first, with Replace and Cancel. */
+export type Replacement = { source_id: number; path: string; member: string; table: string; rows: number };
 export type ImportResult = {
   source_id: number;
   path: string;
@@ -205,12 +273,17 @@ export type ImportResult = {
 };
 export type LastBackup = { at: string; folder: string; files: number; size_bytes: number };
 export type SetAside = { name: string; replaced_at: string; size_bytes: number; data_sets: number | null };
+/** The sample that comes with the app (`present` false when there is none). */
+export type SampleState = { present: false } | { present: true; namespace: string; name: string; folder: string; tables: string[]; next_loaded: boolean };
 export type BackupState = { last: LastBackup | null; set_aside: SetAside[]; home: string };
-export type BackupCheck = { created_at: string; data_sets: number | null; files: number; size_bytes: number };
+/** `elsewhere`: made on another computer or for another data folder (the cloud sign-in and the Claude connection are
+ * not in a backup, so the person signs in and connects again). */
+export type BackupCheck = { created_at: string; data_sets: number | null; files: number; size_bytes: number; elsewhere?: boolean };
 export type Restored = { restored: BackupCheck; moved_aside: SetAside | null };
 /** `types` names each column's type (`long`, `double`, `decimal(18,2)`, `string`, ...). An exact amount (a decimal)
  * comes as text, such as "19.99", so it stays exact; its type says it is a number. */
-export type QueryResult = { columns: string[]; types?: string[]; rows: unknown[][]; truncated: boolean };
+/** `empty_tables`: the data sets the query read that have no rows at all (so no row is not a filter without a hit). */
+export type QueryResult = { columns: string[]; types?: string[]; rows: unknown[][]; truncated: boolean; empty_tables?: string[]; not_complete?: NotComplete };
 
 export const TYPE_NAMES = ["string", "long", "double", "boolean", "date", "timestamp"] as const;
 
@@ -257,7 +330,8 @@ const imported = (p: Promise<ImportResult[]>) =>
 export const api = {
   info: () => call<{ name: string; version: string }>("GET", "/api/v1/info"),
   backupState: () => call<BackupState>("GET", "/api/v1/backup"),
-  backup: (path: string) => call<LastBackup>("POST", "/api/v1/backup", { path }),
+  /** 404 when the folder does not exist yet: ask, then call again with `make`. */
+  backup: (path: string, make = false) => call<LastBackup>("POST", "/api/v1/backup", { path, ...(make ? { make } : {}) }),
   checkBackup: (path: string) => call<BackupCheck>("POST", "/api/v1/restore/check", { path }),
   restore: (path: string) => call<Restored>("POST", "/api/v1/restore", { path }),
   goBack: (name: string) => call<Restored>("POST", `/api/v1/restore/set-aside/${enc(name)}`),
@@ -268,11 +342,17 @@ export const api = {
   aiActivity: () => call<AiActivity>("GET", "/api/v1/ai/activity?limit=20"),
   tables: () => call<TableSummary[]>("GET", "/api/v1/tables"),
   cloud: () => call<CloudStatus>("GET", "/api/v1/cloud"),
+  invite: (url: string) => call<CloudStatus>("POST", "/api/v1/cloud/invitation", { url }),
+  uninvite: () => call<CloudStatus>("DELETE", "/api/v1/cloud/invitation"),
   cloudLogin: (workspace?: string) => call<CloudStatus["login"]>("POST", "/api/v1/cloud/login", workspace ? { workspace } : undefined),
+  cloudAbout: () => call<CloudAbout>("GET", "/api/v1/cloud/about"),
   cloudLogout: (local = false) => call<{ signed_out: boolean }>("POST", "/api/v1/cloud/logout", { local }),
   pushState: (name: string) => call<PushState>("GET", `/api/v1/tables/${enc(name)}/push`),
-  push: (name: string, body: { workspace?: string; target?: string } = {}) => call<PushJob>("POST", `/api/v1/tables/${enc(name)}/push`, body),
-  pushAnswer: (name: string, accept: boolean) => call<PushJob>("POST", `/api/v1/tables/${enc(name)}/push/confirm`, { accept }),
+  review: (tables: string[], targets: Record<string, string> = {}) => call<Review>("POST", "/api/v1/cloud/review", { tables, targets }),
+  send: (review_id: string) => call<SendJob>("POST", "/api/v1/cloud/send", { review_id }),
+  sending: () => call<{ job: SendJob | null }>("GET", "/api/v1/cloud/send"),
+  cancelSend: () => call<SendJob>("POST", "/api/v1/cloud/send/cancel"),
+  checkAgain: () => call<SendJob>("POST", "/api/v1/cloud/send/check"),
   overview: () => call<Overview>("GET", "/api/v1/overview"),
   profile: (name: string, sample?: number) => call<Profile>("GET", `/api/v1/tables/${enc(name)}/profile${sample ? `?sample=${sample}` : ""}`),
   sampleAt: (name: string, snapshotId: string) => call<Sample & { snapshot_id: string }>("GET", `/api/v1/tables/${enc(name)}/sample?limit=20&snapshot_id=${snapshotId}`),
@@ -293,8 +373,16 @@ export const api = {
   sources: () => call<Source[]>("GET", "/api/v1/sources"),
   /** The files that wait for an answer before they import. */
   questions: () => call<Source[]>("GET", "/api/v1/questions"),
+  sampleState: () => call<SampleState>("GET", "/api/v1/sample"),
+  addSample: () => call<SampleState>("POST", "/api/v1/sample"),
+  sampleNext: () => call<ImportResult[]>("POST", "/api/v1/sample/next"),
+  removeSample: () => call<{ removed: string[]; kept: string[]; name?: string }>("DELETE", "/api/v1/sample"),
   addFolder: (path: string) => call<Source[]>("POST", "/api/v1/roots", { path }),
-  preview: (id: number) => call<Preview>("GET", `/api/v1/sources/${id}/preview`),
+  /** With `column_types`, the file read with those types; they are not saved (only an import saves them). */
+  preview: (id: number, column_types?: Record<string, string>) =>
+    column_types ? call<Preview>("POST", `/api/v1/sources/${id}/preview`, { column_types }) : call<Preview>("GET", `/api/v1/sources/${id}/preview`),
+  /** The imports of these sources, or of a folder's proposal, that would replace rows of a data set. */
+  replacements: (of: { source_ids: number[] } | { root: string } | { file: string }) => call<Replacement[]>("POST", "/api/v1/sources/replacements", of),
   setTypes: (id: number, column_types: Record<string, string>) =>
     call<Source>("POST", `/api/v1/sources/${id}/types`, { column_types }),
   importSource: (id: number, column_types?: Record<string, string>) =>

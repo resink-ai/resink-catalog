@@ -44,7 +44,7 @@ test("a data set's page shows rows first, then columns in words, notes and versi
   });
   const { container } = render(<TableDetail name="shop.orders" />);
   expect(await screen.findByRole("heading", { name: "orders" })).toBeInTheDocument();
-  expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["Rows", "Columns", "Notes (0)", "Versions", "Data profile", "Cloud"]);
+  expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["Rows", "Columns", "Notes (0)", "Versions", "Data profile"]); // no invitation: no Cloud tab
   expect(await screen.findByRole("cell", { name: "ann" })).toBeInTheDocument(); // Rows is the first tab
   expect(container.querySelector(".obj-facts")).toHaveTextContent("4 rows");
   await userEvent.click(screen.getByRole("tab", { name: "Columns" }));
@@ -74,18 +74,33 @@ test("the schema says in plain words what a column the import added holds", asyn
   expect(screen.getByRole("cell", { name: about })).toBeInTheDocument();
 });
 
-test("a data set that cannot be pushed says why under Cloud", async () => {
+test("a column's unit shows where the column is listed", async () => {
+  routes({
+    "GET /api/v1/tables/shop.stock": {
+      ...info,
+      schema: [
+        { name: "sku", type: "string", required: false, about: null },
+        { name: "Unit cost", type: "decimal(18, 2)", required: false, about: null, unit: "$" },
+      ],
+    },
+  });
+  render(<TableDetail name="shop.stock" />);
+  await userEvent.click(await screen.findByRole("tab", { name: "Columns" }));
+  expect(await screen.findByRole("cell", { name: "Unit: $" })).toBeInTheDocument();
+});
+
+test("a data set that cannot be sent says why under Cloud", async () => {
   routes({
     "GET /api/v1/tables/t": { ...info, push_ready: false, push_blockers: ["delete files"] },
-    "GET /api/v1/cloud": { signed_in: false, login: { state: "idle" } },
-    "GET /api/v1/tables/shop.orders/push": { table: "shop.orders", current_snapshot_id: "5", targets: [], job: null },
+    "GET /api/v1/cloud": { invited: true, invitation: "https://cloud.test", signed_in: false, login: { state: "idle" } },
+    "GET /api/v1/tables/shop.orders/push": { table: "shop.orders", current_snapshot_id: "5", targets: [], sending: false },
   });
   render(<TableDetail name="t" />);
   await userEvent.click(await screen.findByRole("tab", { name: "Cloud" }));
-  expect(await screen.findByText(/cannot be pushed yet: delete files/)).toBeInTheDocument();
+  expect(await screen.findByText("This data set cannot be sent yet: delete files.")).toBeInTheDocument();
 });
 
-test("changing a column type saves it, refreshes the preview and imports with the change", async () => {
+test("changing a column type refreshes the preview; only the import saves it", async () => {
   const source = { id: 7, path: "/d/s.csv", format: "csv", target_table: "d.s", mode: "overwrite", status: "proposed", error: null, rows: null, column_types: {} };
   const preview = (type: string) => ({
     source,
@@ -100,10 +115,7 @@ test("changing a column type saves it, refreshes the preview and imports with th
   let current = "long";
   const f = routes({
     "GET /api/v1/sources/7/preview": () => preview(current),
-    "POST /api/v1/sources/7/types": (_u: string, init?: RequestInit) => {
-      current = JSON.parse(String(init?.body)).column_types.id ?? "long";
-      return source;
-    },
+    "POST /api/v1/sources/7/preview": (_u: string, init?: RequestInit) => preview(JSON.parse(String(init?.body)).column_types.id ?? current),
     "POST /api/v1/sources/import": [{ source_id: 7, path: "/d/s.csv", table: "d.s", outcome: "created", rows: 1, error: null }],
   });
   const done = vi.fn();
@@ -119,6 +131,7 @@ test("changing a column type saves it, refreshes the preview and imports with th
   await waitFor(() => expect(done).toHaveBeenCalled());
   const importCall = f.mock.calls.find((c) => String(c[0]).endsWith("/sources/import"))!;
   expect(JSON.parse(String((importCall[1] as RequestInit).body))).toEqual({ source_id: 7, column_types: { id: "string" } });
+  expect(f.mock.calls.some((c) => String(c[0]).endsWith("/types"))).toBe(false); // only the import saves them
 });
 
 test("the theme button cycles and sets the attribute on the page", async () => {
@@ -440,6 +453,7 @@ test("the folders view lists the notes of an import under the count", async () =
   routes({
     "GET /api/v1/roots": [{ id: 1, path: "/d", name: "d", last_scan: null, counts: { proposed: 1 } }],
     "GET /api/v1/sources": [src],
+    "POST /api/v1/sources/replacements": [],
     "POST /api/v1/sources/import": [{ source_id: 1, path: src.path, table: "d.film", outcome: "created", rows: 1, error: null, notes: [note] }],
   });
   render(<FoldersView go={() => {}} />);
@@ -581,6 +595,7 @@ test("Folders marks a file that changed after it was imported, and the Home link
   const f = routes({
     "GET /api/v1/roots": [{ id: 1, path: "/d", name: "d", last_scan: null, counts: { imported: 2 } }],
     "GET /api/v1/sources": [mk(1, "a.csv", false), mk(2, "b.csv", true)],
+    "POST /api/v1/sources/replacements": [],
     "POST /api/v1/sources/import": [{ source_id: 2, path: "/d/b.csv", table: "d.b", outcome: "updated", rows: 3, error: null }],
   });
   render(<FoldersView go={() => {}} search="?source=2" />);
@@ -600,4 +615,16 @@ test("an exact number is told apart from a number in the words for a type", asyn
   expect(typeWords("decimal(18,1)")).toBe("exact number, 1 decimal");
   expect(typeWords("decimal(38,0)")).toBe("exact whole number");
   expect(typeWords("double")).toBe("number");
+});
+
+test("without a cloud invitation a data set's page has no Cloud tab and no cloud words", async () => {
+  routes({
+    "GET /api/v1/cloud": { invited: false, signed_in: false },
+    "GET /api/v1/tables/shop.orders": info,
+    "GET /api/v1/tables/shop.orders/sample": { columns: ["id", "name"], rows: [[1, "ann"]] },
+  });
+  const { container } = render(<TableDetail name="shop.orders" />);
+  expect(await screen.findByRole("cell", { name: "ann" })).toBeInTheDocument();
+  await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(5));
+  expect(container.textContent).not.toMatch(/cloud|push|send/i);
 });

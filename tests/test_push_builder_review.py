@@ -24,7 +24,7 @@ def test_a_name_collision_is_refused_before_the_table_is_scanned_or_hashed(cloud
     def must_not_run(*a, **kw):
         raise AssertionError("the local table was scanned")
 
-    for name in ("new_snapshots", "unsupported_features", "snapshot_delta", "Hasher"):
+    for name in ("check_follows", "unsupported_features", "version_delta", "live_files", "Hasher"):
         monkeypatch.setattr(push_mod, name, must_not_run)
     with pytest.raises(CloudError) as e:
         make_pusher(catalog, device, cloud).push(T)
@@ -74,7 +74,7 @@ def test_session_not_open_on_abort_counts_as_ended_and_the_push_goes_on(cloud, d
         clock=t.clock,
     ).push(T)
     assert ("DELETE", "/push/v0/pushes/push_1", 409) in cloud.log
-    assert rep.sessions == ["push_2"] and rep.snapshots == 2
+    assert rep.sessions == ["push_2"] and rep.snapshots == 1 and rep.rows == 310  # one version: the current one
 
 
 def test_the_cloud_table_name_follows_the_receiver():
@@ -83,7 +83,7 @@ def test_the_cloud_table_name_follows_the_receiver():
     assert cloud_table_name("default", "orders") == "orders"
 
 
-def test_push_prints_the_cloud_table_name(cloud, catalog, capsys, monkeypatch, store, home):
+def test_push_prints_the_cloud_table_name(cloud, catalog, capsys, monkeypatch, store, home, invited):
     from fake_cloud import ACCOUNTS, PUSH, browser
 
     catalog.write_table(T, rows(50))
@@ -95,10 +95,12 @@ def test_push_prints_the_cloud_table_name(cloud, catalog, capsys, monkeypatch, s
     monkeypatch.setenv("RESINK_PUSH_URL", PUSH)
     assert main(["login"]) == 0
     capsys.readouterr()
-    assert main(["push", T, "--home", str(home)]) == 0
-    assert "workspace ws_main, cloud table shop__orders" in capsys.readouterr().out
-    assert main(["push", T, "--home", str(home)]) == 0
-    assert "up to date in workspace ws_main, cloud table shop__orders" in capsys.readouterr().out
+    assert main(["push", T, "--home", str(home), "--yes"]) == 0
+    out = capsys.readouterr().out
+    assert "in the cloud as shop__orders" in out and "  Name in the cloud: shop__orders" in out
+    assert "  Query: SELECT * FROM shop__orders LIMIT 100" in out
+    assert main(["push", T, "--home", str(home)]) == 0  # nothing to send: nothing to ask
+    assert "Already in the cloud: nothing to send." in capsys.readouterr().out
 
 
 def test_main_x_and_default_x_share_a_cloud_name_and_the_second_is_refused_clearly(cloud, device, catalog):
@@ -109,9 +111,7 @@ def test_main_x_and_default_x_share_a_cloud_name_and_the_second_is_refused_clear
     cloud.log.clear()
     with pytest.raises(CloudError) as e:
         make_pusher(catalog, device, cloud).push("default.x")
-    assert e.value.code == "history_diverged" and "the cloud table x was pushed from another local table" in str(
-        e.value.problem["detail"]
-    )
-    assert e.value.problem["resolution"][0]["action"] == "use_new_table_name"
+    assert e.value.code == "name_taken"  # the service's refusal, said before anything is sent
+    assert e.value.problem["first"] == "main.x" and e.value.problem["cloud_table"] == "x"
     assert cloud.calls("POST", "/pushes") == [] and cloud.calls("PATCH") == []
     assert make_pusher(catalog, device, cloud).push("default.x", target="default.x2").cloud_name == "x2"

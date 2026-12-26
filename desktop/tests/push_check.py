@@ -1,6 +1,8 @@
 """Push and Parquet from the packaged engine, against the repository's fake cloud on 127.0.0.1 (no network).
 
-The engine signs in itself (`login --no-browser`; this script plays the browser), so on macOS and Windows the
+The cloud is off until an invitation is added, so the first step is `invitation https://...` (an https address is
+required; the environment's addresses below win, so the fake cloud on 127.0.0.1 is the one used). The engine signs in
+itself (`login --no-browser`; this script plays the browser), so on macOS and Windows the
 tokens go to the Keychain or the Credential Manager through the packaged `keyring`, as for a user. Then it imports
 a Parquet and a CSV file, pushes the Parquet table, checks what the fake cloud received, and signs out.
 
@@ -54,6 +56,7 @@ def main() -> int:
         return r
 
     try:
+        assert run("invitation", "https://cloud.test").returncode == 0  # without one, login is refused
         p = subprocess.Popen(
             [args.engine, "login", "--no-browser"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )  # the sign-in address comes on stderr (stdout is for command output)

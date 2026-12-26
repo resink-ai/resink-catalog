@@ -32,17 +32,37 @@ test_() {
   docker exec resink-desktop-test bash -c "dpkg -i /work/$a/*.deb >/dev/null && chown -R tester /work"
   local code=0
   # DESKTOP_PREVIOUS: an earlier test build's .deb (in $work); the upgrade from it must keep the data
-  docker exec -u tester -e RUNS="${RUNS:-5}" -e IDLE="${IDLE:-30}" -e ONLY="${ONLY:-}" -e APP_A="$a" -e APP_B="$b" \
-    -e PREVIOUS="${DESKTOP_PREVIOUS:-}" \
-    resink-desktop-test /desktop/linux/test-in-container.sh || code=$?
+  if [ "${ONLY:-}" != offline ]; then
+    docker exec -u tester -e RUNS="${RUNS:-5}" -e IDLE="${IDLE:-30}" -e ONLY="${ONLY:-}" -e APP_A="$a" -e APP_B="$b" \
+      -e PREVIOUS="${DESKTOP_PREVIOUS:-}" \
+      resink-desktop-test /desktop/linux/test-in-container.sh || code=$?
+  fi
   docker exec resink-desktop-test bash -c 'chown -R '"$(id -u):$(id -g)"' /work'
   docker rm -f resink-desktop-test >/dev/null
+  if [ -z "${ONLY:-}" ] || [ "${ONLY:-}" = offline ]; then offline || code=$?; fi
   echo "results: $work/results-linux/results.json, screenshots in $work/results-linux/screens"
   return $code
 }
 
+# The installed app in a container with no network at all (`--network none`: only a loopback device), from its very
+# first start: the A files give 3 orders and 6.00 (checks.py, check_offline). Results in results-linux/offline/.
+offline() {
+  docker rm -f resink-desktop-offline >/dev/null 2>&1 || true
+  docker run -d --name resink-desktop-offline --network none "${limits[@]}" --shm-size 1g -v "$work":/work \
+    -v "$repo/desktop":/desktop:ro resink-desktop-test:latest sleep infinity >/dev/null
+  local a b code=0
+  a=$(cd "$work" && ls -d app-* | sort -V | head -1) b=$(cd "$work" && ls -d app-* | sort -V | tail -1)
+  docker exec resink-desktop-offline bash -c "dpkg -i /work/$a/*.deb >/dev/null && chown -R tester /work"
+  docker exec -u tester -e ONLY=offline -e OUT=/work/results-linux/offline -e APP_A="$a" -e APP_B="$b" \
+    resink-desktop-offline /desktop/linux/test-in-container.sh || code=$?
+  docker exec resink-desktop-offline bash -c 'chown -R '"$(id -u):$(id -g)"' /work'
+  docker rm -f resink-desktop-offline >/dev/null
+  echo "offline results: $work/results-linux/offline/results.json"
+  return $code
+}
+
 clean() {
-  docker rm -f resink-desktop-builder resink-desktop-test >/dev/null 2>&1 || true
+  docker rm -f resink-desktop-builder resink-desktop-test resink-desktop-offline >/dev/null 2>&1 || true
   docker rmi resink-desktop-build:latest resink-desktop-test:latest >/dev/null 2>&1 || true
   docker volume rm "${volumes[@]}" >/dev/null 2>&1 || true
 }

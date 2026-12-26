@@ -1,4 +1,5 @@
-"""Small test files: data/orders.csv (CSV) and data/events.parquet (Parquet), one folder -> namespace `data`; and
+"""Small test files: data/orders.csv (CSV) and data/events.parquet (Parquet), one folder -> namespace `data`; a/: the
+A files, 3 orders and 6.00 in all; and
 shop/: the fictional shop of the acceptance tests (acceptance/generate.py) with its answer key, for the owner's path."""
 
 import csv
@@ -28,6 +29,12 @@ pq.write_table(
         }
     ),
     out / "events.parquet",
+)
+# a/: three orders of 6.00 together, with names that must never reach a log (the backup and the offline checks)
+a = Path(sys.argv[1]) / "a"
+a.mkdir(parents=True, exist_ok=True)
+(a / "orders.csv").write_text(
+    "order_id,customer,amount\n1,Åsa Lindqvist,1.00\n2,Zoë Marchetti,2.00\n3,Ignacio Fernández,3.00\n", encoding="utf-8"
 )
 print(f"fixtures in {out}")
 generate = Path(__file__).resolve().parents[2] / "acceptance" / "generate.py"

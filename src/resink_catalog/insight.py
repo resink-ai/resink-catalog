@@ -8,13 +8,17 @@ import threading
 import time
 from contextlib import closing
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import duckdb
 import pyarrow as pa
 
+from .cloud.invitation import invited_address
 from .query import column_types, json_value
+from .readers import file_hash
 from .store import split_name
+from .versions import step_words, steps
 
 if TYPE_CHECKING:
     from .catalog import Catalog
@@ -41,15 +45,44 @@ def _now() -> str:
 
 
 def modified_since_import(s: dict) -> bool:
-    """An imported file whose modification time is later than its import: the table does not reflect it any more."""
-    if s["status"] != "imported" or not s["last_import"]:
+    """An imported file whose content is no longer what was imported: the table does not reflect it any more. A file
+    saved again with the same content is not changed; one saved within the second it was imported is (its time is
+    the same to the second, so its content decides). Only a file whose time is not before the import is read; its
+    hash is kept for its size and time, so it is read once."""
+    if s["status"] != "imported" or not s["last_import"] or not s.get("content_hash"):
         return False
     try:
-        modified = datetime.fromtimestamp(os.stat(s["path"]).st_mtime, timezone.utc)
+        st = os.stat(s["path"])
     except OSError:
         return False
-    # last_import is stored to the second: a file written in the second it was imported is not "changed since"
-    return modified.replace(microsecond=0) > datetime.fromisoformat(s["last_import"])
+    modified = datetime.fromtimestamp(st.st_mtime, timezone.utc).replace(microsecond=0)
+    if modified < datetime.fromisoformat(s["last_import"]):
+        return False
+    digest = content_digest(s["path"], st)
+    return digest is not None and digest != s["content_hash"]
+
+
+def content_digest(path: str, st: os.stat_result | None = None) -> str | None:
+    """The file's content hash, kept for its size and time: a file is read once (None: it cannot be read)."""
+    try:
+        st = st or os.stat(path)
+    except OSError:
+        return None
+    key = (path, st.st_size, st.st_mtime_ns)
+    with _hash_lock:
+        digest = _hashes.get(key)
+    if digest is None:
+        try:
+            digest = file_hash(Path(path))
+        except OSError:
+            return None
+        with _hash_lock:
+            _hashes[key] = digest
+    return digest
+
+
+_hashes: dict[tuple[str, int, int], str] = {}
+_hash_lock = threading.Lock()
 
 
 def annotate_sources(sources: list[dict]) -> list[dict]:
@@ -73,7 +106,8 @@ def overview(cat: Catalog) -> dict:
     recent = sorted((s for s in sources if s["last_import"]), key=lambda s: s["last_import"], reverse=True)[:8]
     from .cloud.push import push_state
 
-    pushes = sorted(push_state(cat), key=lambda r: r["pushed_at"], reverse=True)[:8]
+    # without an invitation the cloud is off, and the first screen says nothing of it
+    pushes = sorted(push_state(cat), key=lambda r: r["pushed_at"], reverse=True)[:8] if invited_address() else []
     problems: list[dict] = []
 
     def add(kind: str, title: str, items: list[dict], link: str) -> None:
@@ -103,7 +137,11 @@ def overview(cat: Catalog) -> dict:
         [src(s) for s in sources if s["status"] == "dropped"],
         "/folders",
     )
-    add("missing", "Files that are gone", [src(s) for s in sources if s["status"] == "missing"], "/folders")
+    # Folders this computer does not have (a backup restored from another computer, an unplugged drive): one calm
+    # line on Home, not a warning per file. The data sets of their files are complete.
+    away = {r["id"] for r in cat.roots() if not Path(r["path"]).is_dir()}
+    gone = [s for s in sources if s["status"] == "missing" and s.get("root_id") not in away]
+    add("missing", "Files that are gone", [src(s) for s in gone], "/folders")
     stale = []
     for s in sources:
         if s["status"] == "changed":
@@ -134,6 +172,7 @@ def overview(cat: Catalog) -> dict:
             for r in pushes
         ],
         "problems": problems,
+        "folders_not_here": len(away),
     }
 
 
@@ -234,6 +273,8 @@ def _snapshot(t, snapshot_id: int):
     snap = t.snapshot_by_id(int(snapshot_id))
     if snap is None:
         raise InsightError(f"the table has no snapshot {snapshot_id}")
+    if snap.snapshot_id in steps(t):  # the step inside a replacement is no version: it cannot be chosen
+        raise InsightError(step_words(".".join(t.name()[-2:]), snapshot_id))
     return snap
 
 
