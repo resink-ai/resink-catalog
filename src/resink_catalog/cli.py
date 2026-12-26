@@ -127,7 +127,7 @@ def build_parser() -> argparse.ArgumentParser:
     b = sub.add_parser("backup", help="copy the catalog and every file it references to a new directory, consistently")
     b.add_argument("dest", type=Path, help="a new or empty directory outside the catalog's own")
     b.add_argument("--home", type=Path, default=None, help="data directory")
-    r = sub.add_parser("restore", help="restore a backup made by `backup` (to the location it was made from)")
+    r = sub.add_parser("restore", help="restore a backup made by `backup`, into any folder, also on another computer")
     r.add_argument("source", type=Path, help="the backup directory")
     r.add_argument("--home", type=Path, default=None, help="data directory")
     r.add_argument("--replace", action="store_true", help="move an existing catalog aside instead of refusing")
