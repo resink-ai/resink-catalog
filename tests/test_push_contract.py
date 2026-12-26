@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, ValidationError
 from openapi_spec_validator import validate
 
 CONTRACT = Path(__file__).parent.parent / "contracts" / "push-protocol-v0.openapi.yaml"
@@ -26,12 +26,13 @@ DOC_ERRORS = {
         "table_exists",
         "confirmation_required",  # added after the design text: commit of an over_included session without confirmation
         "session_not_open",  # added after the design text: abort of a committed or failed session (TASK-23, finding 4)
+        "name_taken",  # agreed 2026-12-25: main.x and default.x would both be x in the cloud
     },
     410: {"session_expired", "workspace_deleted"},  # workspace_deleted: a push to a deleted workspace
-    413: {"file_too_large", "storage_ceiling"},
+    413: {"file_too_large", "storage_ceiling", "push_too_large"},  # push_too_large: above the whole daily limit
     422: {"checksum_mismatch", "unsupported_table_feature", "invalid_parquet"},
     423: {"workspace_paused"},
-    429: {"rate_limited", "staging_full"},
+    429: {"rate_limited", "staging_full", "daily_limit"},  # daily_limit (agreed 2026-12-25): final, never retried
     503: {"unavailable"},
 }
 DOC_ERROR_CODES = set().union(*DOC_ERRORS.values())
@@ -284,3 +285,32 @@ def test_the_findings_of_the_push_client_review_are_in_the_contract(spec):
     assert c["PushId"]["pattern"] == "^[A-Za-z0-9._~-]{1,128}$"
     assert c["PushSession"]["properties"]["push_id"] == {"$ref": "#/components/schemas/PushId"}
     assert "session_not_open" in c["ErrorCode"]["enum"]
+
+
+def test_the_receivers_answers_of_2026_12_26_validate(spec):
+    """disk_space and maintenance (503 unavailable with a reason), the commit's 400 with missing_files, and the
+    daily limit fields, as the receiver sends them."""
+    problem = validator(spec, "Problem")
+    base = {"type": "https://resink.ai/problems/unavailable", "title": "unavailable", "status": 503}
+    for reason in ("disk_space", "maintenance"):
+        problem.validate({**base, "code": "unavailable", "reason": reason, "instance": "/push/v0/pushes"})
+    problem.validate(
+        {"type": "about:blank", "title": "x", "status": 400, "code": "invalid_request", "missing_files": ["a" * 64]}
+    )
+    with pytest.raises(ValidationError):
+        problem.validate({**base, "code": "invalid_request", "missing_files": ["a" * 64] * 21})
+    problem.validate(
+        {**base, "status": 429, "code": "daily_limit", "limit_bytes": 1, "received_today_bytes": 1, "incoming_bytes": 2}
+    )
+    problem.validate(
+        {
+            **base,
+            "status": 413,
+            "code": "push_too_large",
+            "limit_bytes": 1,
+            "incoming_bytes": 2,
+            "counted": "files as sent",
+        }
+    )
+    commit = spec["paths"]["/push/v0/pushes/{push_id}/commit"]["post"]["responses"]
+    assert "400" in commit and "missing_files" in commit["400"]["description"]

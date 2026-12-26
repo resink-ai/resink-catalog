@@ -1,6 +1,7 @@
 """Fixes from the TASK-53 verification: abandoned sign-ins, wording, "last pushed at", changed-file marking."""
 
 import os
+import re
 import socket
 import sqlite3
 import threading
@@ -14,7 +15,7 @@ import pytest
 from fake_cloud import ACCOUNTS, PUSH, browser
 from fastapi.testclient import TestClient
 from push_helpers import rows
-from test_ui_push import job, sign_in, wait, web  # noqa: F401  (the fixtures and helpers of the push UI tests)
+from test_ui_push import job, send, sign_in, wait, web  # noqa: F401  (the fixtures and helpers of the push UI tests)
 
 from resink_catalog import Catalog
 from resink_catalog.app import create_app
@@ -95,49 +96,29 @@ def test_the_sign_in_callback_page_does_not_send_the_user_to_a_terminal():
     assert "terminal" not in got["r"].text and "close this tab" in got["r"].text
 
 
-def test_declining_the_price_is_worded_for_a_page_not_for_the_cli(web, cloud):  # noqa: F811
+def test_a_refusal_is_worded_for_a_page_not_for_the_cli(web, cloud):  # noqa: F811
     cloud.over_included = True
     sign_in(web, cloud)
-    web.post("/api/v1/tables/shop.orders/push")
-    job(web)
-    web.post("/api/v1/tables/shop.orders/push/confirm", json={"accept": False})
-    j = job(web, states=("error",))
-    text = " ".join(j["error"])
-    assert "--yes" not in text and not j["error"][0].startswith("error:")
-    assert "push cancelled" in text and "Nothing was sent" in text
+    send(web)
+    (item,) = job(web)["items"]
+    text = item["reason"]
+    assert "--yes" not in text and "--to" not in text and not text.startswith("error:")
+    assert text.startswith("Not sent:") and not re.search(r"price|cost|pay|credit|USD", text)
 
 
-# ---- L9
-
-
-def test_a_push_that_sends_nothing_does_not_move_last_pushed_at(web, cloud):  # noqa: F811
+def test_a_send_of_the_same_version_does_not_move_last_sent_at(web, cloud):  # noqa: F811
     sign_in(web, cloud)
-    web.post("/api/v1/tables/shop.orders/push")
-    job(web, states=("done",))
+    send(web)
+    job(web)
     cat = web.cat
-    before = push_state(cat, "shop.orders")[0]["pushed_at"]
     with sqlite3.connect(cat.db_path) as c:
         c.execute("UPDATE push_state SET pushed_at = '2020-01-01T00:00:00+00:00'")
-    web.post("/api/v1/tables/shop.orders/push")
-    wait(
-        lambda: (
-            (j := web.get("/api/v1/tables/shop.orders/push").json()["job"])
-            and j["state"] == "done"
-            and j["progress"]["snapshots"] == 0
-            and j
-        ),
-        "the empty push",
-    )
-    assert push_state(cat, "shop.orders")[0]["pushed_at"] == "2020-01-01T00:00:00+00:00"  # nothing was sent: unchanged
+    rev = web.post("/api/v1/cloud/review", json={"tables": ["shop.orders"]}).json()
+    assert rev["items"][0]["state"] == "same" and rev["can_send"] is False  # nothing to send: Send is off
+    assert push_state(cat, "shop.orders")[0]["pushed_at"] == "2020-01-01T00:00:00+00:00"
     cat.write_table("shop.orders", rows(3, start=500), mode="append")
-    web.post("/api/v1/tables/shop.orders/push")
-    wait(
-        lambda: push_state(cat, "shop.orders")[0]["pushed_at"] != "2020-01-01T00:00:00+00:00", "a real push to move it"
-    )
-    assert before
-
-
-# ---- L3
+    send(web)
+    wait(lambda: push_state(cat, "shop.orders")[0]["pushed_at"] != "2020-01-01T00:00:00+00:00", "a real send")
 
 
 def test_sources_say_which_files_changed_since_the_import(home, tmp_path):

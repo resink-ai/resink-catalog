@@ -1,6 +1,7 @@
 """Sign in and push from the web UI, against the fake cloud (no network): the CLI's flows run by the local server."""
 
 import json
+import threading
 import time
 
 import pytest
@@ -46,17 +47,24 @@ def sign_in(web, cloud):
     return wait(lambda: (s := web.get("/api/v1/cloud").json())["signed_in"] and s, "sign-in")
 
 
-def job(web, table="shop.orders", states=("done", "error", "needs_confirmation")):
-    return wait(
-        lambda: (j := web.get(f"/api/v1/tables/{table}/push").json()["job"]) and j["state"] in states and j, "the push"
-    )
+def send(web, tables=("shop.orders",), **review):
+    """Review, then Send: what the page does."""
+    rev = web.post("/api/v1/cloud/review", json={"tables": list(tables), **review})
+    if rev.status_code != 200:
+        return rev
+    return web.post("/api/v1/cloud/send", json={"review_id": rev.json()["review_id"]})
+
+
+def job(web, table="shop.orders", states=("done",)):
+    return wait(lambda: (j := web.get("/api/v1/cloud/send").json()["job"]) and j["state"] in states and j, "the send")
 
 
 def test_signed_out_by_default_and_a_push_is_refused_with_the_reason(web):
     s = web.get("/api/v1/cloud").json()
     assert s["signed_in"] is False and "not signed in" in s["reason"]
-    r = web.post("/api/v1/tables/shop.orders/push")
-    assert r.status_code == 400 and "not signed in" in r.json()["detail"]
+    r = send(web)
+    assert r.status_code == 400
+    assert r.json()["detail"] == "Not sent: this computer is not signed in. Sign in under Settings, then send again."
     assert web.get("/api/v1/tables/shop.orders/push").json()["targets"] == []
 
 
@@ -77,70 +85,68 @@ def test_a_refused_sign_in_shows_why(web, cloud):
     assert "access_denied" in " ".join(s["login"]["error"]) and s["signed_in"] is False
 
 
-def test_push_shows_progress_then_the_pushed_state_and_then_behind(web, cloud):
+def test_push_shows_progress_then_the_pushed_state_and_then_an_earlier_version(web, cloud):
     sign_in(web, cloud)
-    assert web.post("/api/v1/tables/shop.orders/push").json()["state"] in ("running", "done")
+    assert send(web).json()["state"] in ("running", "done")
     j = job(web)
-    assert j["state"] == "done" and j["error"] is None
-    p = j["progress"]
-    assert p["snapshots"] == 1 and p["files_uploaded"] >= 1 and p["bytes_uploaded"] > 0 and p["cloud_name"]
+    (item,) = j["items"]
+    assert item["state"] == "sent" and item["sent_bytes"] == item["total_bytes"] > 0
     st = web.get("/api/v1/tables/shop.orders/push").json()
     (t,) = st["targets"]
-    assert t["up_to_date"] is True and t["behind"] == 0 and t["last_pushed_snapshot_id"] == st["current_snapshot_id"]
+    assert t["up_to_date"] is True and t["earlier"] is False
+    assert t["last_pushed_snapshot_id"] == st["current_snapshot_id"]
     assert isinstance(st["current_snapshot_id"], str)
     web.cat.write_table("shop.orders", rows(5, start=100), mode="append")  # new local snapshot
     t = web.get("/api/v1/tables/shop.orders/push").json()["targets"][0]
-    assert t["up_to_date"] is False and t["behind"] == 1
-    web.post("/api/v1/tables/shop.orders/push")
+    assert t["up_to_date"] is False and t["earlier"] is True  # the cloud has an earlier version
+    send(web)
     wait(lambda: web.get("/api/v1/tables/shop.orders/push").json()["targets"][0]["up_to_date"], "catching up")
 
 
-def test_a_push_over_the_included_storage_waits_for_the_price_answer(web, cloud):
+def test_over_the_included_storage_is_not_sent_and_no_price_is_shown(web, cloud):
     cloud.over_included = True
     sign_in(web, cloud)
-    web.post("/api/v1/tables/shop.orders/push")
-    j = job(web, states=("needs_confirmation", "done", "error"))
-    assert j["state"] == "needs_confirmation"
-    assert j["admission"]["estimated_extra_monthly_cost"] == {"amount": "0.02", "currency": "USD"}
-    assert j["admission"]["over_included_bytes"] > 0
-    assert web.get("/api/v1/tables/shop.orders/push").json()["targets"] == []  # nothing sent yet
-    web.post("/api/v1/tables/shop.orders/push/confirm", json={"accept": True})
-    j = job(web, states=("done", "error"))
-    assert j["state"] == "done" and j["progress"]["snapshots"] == 1
-
-
-def test_declining_the_price_sends_nothing_and_says_so(web, cloud):
-    cloud.over_included = True
-    sign_in(web, cloud)
-    web.post("/api/v1/tables/shop.orders/push")
-    job(web)
-    web.post("/api/v1/tables/shop.orders/push/confirm", json={"accept": False})
-    j = job(web, states=("done", "error"))
-    assert j["state"] == "error" and j["error"]
-    assert web.get("/api/v1/tables/shop.orders/push").json()["targets"] == []
-
-
-def test_answering_when_nothing_waits_is_refused(web, cloud):
-    sign_in(web, cloud)
-    assert web.post("/api/v1/tables/shop.orders/push/confirm", json={"accept": True}).status_code == 400
+    send(web)
+    j = job(web)
+    (item,) = j["items"]
+    assert item["state"] == "not_sent" and "admission" not in json.dumps(j)
+    said = item["reason"]
+    assert said.startswith("Not sent: this would go over the storage limit (1.1 TB, nothing used; this adds ")
+    assert said.endswith("). To free space, write to contact@resink.ai. Nothing changed in the cloud.")
+    assert web.get("/api/v1/tables/shop.orders/push").json()["targets"] == [] and cloud.patch_bytes == 0
 
 
 def test_a_failed_push_shows_the_clouds_reason(web, cloud):
     sign_in(web, cloud)
-    web.post("/api/v1/tables/shop.orders/push", json={"workspace": "ws_nope"})
-    j = job(web)
-    assert j["state"] == "error" and j["error"]
+    rev = web.post("/api/v1/cloud/review", json={"tables": ["shop.orders"], "workspace": "ws_nope"}).json()
+    (item,) = rev["items"]
+    assert item["state"] == "refused" and rev["can_send"] is False
+    assert item["reason"] == (
+        "Not sent: the cloud has no workspace ws_nope for this computer. Sign in again under Settings and choose "
+        "another one."
+    )
 
 
-def test_only_one_push_of_a_table_at_a_time(web, cloud):
-    cloud.over_included = True
+def test_only_one_send_at_a_time(web, cloud, monkeypatch):
+    from resink_catalog.cloud.push import Pusher
+
+    go, inside = threading.Event(), threading.Event()
+    real = Pusher.send
+
+    def held(self, plan):
+        inside.set()
+        go.wait(10)
+        return real(self, plan)
+
+    monkeypatch.setattr(Pusher, "send", held)
     sign_in(web, cloud)
-    web.post("/api/v1/tables/shop.orders/push")
+    send(web)
+    assert inside.wait(10)
+    assert web.get("/api/v1/tables/shop.orders/push").json()["sending"] is True
+    r = send(web)
+    assert r.status_code == 400 and r.json()["detail"] == "Data sets are being sent now. Wait until that has finished."
+    go.set()
     job(web)
-    r = web.post("/api/v1/tables/shop.orders/push")
-    assert r.status_code == 400 and "already running" in r.json()["detail"]
-    web.post("/api/v1/tables/shop.orders/push/confirm", json={"accept": False})
-    job(web, states=("error", "done"))
 
 
 def test_sign_out_revokes_the_device_and_deletes_the_tokens(web, cloud, store):
@@ -150,7 +156,7 @@ def test_sign_out_revokes_the_device_and_deletes_the_tokens(web, cloud, store):
     assert s["signed_in"] is False
     assert store.get("access_token") is None and store.get("refresh_token") is None
     assert cloud.calls("POST", "/v1/device/revoke")  # the device was revoked at accounts
-    assert web.post("/api/v1/tables/shop.orders/push").status_code == 400
+    assert send(web).status_code == 400
 
 
 def test_sign_in_and_push_need_the_page_token(web):

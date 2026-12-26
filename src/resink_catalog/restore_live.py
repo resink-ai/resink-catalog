@@ -104,13 +104,9 @@ class LiveRestore:
         paths = list(self._running.values())
         if any("/sources" in p or "/roots" in p for p in paths):
             return "An import is still running. Try again when it is done."
-        pushes = [
-            j
-            for j in getattr(self.app.state, "cloud_jobs", lambda: {})().values()
-            if j.state in ("running", "needs_confirmation")
-        ]
+        pushes = [j for j in getattr(self.app.state, "cloud_jobs", lambda: {})().values() if j.state == "running"]
         if pushes or any("/cloud" in p for p in paths):
-            return "A push to the cloud is still running. Try again when it is done."
+            return "A data set is being sent to the cloud. Try again when that is done."
         if paths:
             return "The app is still working on something. Try again in a moment."
         return None

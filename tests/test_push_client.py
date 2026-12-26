@@ -43,14 +43,19 @@ def added_by(catalog, snap, name=T) -> list:
     ]
 
 
-def test_a_first_push_sends_every_snapshot_and_commits(cloud, device, catalog):
+def test_a_first_send_is_the_current_version_whole_and_no_earlier_version(cloud, device, catalog):
     catalog.write_table(T, rows(300))
     catalog.write_table(T, rows(100, 300), mode="append")
     rep = make_pusher(catalog, device, cloud).push(T)
-    assert rep.snapshots == 2 and rep.files_uploaded == 2
+    assert rep.snapshots == 1 and rep.files_uploaded == 2 and rep.rows == 400
     view = cloud.table_view("ws_main", "shop", "orders")
     local = catalog.iceberg.load_table(("shop", "orders"))
-    assert [s[0] for s in view["snapshots"]] == [s.snapshot_id for s in local.snapshots()]
+    current = local.current_snapshot()
+    assert [s[0] for s in view["snapshots"]] == [current.snapshot_id]  # the earlier version stays here
+    assert rep.version_id == current.snapshot_id and rep.version_ms == current.timestamp_ms
+    body = cloud.sessions["push_1"].body
+    assert body["base_snapshot_id"] is None and body["snapshots"][0]["parent_snapshot_id"] is None
+    assert body["snapshots"][0]["summary"]["total-records"] == "400"
     assert rep.bytes_uploaded == cloud.patch_bytes == sum(len(b) for b in cloud.blobs["ws_main"].values())
     assert all(n <= cloud.caps["chunk_bytes_max"] for _, _, n in cloud.patched)  # bounded chunks
     assert len(cloud.patched) > 2  # files span several chunks
@@ -104,12 +109,16 @@ def test_an_overwrite_sends_removed_file_ids_and_the_new_schema(cloud, device, c
     make_pusher(catalog, device, cloud).push(T)
     catalog.write_table(T, rows(10).assign(extra=1.5))  # PyIceberg: a delete snapshot, then an append, new column
     rep = make_pusher(catalog, device, cloud).push(T)
-    assert rep.snapshots == 2
+    assert rep.snapshots == 1 and rep.rows == 10  # the delete and the append are one version for the cloud
     view = cloud.table_view("ws_main", "shop", "orders")
     first_file = view["snapshots"][0][1][0]
-    assert view["snapshots"][1][2] == [first_file]  # the delete snapshot removed the first file
-    assert view["live"] == view["snapshots"][2][1]
-    assert '"extra"' in view["snapshots"][2][3]  # the schema at that snapshot, field ids kept
+    assert view["snapshots"][1][2] == [first_file]  # the version sent no longer reads the first file
+    assert view["live"] == view["snapshots"][1][1]
+    assert '"extra"' in view["snapshots"][1][3]  # the version's schema, field ids kept
+    local = catalog.iceberg.load_table(("shop", "orders"))
+    delta = cloud.sessions["push_2"].body["snapshots"][0]
+    assert delta["parent_snapshot_id"] == cloud.sessions["push_1"].body["snapshots"][0]["snapshot_id"]
+    assert delta["snapshot_id"] == local.current_snapshot().snapshot_id and delta["operation"] == "overwrite"
 
 
 def test_the_target_name_and_workspace_can_be_overridden(cloud, device, catalog):
@@ -206,7 +215,7 @@ def test_p7_a_real_process_killed_mid_upload_then_rerun(tmp_path, catalog, home)
             out=lambda s: None,
             path=tmp_path / "cred" / "device.json",
         )
-        cmd = [sys.executable, "-m", "resink_catalog.cli", "push", T, "--home", str(home)]
+        cmd = [sys.executable, "-m", "resink_catalog.cli", "push", T, "--home", str(home), "--yes"]
         proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         deadline = time.time() + 60
         while cloud.patch_bytes < 3000 and time.time() < deadline and proc.poll() is None:
@@ -354,38 +363,44 @@ def test_other_4xx_are_never_retried_and_the_problem_is_printed_verbatim(
     cloud.faults.append(("POST", r"/pushes$", paused))
     monkeypatch.setattr("resink_catalog.cli.CLOUD_TRANSPORT", cloud.transport())
     monkeypatch.setattr("resink_catalog.cloud.signin._open_store", lambda: device.store)
-    assert main(["push", T, "--home", str(catalog.home)]) == 1
-    err = capsys.readouterr().err.splitlines()
-    assert err == [
-        "error: Workspace paused (workspace_paused)",
-        "Workspace ws_main is paused for billing.",
-        "resolution: buy_credits Add credits. https://console.example/billing",
-    ]
+    assert main(["push", T, "--home", str(catalog.home), "--yes"]) == 1
+    out = capsys.readouterr().out
+    assert (
+        "Not sent: the workspace Main is paused. Ask an owner of the organisation. Nothing changed in the cloud." in out
+    )
+    assert not re.search(r"credit|billing|pay|price", out, re.I)  # the preview names no payment
     assert len(cloud.calls("POST", r"/pushes$")) == 1
 
 
 # ---------------------------------------------------------------- sessions, admission, batching, history
 
 
-def test_an_over_included_push_needs_confirmation(cloud, device, catalog):
+def test_over_the_included_storage_is_never_accepted_and_nothing_is_sent(cloud, device, catalog):
     catalog.write_table(T, rows(50))
     cloud.over_included = True
-    with pytest.raises(CloudError, match="cancelled"):
+    with pytest.raises(CloudError) as e:
         make_pusher(catalog, device, cloud).push(T)
+    assert e.value.code == "storage_ceiling" and e.value.problem["incoming_bytes"] > 0
+    assert "estimated_extra_monthly_cost" not in e.value.problem
     assert cloud.calls("PATCH") == [] and cloud.sessions["push_1"].state == "aborted"
-    rep = make_pusher(
-        catalog, device, cloud, confirm=lambda a: a["estimated_extra_monthly_cost"]["amount"] == "0.02"
-    ).push(T)
-    assert rep.snapshots == 1  # the commit carried confirm_over_included (else 409 confirmation_required)
 
 
-def test_snapshots_are_split_into_sessions_by_the_advertised_limit(device, catalog, store, tmp_path):
+def test_many_local_versions_are_one_version_in_one_session(device, catalog, store, tmp_path):
     cloud = FakeCloud(max_snapshots=1)
     d = login(ACCOUNTS, PUSH, store=store, transport=cloud.transport(), open_browser=browser(cloud), out=lambda s: None)
     for i in range(3):
         catalog.write_table(T, rows(20, i * 20), mode="append")
     rep = make_pusher(catalog, d, cloud).push(T)
-    assert rep.snapshots == 3 and len(rep.sessions) == 3
+    assert rep.snapshots == 1 and len(rep.sessions) == 1 and rep.rows == 60
+
+
+def test_a_version_with_more_files_than_one_session_takes_is_refused_before_anything_is_sent(cloud, device, catalog):
+    for i in range(3):
+        catalog.write_table(T, rows(20, i * 20), mode="append")
+    cloud.caps["max_files_per_push"] = 2
+    with pytest.raises(CloudError, match="has 3 files to send; the cloud takes at most 2 at once"):
+        make_pusher(catalog, device, cloud).push(T)
+    assert cloud.calls("POST", "/pushes$") == [] and cloud.patch_bytes == 0
 
 
 def test_history_diverged_is_refused_locally(cloud, device, catalog):
@@ -404,7 +419,7 @@ def test_an_unfinished_session_of_an_older_local_state_is_aborted_and_replaced(c
         make_pusher(catalog, device, cloud).push(T)
     catalog.write_table(T, rows(10, 300), mode="append")  # the local table moved on: another body, another key
     rep = make_pusher(catalog, device, cloud).push(T)
-    assert cloud.sessions["push_1"].state == "aborted" and rep.sessions == ["push_2"] and rep.snapshots == 2
+    assert cloud.sessions["push_1"].state == "aborted" and rep.sessions == ["push_2"] and rep.snapshots == 1
 
 
 def test_an_ended_session_moves_the_idempotency_chain_on(cloud, device, catalog):
@@ -430,13 +445,13 @@ def test_cli_login_push_logout(cloud, catalog, capsys, monkeypatch, store, home,
     monkeypatch.setenv("RESINK_ACCOUNTS_URL", ACCOUNTS)
     monkeypatch.setenv("RESINK_PUSH_URL", PUSH)
     assert main(["login"]) == 0
-    assert "signed in as device dev_1; pushes go to workspace Main" in capsys.readouterr().out
-    assert main(["push", "orders", "--home", str(home)]) == 1  # main.orders does not exist
-    assert "no such table: main.orders" in capsys.readouterr().err
-    assert main(["push", T, "--home", str(home)]) == 0
-    assert "1 snapshot(s)" in capsys.readouterr().out
-    assert main(["push", T, "--home", str(home)]) == 0
-    assert "up to date" in capsys.readouterr().out
+    assert "Signed in. Data sets are sent to the workspace Main." in capsys.readouterr().out
+    assert main(["push", "orders", "--home", str(home), "--yes"]) == 1  # main.orders does not exist
+    assert "Not sent: there is no data set main.orders here." in capsys.readouterr().out
+    assert main(["push", T, "--home", str(home), "--yes"]) == 0
+    assert capsys.readouterr().out.rstrip().endswith("Sent.")
+    assert main(["push", T, "--home", str(home), "--yes"]) == 0
+    assert "Already in the cloud" in capsys.readouterr().out
     assert main(["logout"]) == 0
     assert cloud.devices["dev_1"].revoked and store.get("refresh_token") is None
     assert main(["push", T, "--home", str(home)]) == 1

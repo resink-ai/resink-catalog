@@ -134,13 +134,14 @@ class LogoutBody(BaseModel):
     local: bool = False  # delete the local tokens without revoking the device at accounts
 
 
-class PushBody(BaseModel):
+class ReviewBody(BaseModel):
+    tables: list[str]
+    targets: dict[str, str] = {}  # data set -> 'folder.name' in the cloud (default: the same name)
     workspace: str | None = None
-    target: str | None = None  # 'namespace.name' in the cloud workspace (default: the same name)
 
 
-class ConfirmBody(BaseModel):
-    accept: bool
+class SendBody(BaseModel):
+    review_id: str
 
 
 class SaveQueryBody(BaseModel):
@@ -343,15 +344,31 @@ def create_app(token: str, home: Path | str | None = None) -> FastAPI:
         except (NoSuchTableError, NoSuchNamespaceError):
             raise HTTPException(404, f"no such table: {name}") from None
 
-    @app.post("/api/v1/tables/{name}/push")
-    def push_start(name: str, body: PushBody | None = None) -> dict:
-        return snapshot_ids_as_text(
-            cloud.start_push(name, body.workspace if body else None, body.target if body else None)
-        )
+    @app.get("/api/v1/cloud/about")
+    def cloud_about() -> dict:
+        """The organisation and workspace by name, for Settings; None where the cloud does not say."""
+        return cloud.about()
 
-    @app.post("/api/v1/tables/{name}/push/confirm")
-    def push_confirm(name: str, body: ConfirmBody) -> dict:
-        return snapshot_ids_as_text(cloud.answer(name, body.accept))
+    @app.post("/api/v1/cloud/review")
+    def cloud_review(body: ReviewBody) -> dict:
+        """What Send would send, and the use of the limits. Nothing is sent."""
+        return cloud.review(body.tables, body.targets or None, body.workspace)
+
+    @app.post("/api/v1/cloud/send")
+    def cloud_send(body: SendBody) -> dict:
+        return cloud.send(body.review_id)
+
+    @app.get("/api/v1/cloud/send")
+    def cloud_sending() -> dict:
+        return cloud.sending()
+
+    @app.post("/api/v1/cloud/send/cancel")
+    def cloud_cancel() -> dict:
+        return cloud.cancel()
+
+    @app.post("/api/v1/cloud/send/check")
+    def cloud_check() -> dict:
+        return cloud.check_again()
 
     @app.get("/api/v1/sources")
     def sources(status: str | None = None) -> list[dict]:

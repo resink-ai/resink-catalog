@@ -1,7 +1,8 @@
-"""`resink-catalog push <table>`: send the local snapshots the cloud does not have yet (push protocol sections 4, 5, 7).
+"""`resink-catalog push <table>`: send one version of a data set, whole (push protocol sections 4, 5, 7).
 
-capabilities -> table-state -> the local snapshots after the cloud's last one -> refuse unsupported tables before
-anything is sent -> per snapshot a delta (data files ADDED and DELETED in its manifests, its schema) -> session with
+capabilities -> table-state -> the version to send (the one reviewed, else the current one; pinned) -> refuse
+unsupported tables before anything is sent -> one delta from the cloud's version to it (the files it reads that the
+cloud's version did not, and the other way round, and its schema; the versions in between stay here) -> session with
 an Idempotency-Key -> upload what the session says is missing, in chunks with Content-Range -> commit -> poll until
 committed or failed -> `push_state` in catalog.db, a cache only (the cloud's table-state is the truth).
 
@@ -16,14 +17,15 @@ Choices where the contract and the design are silent (L5a):
   locally with the same code and resolution the receiver would give.
 - `409 push_in_progress` carrying a push_id of this device whose session is `open` (made from an older local state):
   the client aborts it and opens its own, once. Anything else is shown to the user.
-- More snapshots or files than `/capabilities` allows in one session: consecutive sessions, oldest snapshots first.
+- A version with more files than `/capabilities` allows in one session is refused before anything is sent.
 - `422 checksum_mismatch`: the file is sent once more from 0, then the push fails.
 - A lost connection is retried like 429/503, within the same 5-minute budget (every push call is safe to repeat).
 - The idempotency chain's position (the last ended session) is kept in catalog.db (`push_chain`), so it keeps
   advancing across reruns; it is only an optimisation: without it the chain is walked from the start.
 - push_id has no format in the contract: the client accepts unreserved URL characters only (one path segment).
-- A first push of a table whose oldest snapshots were expired is refused (the deltas would miss live files).
-- `over_included` admission: the CLI asks (or `--yes`); without a terminal it cancels and aborts the session.
+- A first send is the version's every file, so earlier versions removed here do not matter.
+- `over_included` admission (above the included storage): the preview is free and has fixed limits, so the session
+  is aborted and nothing is sent; the review before sending says the same from the limits answer.
 - The commit is polled every second for up to 15 minutes (a commit runs at most 10).
 """
 
@@ -31,8 +33,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import sqlite3
+import threading
 import time
 from collections.abc import Callable
 from contextlib import closing
@@ -41,12 +45,12 @@ from datetime import datetime, timezone
 from urllib.parse import quote
 
 from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
-from pyiceberg.manifest import DataFileContent, FileFormat, ManifestContent, ManifestEntryStatus
+from pyiceberg.manifest import DataFileContent, FileFormat, ManifestContent
 
 from ..catalog import Catalog
 from ..schema_rules import last_refused, push_under_new_name
 from ..store import split_name
-from .http import Api, CloudError, fail
+from .http import GATEWAY_STATUSES, Api, CloudError, fail, retry_after
 from .signin import Device
 
 PROTOCOL_VERSION = "0"
@@ -60,6 +64,14 @@ MAX_STALLS = 3  # upload answers per file that bring it no further than it has a
 PUSH_ID = re.compile(r"^[A-Za-z0-9._~-]{1,128}$")
 FILE_ID = re.compile(r"^[0-9a-f]{64}$")  # the contract's FileId
 ENDED = ("expired", "aborted", "failed")
+log = logging.getLogger(__name__)
+
+
+class Cancelled(CloudError):
+    """The person pressed Cancel before the cloud started saving: the session is aborted, nothing changed there."""
+
+    def __init__(self) -> None:
+        super().__init__("cancelled", {"title": "Cancelled", "code": "cancelled"})
 
 
 @dataclass
@@ -83,8 +95,39 @@ class PushReport:
     cloud_table_id: str | None = None
     cloud_name: str = ""  # the table's name in the cloud workspace, as the receiver names it
     sessions: list[str] = field(default_factory=list)
-    planned_snapshots: int = 0  # how many snapshots this push set out to send (for a progress display)
-    history_from: int | None = None  # a first push that starts later than the table's history: at this snapshot
+    planned_snapshots: int = 0  # 1 when a version is to be sent, 0 when the cloud already has it
+    version_id: int | None = None  # the version sent (pinned at the start)
+    version_ms: int | None = None  # when that version was made here
+    rows: int | None = None  # its rows
+    bytes_total: int = 0  # the bytes of the files to send (files the cloud has are skipped by the receiver)
+    cloud_snapshot_id: object = None  # the cloud's id for the version, as the receiver gave it
+    commit_sent: bool = False  # the commit was asked for: the cloud may have saved the version
+    committed: bool = False  # the cloud answered "committed": the version is saved there
+    refused: bool = False  # after the commit was asked for, the service itself said no: nothing (or part) saved
+    committed_through: int | None = None  # a failed session's last saved version: part of it is in the cloud
+
+
+def id_text(answer: dict, name: str) -> str | None:
+    """A version id from the service, as text: its `<name>_text` twin (agreed 2026-12-25), else, from an older
+    service, the number."""
+    if f"{name}_text" in answer:
+        return answer[f"{name}_text"]
+    value = answer.get(name)
+    return None if value is None else str(value)
+
+
+@dataclass
+class Plan:
+    """What one send will do, worked out before anything is stored (`Pusher.plan`)."""
+
+    report: PushReport
+    table: object
+    snapshot: object
+    caps: dict
+    state: dict  # the cloud's table-state answer
+    cloud_last: int | None = None
+    delta: dict | None = None  # None: the cloud has this version
+    files: list = field(default_factory=list)
 
 
 DEFAULT_NAMESPACES = ("main", "default")  # dropped from cloud names: `main` is ours, `default` PyIceberg's/Spark's
@@ -97,7 +140,12 @@ def cloud_table_name(namespace: str, name: str) -> str:
     return name if namespace in DEFAULT_NAMESPACES else f"{namespace}__{name}"
 
 
-def other_source_problem(local: str, cloud_name: str) -> CloudError:
+def other_source_problem(local: str, cloud_name: str, sent_from: str | None = None) -> CloudError:
+    if sent_from:  # the service's own refusal for this case (push_core): another data set here has the name
+        return CloudError(
+            "name taken",
+            {"title": "Name taken", "code": "name_taken", "first": sent_from, "cloud_table": cloud_name},
+        )
     return CloudError(
         "pushed from another table",
         {
@@ -127,76 +175,41 @@ def table_exists_problem(target: str) -> CloudError:
 # ----------------------------------------------------------------------------------------------- local planning
 
 
-def ancestry(table) -> tuple[list, bool]:
-    """The main branch's snapshots, oldest first, and whether that history is complete. It is not when older
-    snapshots were expired: the oldest retained one then names a parent that is gone, or (PyIceberg's expiry clears
-    the parent id) its manifests still list live files that an earlier snapshot added."""
-    out, snap = [], table.current_snapshot()
-    complete = True
+def history_diverged_problem(cloud_last: int) -> CloudError:
+    return CloudError(
+        "history diverged",
+        {
+            "title": "History diverged",
+            "code": "history_diverged",
+            "detail": f"the cloud's version {cloud_last} is not an earlier version of this data set here "
+            "(its earlier versions were removed, the data set was deleted and made again, or an older backup was "
+            "restored). Nothing was sent and the cloud keeps what it has.",
+            "resolution": [{"action": "use_new_table_name", "detail": "send it under a new name"}],
+        },
+    )
+
+
+def earlier_versions(snap, table) -> list[int]:
+    """The ids of `snap` and every version before it here, newest first (the main branch's parents)."""
+    out = []
     while snap is not None:
-        out.append(snap)
-        if snap.parent_snapshot_id is None:
-            break
-        parent = table.snapshot_by_id(snap.parent_snapshot_id)
-        if parent is None:
-            complete = False
-        snap = parent
-    out.reverse()
-    if complete and out:
-        root = out[0]
-        complete = all(
-            entry.status == ManifestEntryStatus.ADDED and entry.snapshot_id == root.snapshot_id
-            for manifest in root.manifests(table.io)
-            for entry in manifest.fetch_manifest_entry(table.io, discard_deleted=True)
-        )
-    return out, complete
+        out.append(snap.snapshot_id)
+        snap = table.snapshot_by_id(snap.parent_snapshot_id) if snap.parent_snapshot_id is not None else None
+    return out
 
 
-def new_snapshots(table, cloud_last: int | None, local: str = "") -> list:
-    """The snapshots to send, oldest first. A first push of a table whose history has a change the cloud refuses (a
-    column replaced while it held nothing, or changed to a type that keeps every value exactly) starts at the last
-    such change: that snapshot is sent whole (`snapshot_delta(full=True)`), the ones before it stay local only."""
-    history, complete = ancestry(table)
+def check_follows(table, snap, cloud_last: int | None, local: str = "") -> object | None:
+    """The cloud's version as a snapshot here, when the version to send follows it; None for a first send. Refuses a
+    cloud version that is not an earlier version of `snap`, and a column change between the two the cloud refuses."""
     if cloud_last is None:
-        refused = last_refused(table, history)
-        if refused is not None:
-            return history[refused[0] :]
-        if not complete:
-            # The oldest retained snapshot's delta would leave out every file added before it that is still live:
-            # the cloud table would silently miss data. v0 sends deltas only, so refuse.
-            raise CloudError(
-                "incomplete local history",
-                {
-                    "title": "Incomplete local history",
-                    "detail": f"the table's history starts at snapshot {history[0].snapshot_id}: older snapshots "
-                    "were expired. A first push needs the table's whole history, else data files added by the "
-                    "expired snapshots would be missing in the cloud. Nothing was sent.",
-                    "resolution": [
-                        {"action": "use_new_table_name", "detail": "copy the table to a new local table and push that"}
-                    ],
-                },
-            )
-        return history
-    ids = [s.snapshot_id for s in history]
-    if cloud_last not in ids:
-        raise CloudError(
-            "history diverged",
-            {
-                "title": "History diverged",
-                "code": "history_diverged",
-                "detail": f"the cloud's last pushed snapshot {cloud_last} is not in the local table's history "
-                "(its snapshots expired, the table was dropped and recreated, or an older backup was restored). "
-                "Nothing was sent and the cloud keeps its newer data. v0 does not repair this.",
-                "resolution": [
-                    {"action": "use_new_table_name", "detail": "push to a new name with --to NAMESPACE.NAME"}
-                ],
-            },
-        )
-    todo = history[ids.index(cloud_last) + 1 :]
-    refused = last_refused(table, history[ids.index(cloud_last) :])
+        return None
+    if cloud_last not in earlier_versions(snap, table):
+        raise history_diverged_problem(cloud_last)
+    base = table.snapshot_by_id(cloud_last)
+    refused = last_refused(table, [base, snap])
     if refused is not None:
         raise schema_conflict_problem(local or ".".join(table.name()[-2:]), refused[1])
-    return todo
+    return base
 
 
 def local_only_problem(local: str, cloud: str, since: str) -> CloudError:
@@ -206,7 +219,7 @@ def local_only_problem(local: str, cloud: str, since: str) -> CloudError:
             "title": "Kept on this computer only",
             "code": "local_only",
             "detail": f"{local} is kept on this computer only since {since}, as answered for one of its files: its "
-            f"cloud copy {cloud} stays as it was at the last push and is no longer updated. Nothing was sent.",
+            f"copy in the cloud, {cloud}, stays as it was when last sent and is no longer updated. Nothing was sent.",
             "resolution": [{"action": "use_new_table_name", "detail": push_under_new_name(local)}],
         },
     )
@@ -218,7 +231,7 @@ def schema_conflict_problem(local: str, why: str) -> CloudError:
         {
             "title": "A column changed in a way the cloud refuses",
             "code": "schema_conflict",
-            "detail": f"since the last push, {why}; the cloud table cannot follow. Nothing was sent.",
+            "detail": f"since it was last sent, {why}; the copy in the cloud cannot follow. Nothing was sent.",
             "resolution": [{"action": "use_new_table_name", "detail": push_under_new_name(local)}],
         },
     )
@@ -285,64 +298,57 @@ class Hasher:
         return self.cache[path]
 
 
-def snapshot_delta(table, snap, hasher: Hasher, full: bool = False) -> tuple[dict, list[LocalFile]]:
-    """The data files the snapshot ADDED and DELETED (entries of its own manifests that carry its id), its schema.
-    `full`: every live file of the snapshot as added, for the first snapshot of a pushed history that starts later
-    than the table's (see `new_snapshots`)."""
-    added: list[LocalFile] = []
-    removed: list[str] = []
-    if full:
-        for task in table.scan(snapshot_id=snap.snapshot_id).plan_files():
-            added.append(hasher(task.file.file_path, task.file.record_count))
-    for manifest in [] if full else snap.manifests(table.io):
-        if manifest.added_snapshot_id != snap.snapshot_id:
-            continue
-        for entry in manifest.fetch_manifest_entry(table.io, discard_deleted=False):
-            if entry.snapshot_id != snap.snapshot_id:
-                continue
-            if entry.status == ManifestEntryStatus.ADDED:
-                added.append(hasher(entry.data_file.file_path, entry.data_file.record_count))
-            elif entry.status == ManifestEntryStatus.DELETED:
-                removed.append(hasher(entry.data_file.file_path).file_id)
+def live_files(table, snap) -> dict[str, int]:
+    """The data files a reader of version `snap` reads: path -> rows."""
+    return {t.file.file_path: t.file.record_count for t in table.scan(snapshot_id=snap.snapshot_id).plan_files()}
+
+
+def version_delta(table, snap, base, hasher: Hasher) -> tuple[dict, list[LocalFile], int]:
+    """One version, whole: what turns the cloud's version `base` (None: nothing yet) into `snap`. Added are the files
+    `snap` reads that `base` did not, removed those `base` read that `snap` does not. Versions in between are not
+    sent. Returns the delta, the files to upload and the version's rows."""
+    now = live_files(table, snap)
+    before = live_files(table, base) if base is not None else {}
+    added = [hasher(path, rows) for path, rows in sorted(now.items()) if path not in before]
+    removed = sorted({hasher(path).file_id for path in before if path not in now})
+    rows = sum(now.values())
     schemas = table.schemas()
     schema = schemas.get(snap.schema_id) if snap.schema_id is not None else None
     delta = {
         "snapshot_id": snap.snapshot_id,
-        "parent_snapshot_id": snap.parent_snapshot_id,
+        "parent_snapshot_id": base.snapshot_id if base is not None else None,
         "sequence_number": snap.sequence_number or 0,
         "timestamp_ms": snap.timestamp_ms,
-        "operation": snap.summary.operation.value,
-        "summary": {k: str(v) for k, v in snap.summary.additional_properties.items()},
+        "operation": "overwrite" if removed else "append",
+        "summary": {
+            "added-data-files": str(len(added)),
+            "deleted-data-files": str(len(removed)),
+            "total-data-files": str(len(now)),
+            "total-records": str(rows),
+        },
         "schema": json.loads((schema or table.schema()).model_dump_json()),
         "added_files": [
             {"file_id": f.file_id, "size_bytes": f.size, "record_count": f.record_count, "format": "PARQUET"}
             for f in added
         ],
-        "removed_file_ids": sorted(set(removed)),
+        "removed_file_ids": removed,
     }
-    return delta, added
-
-
-def batches(snapshots: list, caps: dict, files_of: Callable[[object], int]) -> list[list]:
-    """Split the snapshots so that no session exceeds max_snapshots_per_push or max_files_per_push."""
-    max_snaps = caps.get("max_snapshots_per_push") or len(snapshots) or 1
-    max_files = caps.get("max_files_per_push")
-    out: list[list] = [[]]
-    files = 0
-    for s in snapshots:
-        n = files_of(s)
-        if out[-1] and (len(out[-1]) >= max_snaps or (max_files and files + n > max_files)):
-            out.append([])
-            files = 0
-        out[-1].append(s)
-        files += n
-    return [b for b in out if b]
+    return delta, added, rows
 
 
 # ----------------------------------------------------------------------------------------------- push_state cache
 
 
-def record_push_state(cat: Catalog, table: str, workspace: str, target: str, last: int | None, cloud_id: str | None):
+def record_push_state(
+    cat: Catalog,
+    table: str,
+    workspace: str,
+    target: str,
+    last: int | None,
+    cloud_id: str | None,
+    at: str | None = None,
+):
+    """`at`: when the cloud saved it, when known (a review that finds the version there); else now."""
     with closing(sqlite3.connect(cat.db_path)) as conn, conn:
         conn.execute(
             "INSERT INTO push_state (table_name, workspace_id, target, cloud_table_id, last_pushed_snapshot_id, "
@@ -352,8 +358,17 @@ def record_push_state(cat: Catalog, table: str, workspace: str, target: str, las
             # a push that sent nothing does not move "last pushed at"
             "pushed_at = CASE WHEN push_state.last_pushed_snapshot_id IS excluded.last_pushed_snapshot_id "
             "THEN push_state.pushed_at ELSE excluded.pushed_at END",
-            (table, workspace, target, cloud_id, last, datetime.now(timezone.utc).isoformat(timespec="seconds")),
+            (table, workspace, target, cloud_id, last, at or datetime.now(timezone.utc).isoformat(timespec="seconds")),
         )
+
+
+def note_push_state(cat: Catalog, *args, **kw) -> None:
+    """`record_push_state`, for a note that is only a cache: a catalog.db that cannot be written (locked, read-only)
+    never changes what the cloud did. The detail goes to the log."""
+    try:
+        record_push_state(cat, *args, **kw)
+    except Exception:  # noqa: BLE001 - the cloud is the truth; the next review reads it again
+        log.warning("could not note what the cloud has for %s", args[0] if args else "?", exc_info=True)
 
 
 def push_state(cat: Catalog, table: str | None = None) -> list[dict]:
@@ -432,23 +447,25 @@ class Pusher:
         *,
         push_url: str | None = None,
         transport=None,
-        confirm: Callable[[dict], bool] = lambda admission: False,
         out: Callable[[str], None] = print,
         on_report: Callable[[PushReport], None] | None = None,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         chunk_bytes: int = DEFAULT_CHUNK_BYTES,
+        cancel: threading.Event | None = None,
     ):
-        self.cat, self.device, self.confirm, self.out, self.sleep = cat, device, confirm, out, sleep
+        self.cat, self.device, self.out, self.sleep = cat, device, out, sleep
         self.clock = clock
         self.on_report = on_report  # told of the report as soon as it exists, so a UI can show progress
         self.chunk_bytes = chunk_bytes
+        self.cancel = cancel or threading.Event()  # set by Cancel: checked before each chunk and before the commit
+        self._commit_asked = False  # from the commit on, Cancel no longer ends a wait
         self.api = Api(
             push_url or device.push_url,
             transport=transport,
             token=device.access_token,
             refresh=device.refresh,
-            sleep=sleep,
+            sleep=self._wait,
             clock=clock,
         )
 
@@ -470,7 +487,12 @@ class Pusher:
             )
         return caps
 
-    def push(self, name: str, *, workspace: str | None = None, target: str | None = None) -> PushReport:
+    def plan(
+        self, name: str, *, workspace: str | None = None, target: str | None = None, version: int | None = None
+    ) -> Plan:
+        """Everything up to the first request that would store anything: which version, what the cloud has, what to
+        send and how big it is. Reads the cloud's capabilities and table state only. Raises the refusal the cloud
+        would give (a name taken, an earlier history, a column change it refuses) before anything is sent."""
         try:
             ns, tbl = split_name(name)
             tns, tname = split_name(target) if target else (ns, tbl)
@@ -485,62 +507,104 @@ class Pusher:
             table = self.cat.iceberg.load_table((ns, tbl))
         except (NoSuchTableError, NoSuchNamespaceError):
             raise CloudError(f"no such table: {local}") from None
+        snap = table.snapshot_by_id(version) if version is not None else table.current_snapshot()
+        if snap is None:
+            raise CloudError(f"{local} has no version {version}" if version is not None else f"{local} has no data yet")
+        report.version_id, report.version_ms = snap.snapshot_id, snap.timestamp_ms
         caps = self.capabilities()
         state = self._get("/push/v0/table-state", params={"workspace_id": ws, "namespace": [tns], "name": tname})
+        plan = Plan(report, table, snap, caps, state)
+        report.cloud_name = state.get("cloud_table") or report.cloud_name  # the service's own name, when it says
         if state.get("exists") and not state.get("push_managed"):  # before any scan or hash of the local table
             raise table_exists_problem(report.cloud_name)
         source = state.get("source_table_uuid")
         if state.get("exists") and source and source.lower() != str(table.metadata.table_uuid).lower():
-            raise other_source_problem(local, report.cloud_name)
-        cloud_last = state.get("last_pushed_source_snapshot_id") if state.get("exists") else None
+            raise other_source_problem(local, report.cloud_name, self._local_named(source))
+        cloud_last = id_text(state, "last_pushed_source_snapshot_id") if state.get("exists") else None
+        plan.cloud_last = int(cloud_last) if cloud_last is not None else None
         report.cloud_table_id = state.get("cloud_table_id")
         if since := self.cat.local_only(local, ws, report.target):  # this copy is left as it was; a new name is not
             raise local_only_problem(local, report.target, since)
-        todo = new_snapshots(table, cloud_last, local)
-        report.planned_snapshots = len(todo)
-        first_full = cloud_last is None and bool(todo) and todo[0].parent_snapshot_id is not None
-        if first_full:
-            report.history_from = todo[0].snapshot_id
-        if not todo:
-            if state.get("exists"):
-                record_push_state(self.cat, local, ws, report.target, cloud_last, report.cloud_table_id)
-            report.last_pushed_snapshot_id = cloud_last
-            return report
-        features = unsupported_features(table, todo)
+        if plan.cloud_last == snap.snapshot_id:  # already there: no session, no data
+            report.rows = sum(live_files(table, snap).values())
+            return plan
+        base = check_follows(table, snap, plan.cloud_last, local)
+        features = unsupported_features(table, [snap])
         if features:
             raise unsupported_problem(features)
-        hasher = Hasher(table.io)
-        base = cloud_last
-        for batch in batches(todo, caps, lambda s: int(s.summary.additional_properties.get("added-data-files", 1))):
-            deltas, files = [], {}
-            for snap in batch:
-                delta, added = snapshot_delta(table, snap, hasher, full=first_full and snap is todo[0])
-                deltas.append(delta)
-                files.update({f.file_id: f for f in added})
-            too_big = [f for f in files.values() if f.size > caps["max_file_bytes"]]
-            if too_big:
-                raise CloudError(
-                    f"{len(too_big)} data file(s) exceed the cloud's limit of {caps['max_file_bytes']} bytes per file "
-                    f"(largest {max(f.size for f in too_big)} bytes); rewrite the table with smaller files"
-                )
-            body = {
-                "target_workspace_id": ws,
-                "table": {"namespace": [tns], "name": tname},
-                "source_table_uuid": str(table.metadata.table_uuid),
-                "format_version": table.metadata.format_version,
-                "base_snapshot_id": base,
-                "snapshots": deltas,
-            }
-            session = self._open_session(body, report)
-            if session is None:  # the receiver says nothing is new
-                break
-            report.sessions.append(session["push_id"])
-            result = self._finish_session(session, files, caps, report)
-            base = deltas[-1]["snapshot_id"]
-            report.snapshots += len(deltas)
+        report.planned_snapshots = 1
+        plan.delta, plan.files, report.rows = version_delta(table, snap, base, Hasher(table.io))
+        report.bytes_total = sum(f.size for f in plan.files)
+        too_big = [f for f in plan.files if f.size > caps["max_file_bytes"]]
+        if too_big:
+            raise CloudError(
+                f"{len(too_big)} data file(s) exceed the cloud's limit of {caps['max_file_bytes']} bytes per file "
+                f"(largest {max(f.size for f in too_big)} bytes); rewrite the table with smaller files"
+            )
+        max_files = caps.get("max_files_per_push")
+        if max_files and len(plan.files) > max_files:
+            raise CloudError(
+                f"this version of {local} has {len(plan.files)} files to send; the cloud takes at most {max_files} "
+                "at once"
+            )
+        return plan
+
+    def _local_named(self, uuid: str) -> str | None:
+        """The local data set a cloud table was sent from, when it is here (main.x and default.x both become x)."""
+        try:
+            for ns in self.cat.iceberg.list_namespaces():
+                for ident in self.cat.iceberg.list_tables(ns):
+                    t = self.cat.iceberg.load_table(ident)
+                    if str(t.metadata.table_uuid).lower() == uuid.lower():
+                        return ".".join(ident[-2:])
+        except Exception:  # only a better sentence: never a reason to fail
+            return None
+        return None
+
+    def push(
+        self, name: str, *, workspace: str | None = None, target: str | None = None, version: int | None = None
+    ) -> PushReport:
+        """Send one version of the data set, whole: `version` (the one the person reviewed), else the current one.
+        Later versions are never sent by this call, and a write to the data set while it runs does not change what
+        is sent: the version is pinned, and its files are never changed. The same version again sends nothing."""
+        return self.send(self.plan(name, workspace=workspace, target=target, version=version))
+
+    def send(self, plan: Plan) -> PushReport:
+        report, table, snap = plan.report, plan.table, plan.snapshot
+        self._commit_asked = False
+        local, ws = report.table, report.workspace_id
+        if plan.delta is None:  # the cloud has this version
+            if plan.state.get("exists"):
+                note_push_state(self.cat, local, ws, report.target, plan.cloud_last, report.cloud_table_id)
+            report.last_pushed_snapshot_id = plan.cloud_last
+            return report
+        tns, tname = split_name(report.target)
+        body = {
+            "target_workspace_id": ws,
+            "table": {"namespace": [tns], "name": tname},
+            "source_table_uuid": str(table.metadata.table_uuid),
+            "format_version": table.metadata.format_version,
+            "base_snapshot_id": plan.cloud_last,
+            "snapshots": [plan.delta],
+        }
+        session = self._open_session(body, report)
+        if session is None:  # the receiver says nothing is new
+            report.last_pushed_snapshot_id = plan.cloud_last
+            return report
+        report.sessions.append(session["push_id"])
+        result = self._finish_session(session, {f.file_id: f for f in plan.files}, plan.caps, report)
+        report.snapshots = 1
+        report.last_pushed_snapshot_id = snap.snapshot_id
+        try:  # the cloud's ids, for the receipt; an answer without them does not change that it saved
             report.cloud_table_id = result.get("cloud_table_id")
-            report.last_pushed_snapshot_id = base
-            record_push_state(self.cat, local, ws, report.target, base, report.cloud_table_id)
+            mapped = [
+                m for m in result.get("snapshots", []) if id_text(m, "source_snapshot_id") == str(snap.snapshot_id)
+            ]
+            report.cloud_snapshot_id = id_text(mapped[0], "cloud_snapshot_id") if mapped else None
+        except (AttributeError, TypeError):
+            log.warning("the cloud's result for %s cannot be read: %r", local, result)
+        report.last_pushed_snapshot_id = snap.snapshot_id
+        note_push_state(self.cat, local, ws, report.target, snap.snapshot_id, report.cloud_table_id)
         return report
 
     def _open_session(self, body: dict, report: PushReport) -> dict | None:
@@ -567,7 +631,7 @@ class Pusher:
                 if other.status_code == 200 and other.json()["state"] == "open":
                     d = self.api.request("DELETE", push_path(err.problem["push_id"]))
                     if d.status_code == 204:
-                        self.out(f"aborted an unfinished earlier push of this table ({err.problem['push_id']})")
+                        self.out("stopped an unfinished earlier transfer of this data set")
                         aborted = True
                         continue
                     if d.status_code == 409 and fail(d).code == "session_not_open":
@@ -580,30 +644,61 @@ class Pusher:
 
     def _finish_session(self, session: dict, files: dict[str, LocalFile], caps: dict, report: PushReport) -> dict:
         push_id = session["push_id"]
-        session = self._get(push_path(push_id))  # the receiver's current byte counts: resume from them
-        over = session["admission"]["outcome"] == "over_included"
+        try:
+            session = self._get(push_path(push_id))  # the receiver's current byte counts: resume from them
+        except Cancelled:
+            self._abort(push_id)
+            raise
+        admission = session["admission"]
         if session["state"] == "open":
-            if over and not self.confirm(session["admission"]):
+            if admission["outcome"] == "over_included":  # never accepted: the preview has fixed limits
                 self.api.request("DELETE", push_path(push_id))
-                cost = _money(session["admission"].get("estimated_extra_monthly_cost"))
+                ws = admission.get("workspace") or {}
                 raise CloudError(
-                    "push cancelled: it would exceed your organization's included storage "
-                    f"(estimated extra monthly cost {cost}); rerun with --yes to accept"
+                    "over the storage limit",
+                    {
+                        "title": "Storage ceiling",
+                        "code": "storage_ceiling",
+                        "ceiling_bytes": ws.get("ceiling_bytes"),
+                        "used_bytes": (ws.get("committed_bytes") or 0) + (ws.get("staged_bytes") or 0),
+                        "incoming_bytes": admission.get("incoming_bytes") or 0,
+                    },
                 )
             chunk = max(caps["chunk_bytes_min"], min(self.chunk_bytes, caps["chunk_bytes_max"]))
-            for status in session["files"]:
-                f = files.get(status.get("file_id"))
-                if f is None:
-                    raise CloudError(f"the receiver listed a file this push did not declare: {status.get('file_id')!r}")
-                offset = _check_status(status, f)
-                if status["state"] in ("needed", "partial"):
-                    self._upload(push_id, f, offset, chunk, report)
-            r = self.api.request(
-                "POST", push_path(push_id, "commit"), json={"confirm_over_included": True} if over else None
-            )
-            if r.status_code not in (200, 202):
-                raise fail(r)
-            session = r.json()
+            try:
+                for status in session["files"]:
+                    f = files.get(status.get("file_id"))
+                    if f is None:
+                        raise CloudError(
+                            f"the receiver listed a file this push did not declare: {status.get('file_id')!r}"
+                        )
+                    offset = _check_status(status, f)
+                    if status["state"] in ("needed", "partial"):
+                        self._upload(push_id, f, offset, chunk, report)
+                self._check_cancel()
+            except Cancelled:
+                self._abort(push_id)
+                raise
+            report.commit_sent = self._commit_asked = True  # from here a broken connection leaves it unknown
+            try:
+                r = self.api.request("POST", push_path(push_id, "commit"), once=True)
+            except CloudError as e:
+                if e.code in ("unauthenticated", "invalid_grant"):  # the sign-in ended: the cloud saved nothing
+                    report.refused = True
+                    raise
+                r = None  # the connection broke, or a page that is not the service's: ask for the status
+            if r is None or r.status_code in GATEWAY_STATUSES:
+                # whether the cloud saved is not known: ask for the status; a session still open never got the
+                # commit, so it is asked for once more (a commit is idempotent)
+                session = self._get(push_path(push_id))
+                if session["state"] == "open":
+                    r = self.api.request("POST", push_path(push_id, "commit"))
+                    session = self._commit_answer(push_id, r, report)
+            else:
+                if r.status_code == 503:  # the service's own refusal (maintenance, an outage): nothing was done,
+                    self.sleep(min(retry_after(r) or 1.0, 300.0))  # so it is asked again after the wait it gave
+                    r = self.api.request("POST", push_path(push_id, "commit"))
+                session = self._commit_answer(push_id, r, report)
         deadline = self.clock() + COMMIT_WAIT_SECONDS
         while session["state"] in ("open", "committing"):
             if self.clock() > deadline:
@@ -611,17 +706,53 @@ class Pusher:
             self.sleep(POLL_SECONDS)
             session = self._get(push_path(push_id))
         if session["state"] == "committed":
+            report.committed = True
             return session.get("result") or {}
-        problem = session.get("error") or {"title": f"push {session['state']}"}
+        # the session ended without saving (failed, aborted, expired): the outcome is known, with the service's reason
+        report.refused = report.commit_sent
+        problem = session.get("error") or {"title": f"push {session['state']}", "code": "not_saved"}
         through = session.get("committed_through")
-        if through is not None:
-            record_push_state(self.cat, report.table, report.workspace_id, report.target, through, None)
-            problem = {
-                **problem,
-                "detail": f"{problem.get('detail', '')} Snapshots up to {through} are committed; "
-                "run push again to send the rest.".strip(),
-            }
+        if through is not None:  # part of it was saved: never "Nothing changed in the cloud"
+            report.committed_through = through
+            note_push_state(self.cat, report.table, report.workspace_id, report.target, through, None)
         raise CloudError(f"push {session['state']}", problem)
+
+    def _commit_answer(self, push_id: str, r, report: PushReport) -> dict:
+        """The session after the commit's answer. A problem from the service itself (a 4xx, or a 503 after its
+        wait) is a clear no: nothing was saved, the session is aborted while it is open and `report.refused` is
+        set. A session that ended meanwhile is read again. Any other answer leaves the outcome unknown."""
+        if r.status_code in (200, 202):
+            return r.json()
+        err = fail(r)
+        if err.code in ("session_not_open", "push_in_progress"):  # it ended, or is saving: its state says how
+            return self._get(push_path(push_id))
+        if 400 <= r.status_code < 500 or r.status_code == 503:
+            report.refused = True
+            self._abort(push_id)
+        raise err
+
+    def _wait(self, seconds: float) -> None:
+        """The wait between retries. Before the commit, Cancel ends it, and the transfer with it. After the commit
+        was asked for it never does: the cloud may be saving, and only its answer says how it ended."""
+        if self._commit_asked:
+            self.sleep(seconds)
+            return
+        if self.sleep is time.sleep:
+            self.cancel.wait(seconds)
+        else:
+            self.sleep(seconds)
+        self._check_cancel()
+
+    def _check_cancel(self) -> None:
+        if self.cancel.is_set():
+            raise Cancelled()
+
+    def _abort(self, push_id: str) -> None:
+        """End the session so the cloud keeps nothing of it (the contract's abort: staged files are dropped)."""
+        try:
+            self.api.request("DELETE", push_path(push_id))
+        except CloudError:
+            pass  # the session expires by itself; nothing of it was committed
 
     def _upload(self, push_id: str, f: LocalFile, offset: int, chunk: int, report: PushReport) -> None:
         """Chunks from the receiver's offset. Memory stays at one chunk whatever the file size. Every offset the
@@ -633,6 +764,7 @@ class Pusher:
         restarted, stalls, high = False, 0, offset
         with f.io.new_input(f.path).open() as stream:
             while offset < f.size:
+                self._check_cancel()
                 stream.seek(offset)
                 data = stream.read(min(chunk, f.size - offset))
                 headers = {
@@ -665,7 +797,3 @@ class Pusher:
                         "bytes); run push again later"
                     )
         report.files_uploaded += 1
-
-
-def _money(m: dict | None) -> str:
-    return f"{m['amount']} {m['currency']}" if m else "unknown"

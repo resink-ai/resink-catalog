@@ -262,7 +262,15 @@ dl.facts dd { margin: 0; overflow-wrap: anywhere; min-width: 0; }
 .sql-tab { display: inline-flex; align-items: center; }
 .history ul { list-style: none; padding: 0; margin: 0; max-height: 14rem; overflow: auto; }
 
-.push progress { display: block; width: 100%; max-width: 24rem; accent-color: var(--accent); }
+.push progress, .send progress { display: block; width: 100%; max-width: 24rem; accent-color: var(--accent); }
+.send .card { margin-top: 1rem; }
+.send .card > :first-child { margin-top: 0; }
+.plain-note { display: block; padding: 0.6rem 0.8rem; border: 1px solid var(--border); border-radius: 8px; margin: 0.5rem 0; background: var(--surface-2); color: var(--text); }
+.send tr.item-note > td { padding-top: 0.25rem; }
+.send tr.item-note .row { margin-top: 0.5rem; }
+.send .result { border-top: 1px solid var(--border); padding-top: 0.75rem; margin-top: 0.75rem; }
+.send .result h3 { margin: 0 0 0.25rem; font-size: 15px; }
+.send pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* home, profile, chart */
 .stats { display: flex; gap: 2rem; flex-wrap: wrap; margin: 1rem 0; }

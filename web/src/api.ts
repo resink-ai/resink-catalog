@@ -83,27 +83,77 @@ export type CloudStatus = {
   push_url?: string | null;
   login: { state: "idle" | "waiting" | "done" | "error"; url?: string | null; error?: string[] };
 };
-export type PushJob = {
-  table: string;
-  state: "running" | "needs_confirmation" | "done" | "error";
-  admission: { over_included_bytes?: number; estimated_extra_monthly_cost?: { amount?: string; currency?: string } } | null;
-  error: string[] | null;
-  lines: string[];
-  progress: null | {
-    planned_snapshots: number;
-    snapshots: number;
-    files_uploaded: number;
-    bytes_uploaded: number;
-    workspace_id: string;
-    cloud_name: string;
-    last_pushed_snapshot_id: string | null;
-  };
+export type CloudCopy = {
+  workspace_id: string;
+  workspace_name: string | null;
+  target: string;
+  cloud_name: string;
+  last_pushed_snapshot_id: string | null;
+  version_ms: number | null; // when the version the cloud has was made here
+  rows: number | null;
+  pushed_at: string | null;
+  earlier: boolean; // the cloud has an earlier version of this data set
+  up_to_date: boolean;
 };
-export type PushState = {
+export type PushState = { table: string; current_snapshot_id: string | null; targets: CloudCopy[]; sending: boolean };
+export type ReviewItem = {
   table: string;
-  current_snapshot_id: string | null;
-  targets: { workspace_id: string; target: string; last_pushed_snapshot_id: string | null; pushed_at: string | null; behind: number | null; up_to_date: boolean }[];
-  job: PushJob | null;
+  target: string;
+  cloud_name: string;
+  version_id: string | null;
+  version_ms: number | null;
+  rows: number | null;
+  size_bytes: number;
+  state: "send" | "same" | "refused";
+  reason: string | null;
+  code: string | null;
+  /** A free name in the cloud, when this data set needs another one. */
+  suggest?: string | null;
+  /** A file's rows are missing from this data set: the same line as above a query result. */
+  not_complete?: NotComplete | null;
+};
+/** The organisation and workspace by name, for Settings; null where the cloud does not say. */
+export type CloudAbout = { organisation_name: string | null; workspace_name: string | null };
+/** What Send would send, worked out by the engine; `words` are its sentences, the same as the command line's. */
+export type Review = {
+  review_id: string;
+  workspace_name: string | null;
+  organisation_name: string | null;
+  items: ReviewItem[];
+  uses_bytes: number;
+  words: { first: string; copy: string; destination: string; limits: string; blocked: string[]; not_complete?: string[]; free: string; preview: string };
+  can_send: boolean;
+};
+export type Receipt = {
+  table: string;
+  workspace_name: string | null;
+  organisation_name: string | null;
+  cloud_table: string;
+  version_ms: number | null;
+  version_id: string | null;
+  cloud_committed_at: string | null;
+  cloud_snapshot_id: string | null;
+  rows: number | null;
+  size_bytes: number | null;
+  query: string;
+  query_page_url: string | null;
+};
+export type SendItem = {
+  table: string;
+  state: "waiting" | "sending" | "sent" | "not_sent" | "unknown" | "cancelled";
+  reason: string | null;
+  too_late: boolean;
+  sent_bytes: number;
+  total_bytes: number;
+  receipt: Receipt | null;
+};
+export type SendJob = {
+  state: "running" | "done";
+  cancelling: boolean;
+  current: string | null;
+  items: SendItem[];
+  summary: { kind: "running" | "sent" | "partly" | "not_sent" | "cancelled" | "unknown"; text: string };
+  destination: string;
 };
 export type Problem = { kind: string; title: string; count: number; link: string; items: { id: number; path: string; member: string; table: string; why: string | null }[] };
 export type Overview = {
@@ -295,10 +345,14 @@ export const api = {
   invite: (url: string) => call<CloudStatus>("POST", "/api/v1/cloud/invitation", { url }),
   uninvite: () => call<CloudStatus>("DELETE", "/api/v1/cloud/invitation"),
   cloudLogin: (workspace?: string) => call<CloudStatus["login"]>("POST", "/api/v1/cloud/login", workspace ? { workspace } : undefined),
+  cloudAbout: () => call<CloudAbout>("GET", "/api/v1/cloud/about"),
   cloudLogout: (local = false) => call<{ signed_out: boolean }>("POST", "/api/v1/cloud/logout", { local }),
   pushState: (name: string) => call<PushState>("GET", `/api/v1/tables/${enc(name)}/push`),
-  push: (name: string, body: { workspace?: string; target?: string } = {}) => call<PushJob>("POST", `/api/v1/tables/${enc(name)}/push`, body),
-  pushAnswer: (name: string, accept: boolean) => call<PushJob>("POST", `/api/v1/tables/${enc(name)}/push/confirm`, { accept }),
+  review: (tables: string[], targets: Record<string, string> = {}) => call<Review>("POST", "/api/v1/cloud/review", { tables, targets }),
+  send: (review_id: string) => call<SendJob>("POST", "/api/v1/cloud/send", { review_id }),
+  sending: () => call<{ job: SendJob | null }>("GET", "/api/v1/cloud/send"),
+  cancelSend: () => call<SendJob>("POST", "/api/v1/cloud/send/cancel"),
+  checkAgain: () => call<SendJob>("POST", "/api/v1/cloud/send/check"),
   overview: () => call<Overview>("GET", "/api/v1/overview"),
   profile: (name: string, sample?: number) => call<Profile>("GET", `/api/v1/tables/${enc(name)}/profile${sample ? `?sample=${sample}` : ""}`),
   sampleAt: (name: string, snapshotId: string) => call<Sample & { snapshot_id: string }>("GET", `/api/v1/tables/${enc(name)}/sample?limit=20&snapshot_id=${snapshotId}`),

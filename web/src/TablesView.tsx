@@ -197,7 +197,7 @@ export function TableDetail({ name, go }: { name: string; go?: (to: string) => v
             <ForDevelopers info={info} />
           </>
         )}
-        {tab === "cloud" && invited && <PushPanel name={info.name} blockers={info.push_blockers} />}
+        {tab === "cloud" && invited && <PushPanel name={info.name} blockers={info.push_blockers} go={go} />}
         {tab === "profile" && <ProfilePanel name={info.name} />}
         {tab === "versions" && <Versions name={info.name} snapshots={info.snapshots} go={go} />}
         {tab === "notes" && <Annotations info={info} onChange={() => void reload()} />}
@@ -294,7 +294,7 @@ export function ForDevelopers({ info }: { info: TableInfo }) {
             <div><dt>Data files</dt><dd>{d.data_files.toLocaleString()}</dd></div>
           </>
         )}
-        <div><dt>Snapshots</dt><dd>{info.snapshots.length.toLocaleString()}</dd></div>
+        <div><dt>Versions</dt><dd>{info.snapshots.length.toLocaleString()}</dd></div>
       </dl>
       <DataTable caption="Schema" columns={["column", "type", "required"]} rows={info.schema.map((f) => [f.name, f.type, f.required ? "yes" : "no"])} />
     </details>

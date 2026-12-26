@@ -183,16 +183,13 @@ def test_4_a_session_with_a_traversal_push_id_is_never_used_in_a_path(cloud, dev
 # ---------------------------------------------------------------- 5. expired local history
 
 
-def test_5_a_first_push_after_snapshot_expiry_is_refused_before_any_session(cloud, device, catalog):
+def test_5_a_first_send_after_earlier_versions_were_removed_still_sends_every_row(cloud, device, catalog):
     for i in range(3):
         catalog.write_table(T, rows(20, i * 20), mode="append")
     t = catalog.iceberg.load_table(("shop", "orders"))
-    oldest, root = t.snapshots()[0].snapshot_id, t.snapshots()[1].snapshot_id
-    t.maintenance.expire_snapshots().by_id(oldest).commit()
-    with pytest.raises(CloudError) as e:
-        make_pusher(catalog, device, cloud).push(T)
-    assert e.value.problem["title"] == "Incomplete local history" and str(root) in e.value.problem["detail"]
-    assert cloud.calls("POST", "/pushes") == [] and cloud.calls("PATCH") == []
+    t.maintenance.expire_snapshots().by_id(t.snapshots()[0].snapshot_id).commit()
+    rep = make_pusher(catalog, device, cloud).push(T)
+    assert rep.rows == 60 and len(cloud.table_view("ws_main", "shop", "orders")["live"]) == 3
 
 
 def test_5_expiry_of_snapshots_the_cloud_already_has_is_fine(cloud, device, catalog):

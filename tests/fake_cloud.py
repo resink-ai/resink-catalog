@@ -65,6 +65,13 @@ def schema_refused(old: dict, new: dict) -> str | None:
     return None
 
 
+def _decimal_size(n: int) -> str:  # the receiver writes the ceiling as text: 5 GB
+    for unit, name in ((10**12, "TB"), (10**9, "GB"), (10**6, "MB"), (10**3, "KB")):
+        if n >= unit:
+            return f"{n / unit:g} {name}"
+    return f"{n} bytes"
+
+
 def problem(status: int, code: str, title: str, detail: str = "", **extra) -> httpx2.Response:
     body = {"type": "about:blank", "title": title, "status": status, "code": code, "detail": detail, **extra}
     headers = {"Content-Type": "application/problem+json"}
@@ -98,6 +105,8 @@ class Session:
     state: str = "open"
     polls_left: int = 1
     result: dict | None = None
+    error: dict | None = None
+    committed_through: int | None = None
 
 
 @dataclass
@@ -107,6 +116,7 @@ class CloudTable:
     push_managed: bool = True
     snapshots: list = field(default_factory=list)  # [{"source", "cloud", "added", "removed", "schema"}]
     live: set = field(default_factory=set)
+    sent_from: str | None = None  # the local data set it was sent from, as the receiver keeps it (name_taken)
 
 
 class FakeCloud:
@@ -141,8 +151,24 @@ class FakeCloud:
         self.patched: list[tuple[str, int, int]] = []  # (file_id, start, length) of accepted chunks
         self.faults: list[tuple[str, str, httpx2.Response]] = []  # (method, path regex, response), each used once
         self.kill_after_chunks: int | None = None
+        self.expire_after_chunks: int | None = None  # the session expires after this many chunks
+        self.on_patch = None  # called after a chunk is stored (a test presses Cancel here)
+        self.on_commit = None  # called when a commit is asked for
         self.over_included = False
+        self.commit_fails: dict | None = None  # the commit ends the session failed with this error (a Problem)
         self.end_new_sessions = 0
+        # the limits answer (GET /push/v0/limits, agreed 2026-12-25) and the admission that follows it
+        self.limits_path = True  # False: an older service without /limits (404)
+        self.organisation_name: str | None = "North Tea"
+        self.query_page_url: str | None = "https://cloud.test/query"
+        self.storage_limit: int | None = 5 * 10**9
+        self.storage_used_before = 0  # bytes the workspace held before this test's pushes
+        self.daily_limit: int | None = 10**9
+        self.disk_full = False  # createPush with new bytes: 503 unavailable, reason disk_space
+        self.maintenance = 0  # this many writes get 503 unavailable, reason maintenance
+        self.received_today = 0
+        self.role = "member"  # "viewer": the role may not push (403 forbidden, reason role)
+        self.file_rows: dict[str, dict[str, int]] = {}  # workspace -> file_id -> rows, from the declared files
         self.patch_delay = 0.0  # seconds per chunk, served mode only
         self.check_fault_responses = True  # off only where a test injects a response the contract forbids
         self.check_requests = True  # off only where a test sends a request the contract forbids on purpose
@@ -189,6 +215,18 @@ class FakeCloud:
             return _json(200, self.caps)
         if path == "/push/v0/table-state":
             return self.table_state(device, req)
+        if path == "/push/v0/limits":
+            return self.limits(req)
+        if self.maintenance and m in ("POST", "PATCH", "DELETE"):  # the nightly backup: every write, reads go on
+            self.maintenance -= 1
+            return problem(
+                503,
+                "unavailable",
+                "unavailable",
+                "the service is in maintenance; try again shortly",
+                reason="maintenance",
+                retry_after=60,
+            )
         if path == "/push/v0/pushes" and m == "POST":
             return self.create(device, req)
         parts = path.split("/")
@@ -294,7 +332,7 @@ class FakeCloud:
             return problem(401, "unauthenticated", "Unauthenticated", "missing, expired or invalid token")
         device = self.devices[entry[0]]
         if device.revoked:
-            return problem(403, "forbidden", "Forbidden", "this device is revoked")
+            return problem(403, "forbidden", "Forbidden", "this device is revoked", reason="device_revoked")
         return device
 
     def _ws_ok(self, ws: str) -> bool:
@@ -311,6 +349,8 @@ class FakeCloud:
         if t is None:
             return _json(200, {"exists": False, "push_managed": False})
         last = t.snapshots[-1] if t.snapshots else None
+        rows = self.file_rows.get(ws, {})
+        blobs = self.blobs.get(ws, {})
         return _json(
             200,
             {
@@ -320,7 +360,54 @@ class FakeCloud:
                 "cloud_table_id": t.id,
                 "last_pushed_source_snapshot_id": last["source"] if last else None,
                 "cloud_snapshot_id": last["cloud"] if last else None,
+                "last_pushed_source_snapshot_id_text": str(last["source"]) if last else None,
+                "cloud_snapshot_id_text": str(last["cloud"]) if last else None,
                 "last_pushed_at": None,
+                "cloud_table": cloud_name(req.url.params.get_list("namespace"), req.url.params["name"]),
+                "cloud_rows": sum(rows.get(f, 0) for f in t.live) if last else None,
+                "cloud_bytes": sum(len(blobs.get(f, b"")) for f in t.live) if last else None,
+                "cloud_snapshot_committed_at": last.get("at") if last else None,
+            },
+        )
+
+    def storage_used(self, ws: str) -> int:
+        return self.storage_used_before + sum(len(b) for b in self.blobs.get(ws, {}).values())
+
+    def limits(self, req) -> httpx2.Response:
+        ws = req.url.params["workspace_id"]
+        if not self.limits_path or not self._ws_ok(ws):
+            return problem(404, "not_found", "Not found")
+        used = self.storage_used(ws)
+        lim, day = self.storage_limit, self.daily_limit
+        return _json(
+            200,
+            {
+                "workspace_id": ws,
+                "workspace_name": next(w["name"] for w in self.workspaces if w["id"] == ws),
+                "organisation_id": "org_1",
+                "organisation_name": self.organisation_name,
+                "own_reserved_bytes": 0,
+                "measured_at": "2026-12-25T10:00:00Z",
+                "query_page_url": self.query_page_url,
+                "storage": {
+                    "limit_bytes": lim,
+                    "used_bytes": used,
+                    "free_bytes": None if lim is None else max(0, lim - used),
+                    "pushed_bytes": used,
+                    "stream_bytes": 0,
+                    "org_limit_bytes": lim,
+                    "org_used_bytes": used,
+                },
+                "daily_push": {
+                    "limit_bytes": day,
+                    "received_today_bytes": self.received_today,
+                    "free_bytes": None if day is None else max(0, day - self.received_today),
+                    "resets_at": "2026-12-26T00:00:00Z",
+                },
+                "per_session": {
+                    "max_snapshots": self.caps["max_snapshots_per_push"],
+                    "max_files": self.caps["max_files_per_push"],
+                },
             },
         )
 
@@ -329,8 +416,10 @@ class FakeCloud:
         key = req.headers["Idempotency-Key"]
         digest = hashlib.sha256(req.content).hexdigest()
         ws = body["target_workspace_id"]
+        if self.role == "viewer":
+            return problem(403, "forbidden", "Forbidden", "your role may not push", reason="role")
         if not self._ws_ok(ws):
-            return problem(403, "forbidden", "Forbidden", "workspace not in your organization")
+            return problem(403, "forbidden", "Forbidden", "workspace not in your organization", reason="workspace")
         prior = self.idem.get((device.id, key))
         if prior is not None:
             if prior[0] != digest:
@@ -341,11 +430,29 @@ class FakeCloud:
             return problem(409, "table_exists", "Table exists", "a table of that name exists and was not pushed")
         last = t.snapshots[-1]["source"] if t and t.snapshots else None
         if t is not None and t.source_table_uuid != body["source_table_uuid"]:
+            if t.sent_from:  # push_core: another local data set already has this cloud name
+                name = cloud_name(body["table"]["namespace"], body["table"]["name"])
+                return problem(
+                    409,
+                    "name_taken",
+                    "Name taken",
+                    f"{t.sent_from} is already {name}",
+                    first=t.sent_from,
+                    cloud_table=name,
+                )
             return problem(409, "history_diverged", "History diverged", "created from another source table")
         if body.get("base_snapshot_id") != last:
             return problem(409, "history_diverged", "History diverged", f"the cloud's last is {last}")
         if not body["snapshots"]:
-            return _json(200, {"state": "up_to_date", "table": body["table"], "last_pushed_source_snapshot_id": last})
+            return _json(
+                200,
+                {
+                    "state": "up_to_date",
+                    "table": body["table"],
+                    "last_pushed_source_snapshot_id": last,
+                    "last_pushed_source_snapshot_id_text": None if last is None else str(last),
+                },
+            )
         for s in self.sessions.values():
             if (s.workspace_id, s.table == body["table"]) == (ws, True) and s.state in ("open", "committing"):
                 extra = {"push_id": s.push_id} if s.device_id == device.id else {}
@@ -361,6 +468,53 @@ class FakeCloud:
                     "buf": bytearray(),
                 }
         incoming = sum(f["size"] for f in files.values() if f["state"] == "needed")
+        if self.disk_full and incoming:  # only a push that brings bytes the cloud does not have
+            return problem(
+                503,
+                "unavailable",
+                "unavailable",
+                "We are short of disk space on our side, so a new upload cannot start right now.",
+                reason="disk_space",
+                retry_after=3600,
+            )
+        day = self.daily_limit
+        if day is not None and incoming > day:  # push_core admission.take_received
+            return problem(
+                413,
+                "push_too_large",
+                "Push too large",
+                "more than a whole day",
+                limit_bytes=day,
+                incoming_bytes=incoming,
+            )
+        if day is not None and self.received_today + incoming > day:
+            return problem(
+                429,
+                "daily_limit",
+                "Daily limit",
+                "the daily push limit is reached",
+                limit_bytes=day,
+                received_today_bytes=self.received_today,
+                incoming_bytes=incoming,
+                retry_after=3600,
+            )
+        used = self.storage_used(ws)
+        if self.storage_limit is not None and used + incoming > self.storage_limit:
+            return problem(
+                413,
+                "storage_ceiling",
+                "Storage ceiling",
+                f"Your workspace is full ({_decimal_size(self.storage_limit)}). To free space, write to contact@resink.ai.",
+                limit_scope="workspace",
+                ceiling_bytes=self.storage_limit,
+                used_bytes=used,
+                reserved_bytes=0,
+                incoming_bytes=incoming,
+            )
+        self.received_today += incoming
+        for snap in body["snapshots"]:
+            for f in snap["added_files"]:
+                self.file_rows.setdefault(ws, {})[f["file_id"]] = f["record_count"]
         use = {"ceiling_bytes": 1 << 40, "committed_bytes": 0, "staged_bytes": 0, "reserved_bytes": incoming}
         admission = {"outcome": "accepted", "incoming_bytes": incoming, "org": use, "workspace": use}
         if self.over_included:
@@ -396,10 +550,16 @@ class FakeCloud:
         }
         if s.state == "committed":
             view["result"] = s.result
+        if s.state == "failed":
+            view["committed_through"] = s.committed_through
+            if s.error is not None:
+                view["error"] = s.error
         return view
 
     def patch(self, s: Session, fid: str, req) -> httpx2.Response:
         f = s.files.get(fid)
+        if s.state == "expired":
+            return problem(410, "session_expired", "Session expired", "the session expired; push again")
         if f is None or s.state != "open":
             return problem(404, "not_found", "Not found")
         start, end, total = map(int, re.match(r"bytes (\d+)-(\d+)/(\d+)", req.headers["Content-Range"]).groups())
@@ -423,6 +583,13 @@ class FakeCloud:
                 return problem(422, "checksum_mismatch", "Checksum mismatch", "the file restarts from 0")
             self.blobs.setdefault(s.workspace_id, {})[fid] = bytes(f["buf"])
             f["state"] = "complete"
+        if self.on_patch is not None:
+            self.on_patch()
+        if self.expire_after_chunks is not None:
+            self.expire_after_chunks -= 1
+            if self.expire_after_chunks <= 0:
+                self.expire_after_chunks = None
+                s.state = "expired"  # the receiver stops waiting: what was staged is dropped
         if self.kill_after_chunks is not None:
             self.kill_after_chunks -= 1
             if self.kill_after_chunks <= 0:
@@ -433,6 +600,8 @@ class FakeCloud:
         )
 
     def commit(self, s: Session, req) -> httpx2.Response:
+        if self.on_commit is not None:
+            self.on_commit()
         if s.state in ("committing", "committed"):
             return _json(200 if s.state == "committed" else 202, self._view(s))
         body = json.loads(req.content) if req.content else {}
@@ -446,8 +615,12 @@ class FakeCloud:
             )
         if any(f["state"] not in ("complete", "present") for f in s.files.values()):
             return problem(422, "invalid_parquet", "Files missing", "not every file is uploaded")
+        if self.commit_fails is not None:  # admission checked again at the commit stops it: nothing is published
+            s.state, s.error = "failed", self.commit_fails
+            return _json(202, self._view(s))
         key = (s.workspace_id, cloud_name(s.table["namespace"], s.table["name"]))
         t = self.tables.setdefault(key, CloudTable(str(uuid.uuid4()), s.body["source_table_uuid"]))
+        t.sent_from = t.sent_from or ".".join([*s.table["namespace"], s.table["name"]])
         last = t.snapshots[-1]["schema"] if t.snapshots else None
         for snap in s.body["snapshots"]:  # push_core `schema_change`: refused before anything is published
             why = schema_refused(last, snap["schema"]) if last else None
@@ -467,9 +640,17 @@ class FakeCloud:
                     "added": added,
                     "removed": sorted(snap["removed_file_ids"]),
                     "schema": snap["schema"],
+                    "at": "2026-12-25T10:05:00Z",
                 }
             )
-            mapping.append({"source_snapshot_id": snap["snapshot_id"], "cloud_snapshot_id": cloud_id})
+            mapping.append(
+                {
+                    "source_snapshot_id": snap["snapshot_id"],
+                    "cloud_snapshot_id": cloud_id,
+                    "source_snapshot_id_text": str(snap["snapshot_id"]),
+                    "cloud_snapshot_id_text": str(cloud_id),
+                }
+            )
         s.result = {"cloud_table_id": t.id, "snapshots": mapping}
         s.state = "committing"
         return _json(202, self._view(s))
