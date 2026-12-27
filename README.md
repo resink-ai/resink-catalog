@@ -10,10 +10,10 @@ The user guide is at [docs.resink.ai](https://docs.resink.ai/): [Install](https:
 
 | System | Installer |
 | --- | --- |
-| macOS 11 or later, Apple chip | `Resink Catalog_<version>_aarch64.dmg` |
-| Windows 10 or 11, 64-bit | `Resink Catalog_<version>_x64-setup.exe` |
+| macOS 11 or later, Apple chip | `Resink-Catalog-0.1.0-mac-apple-chip.dmg` |
+| Windows 10 or 11, 64-bit | `Resink-Catalog-0.1.0-windows-x64-setup.exe` |
 
-Download: [DOWNLOAD LINK: placeholder, to be set when the preview build is published]
+Download version 0.1.0 from the [download page](https://github.com/resink-ai/resink-catalog/releases/tag/desktop-v0.1.0). `SHA256SUMS` there lists the checksum of each file.
 
 The app is not signed, so macOS and Windows warn the first time you open it. [Install](https://docs.resink.ai/install) has the steps for each system; they let this one app open, and your computer's protection stays on. Intel Macs are not supported. The app needs no account, no Python and no network.
 
@@ -69,7 +69,7 @@ Nothing below is needed for the desktop app. It describes the command line, the 
 
 ### Install the command line
 
-There is no package on PyPI and no release yet. The command line can be installed straight from the repository; this builds the web UI while installing, so it needs Node.js 20+ and npm:
+The command line is not on PyPI and not part of the desktop download. It can be installed straight from the repository; this builds the web UI while installing, so it needs Node.js 20+ and npm:
 
 ```bash
 uv tool install git+https://github.com/resink-ai/resink-catalog  # or: pipx install git+https://github.com/resink-ai/resink-catalog
