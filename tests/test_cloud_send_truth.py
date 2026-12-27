@@ -96,7 +96,7 @@ def test_the_services_own_503_twice_at_the_commit_is_not_sent(web, cloud, monkey
     through(monkeypatch, cloud, lambda req, inner: inner.handle_request(req))
     send(web)
     (item,) = done(web)["items"]
-    assert item["state"] == "not_sent" and item["reason"].startswith("Not sent: the cloud could not be reached.")
+    assert item["state"] == "not_sent" and item["reason"].startswith("Not sent: the cloud is in maintenance right now.")
     assert cloud.sessions["push_1"].state == "aborted"
 
 

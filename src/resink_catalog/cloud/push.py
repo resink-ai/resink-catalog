@@ -65,6 +65,7 @@ PUSH_ID = re.compile(r"^[A-Za-z0-9._~-]{1,128}$")
 FILE_ID = re.compile(r"^[0-9a-f]{64}$")  # the contract's FileId
 ENDED = ("expired", "aborted", "failed")
 log = logging.getLogger(__name__)
+ABORT_SECONDS = 10.0  # the abort is best effort: never the 5 minutes of a send
 
 
 class Cancelled(CloudError):
@@ -748,11 +749,14 @@ class Pusher:
             raise Cancelled()
 
     def _abort(self, push_id: str) -> None:
-        """End the session so the cloud keeps nothing of it (the contract's abort: staged files are dropped)."""
+        """End the session so the cloud keeps nothing of it (the contract's abort: staged files are dropped). Best
+        effort: sent once, never waited out (a refused or lost abort changes nothing in what is said; the session
+        expires by itself, and the next send of the data set finds it again by its key). Only a connection that
+        cannot be made, where nothing was sent, is tried again, for a few seconds."""
         try:
-            self.api.request("DELETE", push_path(push_id))
+            self.api.request("DELETE", push_path(push_id), once=True, budget=ABORT_SECONDS)
         except CloudError:
-            pass  # the session expires by itself; nothing of it was committed
+            pass  # nothing of it was committed
 
     def _upload(self, push_id: str, f: LocalFile, offset: int, chunk: int, report: PushReport) -> None:
         """Chunks from the receiver's offset. Memory stays at one chunk whatever the file size. Every offset the

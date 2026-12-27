@@ -56,7 +56,9 @@ def test_the_review_says_what_where_how_big_and_the_limits_and_sends_nothing(clo
     (item,) = rev.items
     assert item.state == "send" and item.rows == 300 and item.size_bytes > 0 and item.cloud_name == "shop__orders"
     lines = rev.lines()
-    assert lines[0] == "Check what will be sent. Nothing is sent before you press Send."
+    assert lines[0] == "Check what will be sent. Nothing is sent before you say yes."
+    assert rev.lines(asks=False)[0] == "Check what will be sent."  # --yes: the command line does not ask
+    assert rev.as_dict()["words"]["first"] == "Check what will be sent. Nothing is sent before you press Send."
     assert re.match(
         r"shop\.orders · version of \d+ \w{3} \d{4}, \d\d:\d\d · 300 rows · [\d.]+ KB · in the cloud as shop__orders$",
         lines[2],
