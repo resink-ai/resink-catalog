@@ -18,7 +18,10 @@ from resink_catalog.cloud.push import push_state
 from resink_catalog.cloud.review import review
 
 T = "shop.orders"
-UNKNOWN = "We do not know yet whether the cloud saved shop.orders. Check again before you send."
+UNKNOWN = (
+    "We do not know yet whether the cloud saved shop.orders. Run the same command again to check; it sends nothing if "
+    "the cloud has it."
+)
 ENGINE = re.compile(r"Error\b|Exception\b|Traceback|/tmp/|/home/|\\\\")
 
 
@@ -75,6 +78,64 @@ def test_an_answer_to_the_commit_that_is_not_json_is_not_known(cloud, catalog, c
     out = capsys.readouterr().out
     assert UNKNOWN in out and "Not sent" not in out.split("Sending")[-1]
     assert not ENGINE.search(out), out
+
+
+def not_known_first(cloud, catalog, cli, capsys, lose):
+    """A first send whose commit gets no answer that can be read (`lose` decides whether the cloud got it): not known."""
+    catalog.write_table(T, rows(30))
+    cloud.check_fault_responses = False
+
+    def answer(req, resp):
+        if req.method == "POST" and req.url.path.endswith("/commit"):
+            return not_json()
+        return resp
+
+    def lost(req):
+        if req.method == "POST" and req.url.path.endswith("/commit"):
+            return not_json()  # never passed on: the cloud did not get the commit
+        return cloud.transport().handle_request(req)
+
+    transport = httpx2.MockTransport(lost) if lose else wrap(cloud, answer)
+    assert cli(T, "--yes", transport=transport) == 1
+    assert UNKNOWN in capsys.readouterr().out
+    return len(cloud.calls("PATCH"))
+
+
+def test_the_same_command_again_after_not_known_when_the_cloud_saved_sends_nothing(cloud, catalog, cli, capsys):
+    uploads = not_known_first(cloud, catalog, cli, capsys, lose=False)
+    assert cli(T, "--yes") == 0
+    out = capsys.readouterr().out
+    assert "shop.orders · " in out and "Already in the cloud: nothing to send." in out
+    assert len(cloud.calls("PATCH")) == uploads and len(cloud.calls("POST", r"/pushes$")) == 1
+
+
+def test_the_same_command_again_while_the_cloud_still_saves_waits_and_sends_nothing(
+    cloud, catalog, cli, capsys, monkeypatch
+):
+    uploads = not_known_first(cloud, catalog, cli, capsys, lose=False)
+    cloud.sessions["push_1"].polls_left = 3  # still committing
+    monkeypatch.setattr(push_mod, "POLL_SECONDS", 0)
+
+    def saving(req, resp):  # push protocol: while committing, table-state reports the last committed version
+        if req.url.path.endswith("/table-state") and cloud.sessions["push_1"].state == "committing":
+            return httpx2.Response(200, json={"exists": False, "push_managed": False})
+        return resp
+
+    assert cli(T, "--yes", transport=wrap(cloud, saving)) == 0
+    out = capsys.readouterr().out
+    assert out.rstrip().endswith("Sent.")
+    assert len(cloud.calls("PATCH")) == uploads and len(cloud.sessions) == 1  # the same session, no file again
+    assert (
+        cloud.sessions["push_1"].state == "committed" and len(cloud.table("ws_main", ["shop"], "orders").snapshots) == 1
+    )
+
+
+def test_the_same_command_again_when_the_commit_never_arrived_sends_the_version(cloud, catalog, cli, capsys):
+    not_known_first(cloud, catalog, cli, capsys, lose=True)
+    assert cloud.table("ws_main", ["shop"], "orders") is None
+    assert cli(T, "--yes") == 0
+    assert capsys.readouterr().out.rstrip().endswith("Sent.")
+    assert len(cloud.table("ws_main", ["shop"], "orders").snapshots) == 1
 
 
 def test_an_unexpected_failure_before_the_commit_is_not_sent_in_plain_words(cloud, catalog, cli, capsys, monkeypatch):
@@ -208,3 +269,13 @@ def test_the_review_records_the_version_the_cloud_has(cloud, catalog, device):
     assert review(pusher, [T]).items[0].state == "send"
     (again,) = push_state(catalog, T)
     assert again == row  # the cloud's earlier version is recorded; "last sent at" does not move for it
+
+
+def test_the_command_line_review_says_yes_when_it_asks_and_nothing_of_it_with_yes(cloud, catalog, cli, capsys):
+    catalog.write_table(T, rows(30))
+    assert cli(T) == 1  # not a terminal: it asks nobody and sends nothing
+    assert capsys.readouterr().out.startswith("Check what will be sent. Nothing is sent before you say yes.\n\n")
+    assert not cloud.calls("POST", r"/pushes$")
+    assert cli(T, "--yes") == 0
+    out = capsys.readouterr().out
+    assert out.startswith("Check what will be sent.\n\n") and "press Send" not in out
