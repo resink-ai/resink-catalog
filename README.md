@@ -1,5 +1,8 @@
 # resink-catalog
 
+> [!WARNING]
+> **Discontinued (2026-12-27).** The Local Catalog is no longer developed or supported. resink.ai is now cloud only: data ingestion, real-time feature calculation and a cloud data catalog, at [resink.ai](https://resink.ai). This repository is archived and read-only; there will be no further releases, fixes or security updates, and push to the Resink cloud no longer works. The code stays available under Apache-2.0.
+
 Local Catalog: turns data files on your computer (CSV, Parquet, SQLite databases, exports) into queryable Iceberg tables, and can push them to Resink cloud. Free and open source (Apache-2.0).
 
 **Status: L4 (release candidate).** CSV and Parquet files become Iceberg tables; the catalog speaks Iceberg REST; you can query it with read-only SQL, browse, review and import from a web UI, and let your own AI (Claude Code, Codex) look at it over MCP and write notes and tags back. No push yet.
